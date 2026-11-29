@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import * as library from '../src/index.js';
 import { cleanupTmpDirs, makeTmpDir, read, writeFiles } from './helpers/harness.js';
@@ -72,6 +73,17 @@ function runCli(args: string[], options: { cwd?: string } = {}): Run {
   return { child, output: () => buffer, waitFor, exit };
 }
 
+/**
+ * The exit status, or "still running" when the CLI has not exited within `ms`: a run that should
+ * have stopped at once fails on an assertion, not on the test timeout (afterEach ends it).
+ */
+function exitWithin(run: Run, ms = 10_000): Promise<{ code: number | null; signal: NodeJS.Signals | null } | 'still running'> {
+  return Promise.race([
+    run.exit,
+    new Promise<'still running'>((resolve) => setTimeout(() => resolve('still running'), ms).unref()),
+  ]);
+}
+
 const READY = 'Limits:';
 
 describe('strayps CLI', () => {
@@ -81,18 +93,33 @@ describe('strayps CLI', () => {
     expect(run.output().trim()).toBe(packageVersion);
   });
 
+  it('keeps its version in package.json only, never as a literal in the sources', () => {
+    // one source per fact: a copied version string goes stale with the next release
+    const literal = new RegExp(`(?<![\\w.])v?${packageVersion.replaceAll('.', '\\.')}(?![\\w.])`);
+    const sources = fs
+      .readdirSync(path.join(repoRoot, 'src'), { recursive: true, encoding: 'utf-8' })
+      .filter((file) => /\.(ts|html)$/.test(file));
+    expect(sources.length).toBeGreaterThan(10);
+    for (const file of sources) {
+      expect(fs.readFileSync(path.join(repoRoot, 'src', file), 'utf-8'), file).not.toMatch(literal);
+    }
+  });
+
   it('stops with a one-line error for a missing directory, a file and a bad port', async () => {
     const dir = makeTmpDir();
     writeFiles(dir, { 'a.ts': 'a\n' });
+    // --demo: should a check ever let one through, it watches the fake process table, not this machine
     const cases: Array<[string[], string]> = [
-      [['watch', path.join(dir, 'missing')], 'Directory not found'],
-      [['watch', path.join(dir, 'a.ts')], 'Not a directory'],
-      [['watch', dir, '--port', 'banana'], 'Invalid --port "banana"'],
-      [['watch', dir, '--port', '70000'], 'Invalid --port "70000"'],
+      [['watch', path.join(dir, 'missing'), '--demo', '--no-dashboard'], 'Directory not found'],
+      [['watch', path.join(dir, 'a.ts'), '--demo', '--no-dashboard'], 'Not a directory'],
+      [['watch', dir, '--demo', '--no-dashboard', '--port', 'banana'], 'Invalid --port "banana"'],
+      [['watch', dir, '--demo', '--no-dashboard', '--port', '70000'], 'Invalid --port "70000"'],
+      [['watch', dir, '--demo', '--no-dashboard', '--port', '65536'], 'Invalid --port "65536"'],
+      [['watch', dir, '--demo', '--no-dashboard', '--port', '80.5'], 'Invalid --port "80.5"'],
       [['status', path.join(dir, 'missing')], 'Directory not found'],
     ];
     const runs = cases.map(([args]) => runCli(args));
-    const results = await Promise.all(runs.map((run) => run.exit));
+    const results = await Promise.all(runs.map((run) => exitWithin(run)));
 
     cases.forEach(([args, message], index) => {
       const output = runs[index].output();
@@ -101,6 +128,35 @@ describe('strayps CLI', () => {
       expect(output, 'no stack trace').not.toMatch(/\n\s+at /);
       expect(output.trim().split('\n')).toHaveLength(1);
     });
+  });
+
+  it('takes every port up to 65535', async () => {
+    const dir = makeTmpDir();
+    const run = runCli(['watch', dir, '--demo', '--no-dashboard', '--port', '65535']);
+    await run.waitFor(READY);
+    expect(run.output()).not.toContain('Invalid --port');
+    run.child.stdin.write('exit\n');
+    expect(await run.exit).toEqual({ code: 0, signal: null });
+  });
+
+  it('never lets a directory name rewrite its output', async () => {
+    // the name of the directory it watches reaches the header, the log and the summary
+    const parent = makeTmpDir();
+    const dir = path.join(parent, 'repo\u001b]0;pwned\u0007\u001b[2J‮');
+    fs.mkdirSync(dir);
+    const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
+    await run.waitFor(READY);
+    await run.waitFor('process-alert');
+    run.child.stdin.write('status\n');
+    await run.waitFor(/48110\s+\w+\s+THIS REPO/);
+    run.child.stdin.write('exit\n');
+    expect(await run.exit).toEqual({ code: 0, signal: null });
+
+    const output = run.output();
+    expect(output).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f‪-‮]/);
+    expect(output).toContain('repo?]0;pwned??[2J?');
+    expect(output).toMatch(/Repo: {8}.*repo\?\]0;pwned\?\?\[2J\?/);
+    expect(output).toMatch(/strayps stopped after \d+s — .*repo\?\]0;pwned\?\?\[2J\?/);
   });
 
   it('stops when "exit" is typed, and summarizes the session', async () => {
@@ -208,9 +264,26 @@ describe('strayps CLI', () => {
     const dir = makeTmpDir();
 
     const strict = runCli(['watch', dir, '--demo', '--port', String(taken)]);
-    expect(await strict.exit).toEqual({ code: 1, signal: null });
+    expect(await exitWithin(strict)).toEqual({ code: 1, signal: null });
     expect(strict.output()).toContain(`strayps: Port ${taken} is already in use`);
     expect(strict.output()).not.toMatch(/\n\s+at /);
+
+    // the default port, taken: by this test, or already by another program on this machine
+    const defaultBlocker = http.createServer((_req, res) => res.end('other app'));
+    await new Promise<void>((resolve) => {
+      defaultBlocker.once('error', () => resolve());
+      defaultBlocker.listen(4321, '127.0.0.1', () => {
+        servers.push(defaultBlocker);
+        resolve();
+      });
+    });
+    const moved = runCli(['watch', dir, '--demo']);
+    await moved.waitFor(READY);
+    const port = Number(moved.output().match(/Dashboard: {3}http:\/\/localhost:(\d+)/)?.[1]);
+    expect(port).toBeGreaterThan(4321);
+    expect(moved.output()).toContain(`Note:        port 4321 was taken, using ${port}`);
+    moved.child.stdin.write('exit\n');
+    expect(await moved.exit).toEqual({ code: 0, signal: null });
   });
 
   it('serves the dashboard on the loopback interface only', async () => {
@@ -430,6 +503,27 @@ describe('strayps config', () => {
     }
   }, 30_000);
 
+  it('never echoes control characters from its arguments in an error', async () => {
+    // a path or a value can come from a repository's name; the error quotes it
+    const hostile = '\u001b]0;pwned\u0007\u001b[2J';
+    const dir = makeTmpDir();
+    const cases: Array<[string[], string]> = [
+      [['config', 'set', `stale${hostile}`, '3', '-C', dir], 'Unknown setting "stale?]0;pwned??[2J"'],
+      [['config', 'set', 'staleSessionHours', `1${hostile}`, '-C', dir], '(got "1?]0;pwned??[2J")'],
+      [['config', 'show', path.join(dir, `missing${hostile}`)], 'Directory not found: '],
+      [['watch', dir, '--demo', '--no-dashboard', '--port', `1${hostile}`], 'Invalid --port "1?]0;pwned??[2J"'],
+    ];
+    const runs = cases.map(([args]) => runCli(args));
+    const results = await Promise.all(runs.map((run) => exitWithin(run)));
+    cases.forEach(([args, message], index) => {
+      const output = runs[index].output();
+      expect(results[index], args[0] + ' ' + args[1]).toEqual({ code: 1, signal: null });
+      expect(output).toContain(message);
+      expect(output).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/);
+    });
+    expect(fs.existsSync(configFile(dir)), 'no file for a refused value').toBe(false);
+  });
+
   it('applies edits to .strayps.json while watching', async () => {
     const dir = makeTmpDir();
     writeFiles(dir, { '.strayps.json': '{"limits":{"staleSessionHours":6}}\n' });
@@ -499,5 +593,39 @@ describe('strayps as a library', () => {
     expect(library).not.toHaveProperty('LoopDetector');
     expect(library.getVersion()).toBe(packageVersion);
     expect(library.createCliProgram().commands.map((c) => c.name()).sort()).toEqual(['config', 'init', 'status', 'watch']);
+  });
+
+  it('leaves nothing running after an import: a process that only imports it exits by itself', async () => {
+    // A server, a scan loop, a timer or a read from stdin would keep the process alive. From a
+    // directory of its own, so that nothing it might start looks at this repository.
+    const cwd = makeTmpDir();
+    const entry = pathToFileURL(path.join(repoRoot, 'src/index.ts')).href;
+    const loader = pathToFileURL(path.join(repoRoot, 'node_modules/tsx/dist/loader.mjs')).href;
+    const child = spawn(
+      process.execPath,
+      [
+        '--import',
+        loader,
+        '--input-type=module',
+        '-e',
+        // the sources load as CommonJS, so the API may sit on `default`
+        `const lib = await import(${JSON.stringify(entry)}); const api = lib.getVersion ? lib : lib.default; process.stdout.write('imported ' + typeof api.listenDashboardServer + ' ' + api.getVersion());`,
+      ],
+      { cwd, env: { ...process.env, NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'] },
+    ) as unknown as ChildProcessWithoutNullStreams;
+    children.push(child);
+    let output = '';
+    child.stdout.on('data', (chunk: Buffer) => (output += chunk.toString()));
+    child.stderr.on('data', (chunk: Buffer) => (output += chunk.toString()));
+    const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.on('exit', (code, signal) => resolve({ code, signal }));
+    });
+
+    const result = await Promise.race([
+      exit,
+      new Promise<'still running'>((resolve) => setTimeout(() => resolve('still running'), 8_000).unref()),
+    ]);
+    expect(result, output).toEqual({ code: 0, signal: null });
+    expect(output).toBe(`imported function ${packageVersion}`);
   });
 });

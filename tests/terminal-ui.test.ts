@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,9 +9,11 @@ import {
   createPalette,
   formatEventLine,
   formatProcessTable,
+  formatStatusReport,
   outputWidth,
   sanitize,
   shouldUseColor,
+  tildify,
   truncate,
   truncateStart,
 } from '../src/ui/format.js';
@@ -231,6 +234,61 @@ describe('running commands against a session', () => {
     expect(h.kills.map((k) => k.pid).sort()).toEqual([300, 301, 302, 303, 304, 305]);
   });
 
+  it('ends only the process the question named: a PID another process took over meanwhile is refused', async () => {
+    const t0 = Date.now();
+    const single = createHarness({
+      procs: [{ pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, rssKb: 128_000, etime: '11-19:42:10', cpuTimeSec: 1.5 }],
+    });
+    const session = createHarness({
+      procs: [
+        { pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, rssKb: 128_000, etime: '11-19:42:10', cpuTimeSec: 1.5 },
+        { pid: 301, ppid: 300, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', rssKb: 40_000, etime: '11-19:42:00' },
+      ],
+    });
+    for (const h of [single, session]) {
+      await h.monitor.scan(t0);
+      const kill = runCommand(h.session, parseCommand('kill 300'));
+      expect(kill.confirm, 'asks first').toBeDefined();
+      // while the question is open, the session ends and a new one gets PID 300
+      h.procs.splice(0, 1, { pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '00:05' });
+      await h.monitor.scan(t0 + 5_000);
+      expect(kill.confirm!.run()).toEqual({
+        level: 'error',
+        message: 'PID 300 now belongs to a different process than the one shown, so nothing was ended',
+      });
+      expect(h.kills).toEqual([]);
+    }
+  });
+
+  it('names hostile command lines and directories in a question as text', async () => {
+    // the questions are the last thing a person reads before yes, and their lines reach the
+    // terminal as they are: a command line must not be able to rewrite them
+    const hostile = '\u001b]0;pwned\u0007\u001b[2J‮\u009b';
+    const h = createHarness({
+      procs: [
+        { pid: 100, name: 'claude', cmd: `claude ${hostile}`, etime: '01:00:00' },
+        { pid: 101, ppid: 100, name: 'node', cmd: `node /x/node_modules/.bin/mcp-${hostile}`, etime: '01:00:00' },
+        { pid: 300, name: 'claude', cmd: `claude --resume ${hostile}`, cwd: `${OTHER}/${hostile}`, etime: '01:00:00' },
+        { pid: 400, name: 'claude', cmd: 'claude', cwd: `${OTHER}/${hostile}`, etime: '01:00:00' },
+        { pid: 401, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', cwd: `${OTHER}/${hostile}`, etime: '01:00:00' },
+      ],
+    });
+    h.procs[0].cwd = path.join(h.dir, hostile);
+    h.procs[1].cwd = path.join(h.dir, hostile);
+    await h.monitor.scan();
+
+    const questions = ['kill 300', 'kill 400', 'pause'].map((line) => runCommand(h.session, parseCommand(line)).confirm!);
+    for (const question of questions) {
+      const lines = [question.prompt, ...(question.details ?? [])];
+      for (const line of lines) expect(line, question.prompt).not.toMatch(/[\u0000-\u001f\u007f-\u009f‪-‮]/);
+    }
+    // the processes are still named, with the hostile parts shown as "?"
+    expect(questions[0].details).toContain('  claude --resume ?]0;pwned??[2J??');
+    expect(questions[1].details!.join('\n')).toContain(`PID 400  agent  claude  ${OTHER}/?]0;pwned??[2J??`);
+    expect(questions[2].details!.join('\n')).toContain('mcp-?]0;pwned??[2J??');
+    expect(h.kills).toEqual([]);
+  });
+
   it('refuses targets that are not on the lists', async () => {
     const h = await busyHarness();
     for (const line of ['kill 4242', 'kill 1', 'revert ../../etc/passwd']) {
@@ -273,6 +331,36 @@ describe('text that reaches the terminal', () => {
     expect(sanitize(42)).toBe('42');
     // every bidirectional control, the isolates and marks too
     expect(sanitize('\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069')).toBe('????????????');
+    // every C0 control, DEL and every C1 control (0x9b alone starts a sequence on some terminals)
+    for (const code of [...Array(0x20).keys(), ...Array.from({ length: 0x21 }, (_, i) => 0x7f + i)]) {
+      expect(sanitize(`x${String.fromCharCode(code)}y`), `U+${code.toString(16)}`).toBe('x?y');
+    }
+    // printable text around them stays as it is
+    expect(sanitize(' ~\u00a0\u00e4\u00f6\u00fc\u20ac\ud83d\ude00')).toBe(' ~\u00a0\u00e4\u00f6\u00fc\u20ac\ud83d\ude00');
+  });
+
+  it('keeps the repository path from rewriting the screen or the status report', async () => {
+    const h = await busyHarness();
+    const snapshot = { ...h.session.getSnapshot(), rootDir: '/work/\u001b]0;pwned\u0007repo\u202e\u009b' };
+    const frame = renderFrame({
+      snapshot, cols: 120, rows: 34, version: '9.9.9', dashboardUrl: null, demo: false, input: '', notice: null,
+      confirmPrompt: null, overlay: null, palette: createPalette(false), now: Date.now(),
+    });
+    const report = formatStatusReport(snapshot, createPalette(false));
+    for (const line of [...frame.lines, ...report]) {
+      expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/);
+    }
+    expect(frame.lines[0]).toContain('/work/?]0;pwned?repo??');
+    expect(report[0]).toBe('  Repo:        /work/?]0;pwned?repo??');
+  });
+
+  it('shortens a home directory path to ~, and only that directory', () => {
+    const home = os.homedir();
+    expect(tildify(home)).toBe('~');
+    expect(tildify(path.join(home, 'Projekte', 'app'))).toBe('~/Projekte/app');
+    // a neighbor that only starts with the same letters is another directory
+    expect(tildify(`${home}-backup/app`)).toBe(`${home}-backup/app`);
+    expect(tildify('/elsewhere/app')).toBe('/elsewhere/app');
   });
 
   it('keeps hidden bidirectional characters out of its own sources', () => {
@@ -291,6 +379,12 @@ describe('text that reaches the terminal', () => {
     expect(truncate('abc', 0)).toBe('');
     expect(truncateStart('/very/long/path/to/repo', 9)).toBe('…/to/repo');
     expect(truncateStart('short', 9)).toBe('short');
+    // exactly as wide as the room: nothing is cut
+    expect(truncateStart('abc', 3)).toBe('abc');
+    expect(truncateStart('äöü€😀', 5)).toBe('äöü€😀');
+    expect(truncateStart('abc', 1)).toBe('…');
+    expect(truncateStart('abc', 0)).toBe('');
+    expect(truncate('abc', 1)).toBe('…');
   });
 
   it('uses color only where it is wanted', () => {
@@ -299,6 +393,11 @@ describe('text that reaches the terminal', () => {
     expect(shouldUseColor({ isTTY: true }, { NO_COLOR: '1' })).toBe(false);
     expect(shouldUseColor({ isTTY: true }, { TERM: 'dumb' })).toBe(false);
     expect(shouldUseColor({ isTTY: false }, { FORCE_COLOR: '1' })).toBe(true);
+    // no-color.org: NO_COLOR counts when it is set and not empty, and it wins over FORCE_COLOR
+    expect(shouldUseColor({ isTTY: true }, { NO_COLOR: '' })).toBe(true);
+    expect(shouldUseColor({ isTTY: true }, { NO_COLOR: '1', FORCE_COLOR: '1' })).toBe(false);
+    // FORCE_COLOR=0 forces nothing
+    expect(shouldUseColor({ isTTY: false }, { FORCE_COLOR: '0' })).toBe(false);
     expect(createPalette(false).danger('x')).toBe('x');
     expect(createPalette(true).danger('x')).toBe('\u001b[1;31mx\u001b[0m');
   });
@@ -413,6 +512,9 @@ describe('full-screen frame', () => {
     expect(outputWidth({}, { COLUMNS: '250' })).toBe(250);
     expect(outputWidth({}, { COLUMNS: 'wide' })).toBe(120);
     expect(outputWidth({}, {})).toBe(120);
+    // a width of nothing or less is no width
+    expect(outputWidth({}, { COLUMNS: '0' })).toBe(120);
+    expect(outputWidth({}, { COLUMNS: '-40' })).toBe(120);
   });
 
   it('shows processes in small terminals, and gives log rows it cannot fill to them', async () => {
@@ -619,6 +721,26 @@ describe('interactive terminal view', () => {
     ui.stop();
   });
 
+  it('shows pasted bidirectional controls in the command line as "?"', async () => {
+    // printable to the input handler, but they would turn the shown text around
+    const { tty, ui, type } = await startUi();
+    type('kill 3‮00⁦');
+    const frame = tty.written.at(-1) ?? '';
+    expect(frame).not.toMatch(/[؜‎‏‪-‮⁦-⁩]/);
+    expect(tty.screen).toContain('› kill 3?00?');
+
+    // a pure frame gets the same treatment, escape sequences included
+    const h = createHarness();
+    const lines = renderFrame({
+      snapshot: h.session.getSnapshot(), cols: 80, rows: 24, version: '9.9.9', dashboardUrl: null, demo: false,
+      input: 'kill \u001b[2J\u001b]0;x\u0007‮1', notice: null, confirmPrompt: null, overlay: null,
+      palette: createPalette(false), now: Date.now(),
+    }).lines;
+    for (const line of lines) expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f‪-‮]/);
+    expect(lines.at(-1)).toContain('› kill ?[2J?]0;x??1');
+    ui.stop();
+  });
+
   it('does not take yes for a session whose processes do not all fit on the screen', async () => {
     const procs = [{ pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' }];
     for (let i = 1; i <= 30; i++) {
@@ -634,9 +756,19 @@ describe('interactive terminal view', () => {
     expect(h.kills).toEqual([]);
     expect(tty.screen).toContain('Nothing was ended');
 
-    // with room for every line, the same answer ends the session
-    tty.rows = 50;
+    // one row short of all 31 lines (6 rows of frame, 3 of the question): Y is refused like y
+    tty.rows = 39;
     type('kill 300\r');
+    expect(tty.screen).toContain('more do not fit');
+    type('Y');
+    expect(h.kills).toEqual([]);
+    expect(tty.screen).toContain('Nothing was ended: 2 of the processes did not fit on the screen');
+
+    // with room for exactly every line, the same answer ends the session
+    tty.rows = 40;
+    type('kill 300\r');
+    expect(tty.screen).not.toContain('more do not fit');
+    expect(tty.screen).toContain('PID 330  mcp');
     type('y');
     expect(h.kills.map((k) => k.pid)).toHaveLength(31);
     ui.stop();
@@ -683,6 +815,13 @@ describe('interactive terminal view', () => {
     expect(h.kills).toEqual([]);
     type('kill 300\r');
     type('\u001b');
+    expect(h.kills).toEqual([]);
+    // an arrow key, a function key or a mouse report is no answer either
+    for (const sequence of ['\u001b[A', '\u001bOP', '\u001b[<0;10;10M']) {
+      type('kill 300\r');
+      type(sequence);
+      expect(tty.screen, JSON.stringify(sequence)).toContain('Cancelled — nothing was changed');
+    }
     expect(h.kills).toEqual([]);
 
     type('kill 300\r');
@@ -820,7 +959,16 @@ describe('plain output', () => {
     await send('yes\n');
     expect(h.kills).toEqual([]);
 
-    await send('kill 300\nyes\n');
+    // only "yes" or "y" is a yes: an empty line, a word that starts like it, or no is not
+    for (const answer of ['', '   ', 'yep', 'ye', 'yes please', 'y es', 'no', 'n']) {
+      await send('kill 300\n');
+      await send(`${answer}\n`);
+      expect(lines.at(-1), JSON.stringify(answer)).toBe('Cancelled — nothing was changed.');
+    }
+    expect(h.kills).toEqual([]);
+
+    // in any case and with blanks around it, as typed into a terminal
+    await send('kill 300\n  Y  \n');
     expect(h.kills).toEqual([{ pid: 300, signal: 'SIGTERM' }]);
   });
 
