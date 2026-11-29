@@ -129,6 +129,109 @@ describe('ProcessMonitor termination', () => {
     monitor.stop();
   });
 
+  it('allows 2 s of etime rounding before SIGTERM, and sends nothing to a PID read 3 s younger than listed', async () => {
+    // etime has whole seconds; a PID read younger than that names another process
+    let age = 597;
+    const { monitor, kills } = setup([agent(100, REPO, { etime: '10:00' })], { processAge: () => age });
+    await monitor.scan(1_000);
+    expect(monitor.killProcess(100)).toBe(false);
+    expect(kills).toEqual([]);
+
+    age = 598;
+    expect(monitor.killProcess(100)).toBe(true);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+    monitor.stop();
+  });
+
+  it('waits the whole grace period before it sends SIGKILL', async () => {
+    vi.useFakeTimers();
+    const { monitor, kills } = setup([agent(100, REPO)], { killGraceMs: 3000 });
+    await monitor.scan(1_000);
+    monitor.killProcess(100);
+
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(kills.map((k) => k.signal)).toEqual(['SIGTERM']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(kills.map((k) => k.signal)).toEqual(['SIGTERM', 'SIGKILL']);
+  });
+
+  it('never escalates when the grace period is 0', async () => {
+    vi.useFakeTimers();
+    const { monitor, kills } = setup([agent(100, REPO)], { killGraceMs: 0 });
+    await monitor.scan(1_000);
+    expect(monitor.killProcess(100)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    monitor.stop();
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+  });
+
+  it('sends SIGKILL once when it is asked for directly, and nothing after the grace period', async () => {
+    vi.useFakeTimers();
+    const { monitor, kills } = setup([agent(100, REPO)]);
+    await monitor.scan(1_000);
+    expect(monitor.killProcess(100, 'SIGKILL')).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    monitor.stop();
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGKILL' }]);
+  });
+
+  it('sends no SIGKILL to a PID that a process younger than the SIGTERM took during the grace period', async () => {
+    // A process listed 1 s old exits on SIGTERM and its PID goes to a new one: its listed age cannot
+    // tell them apart, only the time since SIGTERM can
+    vi.useFakeTimers();
+    const run = async (ageAtEscalation: number) => {
+      let age = 1;
+      const kills: Array<NodeJS.Signals | undefined> = [];
+      const monitor = new ProcessMonitor({
+        rootDir: REPO,
+        selfPid: 999_999,
+        killGraceMs: 3000,
+        processLister: async () => [agent(100, REPO, { etime: '00:01' })],
+        processKiller: (_pid, signal) => {
+          kills.push(signal);
+          return true;
+        },
+        processAlive: () => true,
+        processAge: () => age,
+        monotonicNow: () => Date.now(),
+      });
+      await monitor.scan(Date.now());
+      expect(monitor.killProcess(100)).toBe(true);
+      age = ageAtEscalation;
+      await vi.advanceTimersByTimeAsync(3_000);
+      return kills;
+    };
+    // 3 s after SIGTERM, ps reads a process 1 s old under the PID
+    expect(await run(1)).toEqual(['SIGTERM']);
+    // the listed process itself, 3 s older by then, is still ended with SIGKILL
+    expect(await run(4)).toEqual(['SIGTERM', 'SIGKILL']);
+  });
+
+  it('places what an agent being ended runs with the nearest agent that is still listed', async () => {
+    // agentPid names a monitored agent: pointing at the PID being ended, it took what that agent
+    // ran out of the session of the agent above it
+    const { monitor } = setup([
+      agent(100, REPO, { cpu: 1 }),
+      agent(200, REPO, { ppid: 100, cpu: 1 }),
+      { pid: 201, ppid: 200, name: 'node', cmd: 'node node_modules/.bin/tsc --watch', cwd: REPO, etime: '02:00' },
+      // an agent only its MCP server makes one, with a server of its own
+      { pid: 300, ppid: 100, name: 'node', cmd: 'node /opt/runner/main.js', cwd: REPO, etime: '05:00' },
+      mcp(301, 300, { cwd: REPO }),
+      { pid: 302, ppid: 300, name: 'node', cmd: 'node node_modules/.bin/vite', cwd: REPO, etime: '02:00' },
+    ]);
+    await monitor.scan(1_000);
+    expect(monitor.getProcesses().find((p) => p.pid === 300)).toMatchObject({ category: 'agent', detectedBy: 'mcp-client' });
+    expect(monitor.killProcess(200)).toBe(true);
+    expect(monitor.killProcess(300)).toBe(true);
+
+    const byPid = new Map((await monitor.scan(3_000)).map((p) => [p.pid, p]));
+    expect(byPid.has(200) || byPid.has(300)).toBe(false);
+    expect([201, 301, 302].map((pid) => byPid.get(pid)?.agentPid)).toEqual([100, 100, 100]);
+    monitor.stop();
+  });
+
   it('reads the real age with ps before SIGTERM and sends nothing to a PID younger than the listed process', async () => {
     // read-only: ps on the parent of this test process, listed as ten days old; the real killer is
     // used, and the suite-wide guard would record a kill that got through
