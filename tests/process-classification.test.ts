@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProcessMonitor } from '../src/core/process-monitor.js';
 import { STALE_QUIET_SEC } from '../src/core/processes/classify.js';
+import { isAppOrTerminal } from '../src/core/processes/recognition.js';
 import type { RawProcessInfo } from '../src/core/processes/types.js';
 import { agent, mcp, OTHER, REPO, setup } from './helpers/processes.js';
 
@@ -67,6 +68,10 @@ describe('ProcessMonitor classification (production rules)', () => {
     ]);
     const t0 = Date.now();
     const at = async (offsetSec: number) => (await monitor.scan(t0 + offsetSec * 1000)).find((p) => p.pid === 502)!;
+    const onFrozen = vi.fn();
+    const onRecovered = vi.fn();
+    monitor.on('process-frozen', onFrozen);
+    monitor.on('process-recovered', onRecovered);
 
     // strayps has only just started watching: no evidence of inactivity yet
     expect((await at(0)).status).not.toBe('STALE');
@@ -86,6 +91,9 @@ describe('ProcessMonitor classification (production rules)', () => {
     expect(session.pauseTarget).toBe(false);
     // the editor itself is not an agent process
     expect((await monitor.scan(t0 + STALE_QUIET_SEC * 1000)).map((p) => p.pid).sort()).toEqual([502, 503]);
+    // reported once, with its idle MCP server, and among the processes that look left behind
+    expect(onFrozen.mock.calls.map(([proc]) => proc.pid)).toEqual([502, 503]);
+    expect(monitor.getFrozenProcesses().map((p) => p.pid)).toContain(502);
 
     // as soon as it works again, it is no longer stale: a tool call starts a process
     procs.push({ pid: 504, ppid: 502, name: 'git', cmd: 'git status' });
@@ -93,6 +101,7 @@ describe('ProcessMonitor classification (production rules)', () => {
     const working = await at(STALE_QUIET_SEC + 2);
     expect(working.status).not.toBe('STALE');
     expect(working.reason).toContain('in use: started a process 0s ago');
+    expect(onRecovered.mock.calls.map(([proc]) => proc.pid)).toEqual([502, 503]);
     // and it stays in use for the whole window after that, even when the process is gone again
     procs.splice(procs.findIndex((p) => p.pid === 504), 1);
     expect((await at(STALE_QUIET_SEC * 2)).status).not.toBe('STALE');
@@ -144,6 +153,71 @@ describe('ProcessMonitor classification (production rules)', () => {
     }
     const session = (await monitor.scan(t0 + 10 * 60_000)).find((p) => p.pid === 502)!;
     expect(session.status).toBe('STALE');
+  });
+
+  it('starts watching a process anew when one scan did not list it', async () => {
+    // its CPU time samples from before the gap must not count as a watched window
+    const { monitor, procs, alive } = setup([agent(502, OTHER, { etime: '02-15:40:05', cpuTimeSec: 100 })]);
+    const t0 = Date.now();
+    await monitor.scan(t0);
+    alive.delete(502);
+    expect(await monitor.scan(t0 + 2_000)).toEqual([]);
+    alive.add(502);
+    procs[0].etime = '02-15:50:05';
+    procs[0].cpuTimeSec = 100.5;
+    const [session] = await monitor.scan(t0 + STALE_QUIET_SEC * 1000);
+    expect(session.status).not.toBe('STALE');
+    expect(session.reason).toContain('watching for 10m whether it is still in use');
+  });
+
+  it('counts a process as new when its PID comes back for another tool call', async () => {
+    const { monitor, alive } = setup([
+      agent(502, OTHER, { etime: '02-15:40:05', cpuTimeSec: 100 }),
+      { pid: 600, ppid: 502, name: 'zsh', cmd: '/bin/zsh -c git status', etime: '00:01' },
+    ]);
+    const t0 = Date.now();
+    await monitor.scan(t0);
+    alive.delete(600);
+    await monitor.scan(t0 + 2_000);
+    alive.add(600);
+    const [session] = (await monitor.scan(t0 + STALE_QUIET_SEC * 1000)).filter((p) => p.pid === 502);
+    expect(session.status).not.toBe('STALE');
+    expect(session.reason).toContain('in use: started a process 0s ago');
+  });
+
+  it('takes the working directories of the listed processes from the resolver, as the real lister reads none', async () => {
+    const asked: { cwd: number[][]; memory: number[][] } = { cwd: [], memory: [] };
+    const monitor = new ProcessMonitor({
+      rootDir: REPO,
+      selfPid: 999_999,
+      processLister: async () => [
+        { pid: 50, ppid: 1, name: 'zsh', cmd: '-zsh' },
+        agent(100, REPO, { ppid: 50, cwd: undefined }),
+        mcp(101, 100),
+        agent(200, OTHER, { cwd: undefined }),
+        { pid: 300, ppid: 1, name: 'vim', cmd: 'vim notes.md' },
+      ],
+      cwdResolver: async (pids) => {
+        asked.cwd.push([...pids].sort((a, b) => a - b));
+        return new Map([
+          [50, REPO],
+          [100, REPO],
+          [101, '/opt/tools/some-mcp'],
+          [200, OTHER],
+        ]);
+      },
+      memoryReader: async (pids) => {
+        asked.memory.push([...pids].sort((a, b) => a - b));
+        return new Map();
+      },
+    });
+    const byPid = new Map((await monitor.scan(1_000)).map((p) => [p.pid, p]));
+    // only what is listed is looked up, never the shell or the editor of the user
+    expect(asked).toEqual({ cwd: [[100, 101, 200]], memory: [[100, 101, 200]] });
+    expect(byPid.get(100)).toMatchObject({ cwd: REPO, inWatchedRepo: true });
+    // through the agent's resolved directory, not its own
+    expect(byPid.get(101)).toMatchObject({ cwd: '/opt/tools/some-mcp', inWatchedRepo: true });
+    expect(byPid.get(200)).toMatchObject({ cwd: OTHER, inWatchedRepo: false });
   });
 
   it('never calls an old session in another repository stale while it keeps using CPU time', async () => {
@@ -242,6 +316,25 @@ describe('ProcessMonitor classification (production rules)', () => {
     }
   });
 
+  it('keeps an MCP server Claude Desktop started itself in STANDBY, but not one in an SSH session', async () => {
+    const t0 = Date.now();
+    const { monitor } = setup([
+      { pid: 600, ppid: 1, pgid: 600, name: '/Applications/Claude.app/Contents/MacOS/Claude', cmd: '/Applications/Claude.app/Contents/MacOS/Claude', etime: '2-00:00:00' },
+      mcp(601, 600, { pgid: 600, etime: '10:07:00', cpuTimeSec: 0.4 }),
+      // an SSH login says nothing about whether anyone still uses what runs in it
+      { pid: 700, ppid: 1, pgid: 700, name: 'sshd', cmd: '/usr/sbin/sshd -D', etime: '9-00:00:00' },
+      { pid: 701, ppid: 700, pgid: 701, name: 'sshd', cmd: 'sshd: dev@pts/0', etime: '2-00:00:00' },
+      { pid: 702, ppid: 701, pgid: 702, name: 'bash', cmd: '-bash', etime: '2-00:00:00' },
+      mcp(703, 702, { pgid: 703, etime: '10:07:00', cpuTimeSec: 0.4 }),
+    ]);
+    await monitor.scan(t0);
+    const byPid = new Map((await monitor.scan(t0 + STALE_QUIET_SEC * 1000)).map((p) => [p.pid, p]));
+    expect(byPid.get(601)).toMatchObject({ host: 'Claude Desktop', status: 'STANDBY' });
+    expect(byPid.get(601)?.agentPid).toBeUndefined();
+    expect(byPid.get(703)).toMatchObject({ host: 'SSH session', status: 'STALE' });
+    expect(byPid.get(703)?.reason).toContain('attached to SSH session');
+  });
+
   it('still calls an old idle MCP server stale when no app holds it', async () => {
     const t0 = Date.now();
     const { monitor } = setup([
@@ -259,6 +352,10 @@ describe('ProcessMonitor classification (production rules)', () => {
       [96, 'STALE'],
     ]);
     expect(list.find((p) => p.pid === 93)!.reason).toContain('MCP process without a working directory');
+    // launchd is no app: the server is detached, and the reason does not call that an attachment
+    expect(list.find((p) => p.pid === 93)!.host).toBe('detached');
+    expect(list.find((p) => p.pid === 93)!.reason).not.toContain('attached to');
+    expect(list.find((p) => p.pid === 96)!.host).toBe('tmux');
   });
 
   it('keeps an idle MCP server of an active agent in another repository in STANDBY, and marks it STALE once the agent is stale', async () => {
@@ -355,6 +452,49 @@ describe('ProcessMonitor classification (production rules)', () => {
     expect(byPid.has(110)).toBe(false);
   });
 
+  it('counts only the repository and what is inside it as the watched repository', async () => {
+    const { monitor } = setup([agent(100, `${REPO}-old`), agent(101, `${REPO}/packages/app`), agent(102, REPO)]);
+    const byPid = new Map((await monitor.scan(1_000)).map((p) => [p.pid, p]));
+    expect(byPid.get(100)).toMatchObject({ inWatchedRepo: false, pauseTarget: false });
+    expect(byPid.get(101)?.inWatchedRepo).toBe(true);
+    expect(byPid.get(102)?.inWatchedRepo).toBe(true);
+  });
+
+  it('names the nearest agent a process descends from, through shells and wrappers that are not listed', async () => {
+    // agentPid decides what ends with an agent: a sub-agent's server ends with the sub-agent
+    const { monitor } = setup([
+      agent(100, REPO, { cpu: 1 }),
+      { pid: 101, ppid: 100, name: 'zsh', cmd: '/bin/zsh -c codex', cwd: REPO, etime: '20:00' },
+      { pid: 102, ppid: 101, name: 'codex', cmd: 'codex --full-auto', cwd: REPO, cpu: 1, etime: '20:00' },
+      { pid: 103, ppid: 102, name: 'npm', cmd: 'npm run dev', cwd: REPO, etime: '10:00' },
+      { pid: 104, ppid: 103, name: 'node', cmd: 'node node_modules/.bin/next dev', cwd: REPO, etime: '10:00' },
+      mcp(105, 102),
+      mcp(106, 100),
+    ]);
+    const byPid = new Map((await monitor.scan(1_000)).map((p) => [p.pid, p]));
+    expect([...byPid.keys()].sort((a, b) => a - b)).toEqual([100, 102, 104, 105, 106]);
+    expect(byPid.get(102)?.agentPid).toBe(100);
+    expect(byPid.get(104)?.agentPid).toBe(102);
+    expect(byPid.get(105)?.agentPid).toBe(102);
+    expect(byPid.get(106)?.agentPid).toBe(100);
+    expect(byPid.get(100)?.agentPid).toBeUndefined();
+  });
+
+  it('never lists strayps or the wrappers that started it when their paths name MCP', async () => {
+    // a checkout of strayps in ~/code/mcp/... made its own wrapper an MCP server of the agent
+    const { monitor } = setup(
+      [
+        { pid: 10, ppid: 1, name: 'zsh', cmd: '-zsh' },
+        agent(15, REPO, { ppid: 10, cpu: 1 }),
+        { pid: 20, ppid: 15, name: 'node', cmd: 'node /work/mcp-tools/strayps/node_modules/.bin/tsx src/cli.ts watch', etime: '05:00' },
+        { pid: 30, ppid: 20, name: 'node', cmd: 'node /work/mcp-tools/strayps/src/cli.ts watch', etime: '05:00' },
+      ],
+      { selfPid: 30 },
+    );
+    const list = await monitor.scan(1_000);
+    expect(list.map((p) => [p.pid, p.category])).toEqual([[15, 'agent']]);
+  });
+
   it('does not list the wrappers that launched strayps itself', async () => {
     const { monitor } = setup(
       [
@@ -369,6 +509,33 @@ describe('ProcessMonitor classification (production rules)', () => {
 
     const list = await monitor.scan(1_000);
     expect(list.map((p) => [p.pid, p.category])).toEqual([[15, 'agent'], [40, 'child']]);
+  });
+
+  it('measures activity by CPU time between scans: ps %cpu only on the first scan, and a tick below 5 ms is noise', async () => {
+    const { monitor, procs } = setup([agent(100, REPO, { cpu: 3, cpuTimeSec: 10 })]);
+    const t0 = Date.now();
+    expect((await monitor.scan(t0))[0].status).toBe('ACTIVE');
+    // %cpu is a decaying average: it still says 3 % when the process did nothing
+    procs[0].cpuTimeSec = 10.004;
+    expect((await monitor.scan(t0 + 2_000))[0].status).toBe('IDLE');
+    procs[0].cpu = 0;
+    procs[0].cpuTimeSec = 10.1;
+    expect((await monitor.scan(t0 + 4_000))[0].status).toBe('ACTIVE');
+  });
+
+  it('calls an idle MCP server standby only while its parent chain is in the process table', async () => {
+    const { monitor } = setup([
+      // started by an app launchd started: PID 1 itself is not in the table, and need not be
+      { pid: 600, ppid: 1, pgid: 600, name: '/Applications/Claude.app/Contents/MacOS/Claude', cmd: '/Applications/Claude.app/Contents/MacOS/Claude' },
+      mcp(601, 600),
+      // its client is listed, the client's parent is not: the chain is broken
+      { pid: 700, ppid: 650, name: 'node', cmd: 'node /opt/tools/agent-host.js', cwd: OTHER, etime: '10:00' },
+      mcp(701, 700),
+    ]);
+    const byPid = new Map((await monitor.scan(1_000)).map((p) => [p.pid, p]));
+    expect(byPid.get(601)?.status).toBe('STANDBY');
+    expect(byPid.get(701)?.status).not.toBe('STANDBY');
+    expect(byPid.get(701)?.reason).toBe('Idle MCP process waiting for requests');
   });
 
   it('keeps the previous list and reports when the process scan itself fails', async () => {
@@ -386,7 +553,10 @@ describe('ProcessMonitor classification (production rules)', () => {
 
     await monitor.scan(1_000);
     fail = true;
-    const list = await monitor.scan(2_000);
+    const scanned = monitor.scan(2_000);
+    // a failed ps never rejects the scan: front ends keep showing the last list
+    await expect(scanned).resolves.toBeInstanceOf(Array);
+    const list = await scanned;
 
     expect(list.map((p) => p.pid)).toEqual([100]);
     expect(onError).toHaveBeenCalledTimes(1);
@@ -450,13 +620,15 @@ describe('ProcessMonitor agent detection (no list of products to keep up to date
       mcp(502, 501, { cwd: REPO }),
       { pid: 600, ppid: 1, name: '/Applications/Claude.app/Contents/MacOS/Claude', cmd: '/Applications/Claude.app/Contents/MacOS/Claude' },
       mcp(601, 600),
+      // an MCP proxy is no client of the server it runs: the app above both is
+      mcp(602, 601, { cmd: 'node /x/node_modules/.bin/mcp-remote https://mcp.example.com/sse' }),
       ...terminalTab,
       mcp(73, 71, { cwd: REPO }),
     ]);
 
     const list = await monitor.scan(1_000);
     expect(list.filter((p) => p.category === 'agent')).toEqual([]);
-    expect(list.map((p) => p.pid).sort((a, b) => a - b)).toEqual([73, 502, 601]);
+    expect(list.map((p) => p.pid).sort((a, b) => a - b)).toEqual([73, 502, 601, 602]);
     expect(list.find((p) => p.pid === 502)?.host).toBe('VS Code');
   });
 
@@ -496,6 +668,55 @@ describe('ProcessMonitor agent detection (no list of products to keep up to date
     monitor.setAgentNames(['vibe']);
     const byPid = new Map((await monitor.scan(1_000)).map((p) => [p.pid, p]));
     expect(byPid.get(91)).toMatchObject({ agentPid: 90, host: 'terminal' });
+  });
+
+  it('never takes a program for an app because an app path or an app name is one of its arguments', async () => {
+    const { monitor } = setup([
+      ...terminalTab,
+      // an agent nobody named, told to open an editor: still found by its MCP server
+      { pid: 92, ppid: 71, name: 'tool-agent', cmd: 'tool-agent --open /Applications/Cursor.app/Contents/MacOS/Cursor', cwd: REPO, cpu: 1, etime: '05:00' },
+      mcp(93, 92, { cwd: REPO }),
+      // a tmux session named after an IDE is tmux, not the IDE
+      { pid: 94, ppid: 1, pgid: 94, name: 'tmux', cmd: 'tmux new -s antigravity', etime: '2-00:00:00' },
+      { pid: 95, ppid: 94, pgid: 95, name: 'zsh', cmd: '-zsh', etime: '2-00:00:00' },
+      mcp(96, 95, { pgid: 96, etime: '10:07:00' }),
+    ]);
+    const byPid = new Map((await monitor.scan(1_000)).map((p) => [p.pid, p]));
+    expect(byPid.get(92)).toMatchObject({ category: 'agent', detectedBy: 'mcp-client', host: 'terminal' });
+    expect(byPid.get(93)).toMatchObject({ category: 'mcp', agentPid: 92 });
+    expect(byPid.get(96)?.host).toBe('tmux');
+  });
+
+  it('names the nearest app a process hangs off: an editor started from a terminal hosts its MCP servers', async () => {
+    const app = '/Applications/Cursor.app/Contents';
+    const { monitor } = setup([
+      ...terminalTab,
+      { pid: 75, ppid: 71, name: `${app}/MacOS/Cursor`, cmd: `${app}/MacOS/Cursor` },
+      { pid: 76, ppid: 75, name: `${app}/Frameworks/Cursor Helper (Plugin).app/Contents/MacOS/Cursor Helper (Plugin)`, cmd: `${app}/Frameworks/Cursor Helper (Plugin).app/Contents/MacOS/Cursor Helper (Plugin)` },
+      mcp(77, 76, { cwd: REPO }),
+    ]);
+    const [server] = await monitor.scan(1_000);
+    expect(server).toMatchObject({ pid: 77, host: 'Cursor' });
+    expect(server.agentPid).toBeUndefined();
+  });
+
+  it('stops looking for the client of an MCP server at a terminal or a system helper, and never goes past one', async () => {
+    // A Linux desktop session: the user's service manager started the terminal. Walked past the
+    // terminal, the service manager became an agent, and every process of the session its child.
+    const { monitor } = setup([
+      { pid: 60, ppid: 1, name: 'systemd', cmd: '/lib/systemd/systemd --user' },
+      { pid: 61, ppid: 60, name: 'gnome-terminal-server', cmd: '/usr/libexec/gnome-terminal-server' },
+      { pid: 62, ppid: 61, name: 'bash', cmd: 'bash' },
+      mcp(63, 62, { cwd: REPO }),
+      { pid: 64, ppid: 60, name: 'node', cmd: 'node /home/dev/app/server.js', cwd: REPO, etime: '01:00:00' },
+      // a system helper service that runs a bundled MCP server is no agent either
+      { pid: 85, ppid: 1, name: '/Library/Example/Helper.xpc/Contents/MacOS/Helper', cmd: '/Library/Example/Helper.xpc/Contents/MacOS/Helper' },
+      mcp(86, 85),
+    ]);
+    const list = await monitor.scan(1_000);
+    expect(list.filter((p) => p.category === 'agent')).toEqual([]);
+    expect(list.map((p) => p.pid).sort((a, b) => a - b)).toEqual([63, 86]);
+    expect(list.find((p) => p.pid === 63)?.host).toBe('terminal');
   });
 
   it('recognizes an agent by its MCP server even when its path names an IDE, while refusing real IDEs and their helpers', async () => {
@@ -542,6 +763,7 @@ describe('ProcessMonitor agent detection (no list of products to keep up to date
     expect(byPid.get(93)?.agentPid).toBeUndefined();
     expect(byPid.get(93)?.host).toBe('Antigravity');
     expect(byPid.get(95)?.agentPid).toBeUndefined();
+    expect(byPid.get(95)?.host).toBe('JetBrains IDE');
     expect(byPid.get(97)?.agentPid).toBeUndefined();
   });
 
@@ -567,6 +789,7 @@ describe('ProcessMonitor agent detection (no list of products to keep up to date
       { pid: 90, ppid: 71, name: 'vibe', cmd: 'vibe', cwd: REPO, cpu: 1, etime: '05:00' },
       { pid: 91, ppid: 71, name: 'python3', cmd: 'python3 /home/dev/.local/bin/vibe --resume', cwd: REPO, cpu: 1, etime: '05:00' },
       { pid: 92, ppid: 71, name: 'node', cmd: `node ${REPO}/tools/vibe-check.js`, cwd: REPO, cpu: 1, etime: '05:00' },
+      { pid: 93, ppid: 71, name: 'node', cmd: 'node /home/dev/tools/vibe.mjs', cwd: REPO, cpu: 1, etime: '05:00' },
     ]);
 
     expect((await monitor.scan(1_000)).filter((p) => p.category === 'agent')).toEqual([]);
@@ -574,7 +797,7 @@ describe('ProcessMonitor agent detection (no list of products to keep up to date
     monitor.setAgentNames(['Vibe']);
     const list = await monitor.scan(2_000);
     const agents = list.filter((p) => p.category === 'agent');
-    expect(agents.map((p) => p.pid).sort((a, b) => a - b)).toEqual([90, 91]);
+    expect(agents.map((p) => p.pid).sort((a, b) => a - b)).toEqual([90, 91, 93]);
     expect(agents.every((p) => p.detectedBy === 'setting')).toBe(true);
     // vibe-check.js only contains the name: no agent, and nothing an agent started
     expect(list.some((p) => p.pid === 92)).toBe(false);
@@ -585,12 +808,15 @@ describe('ProcessMonitor agent detection (no list of products to keep up to date
       agent(100, REPO, { cpu: 1 }),
       { pid: 101, ppid: 100, name: 'node', cmd: 'node /x/node_modules/.bin/codex-mcp-server', cwd: REPO },
       { pid: 102, ppid: 1, name: 'node', cmd: `node ${REPO}/scripts/aider-stats.js`, cwd: REPO },
+      // an argument that names an agent does not make the program one
+      { pid: 103, ppid: 1, name: 'git', cmd: 'git clone https://example.com/tools/aider', cwd: REPO, etime: '01:00' },
     ]);
 
     const list = await monitor.scan(1_000);
     expect(list.find((p) => p.pid === 101)?.category).toBe('mcp');
     // not an agent, so not listed at all: nothing an agent started either
     expect(list.some((p) => p.pid === 102)).toBe(false);
+    expect(list.some((p) => p.pid === 103)).toBe(false);
   });
 
   it('still recognizes Claude Code, Codex and Aider by name, however they are started', async () => {
@@ -601,13 +827,58 @@ describe('ProcessMonitor agent detection (no list of products to keep up to date
       { pid: 112, ppid: 71, name: 'python3.12', cmd: '/opt/homebrew/bin/python3.12 /Users/dev/.local/bin/aider --model x', cwd: REPO },
       { pid: 113, ppid: 71, name: 'python3', cmd: 'python3 -m aider', cwd: REPO },
       { pid: 114, ppid: 71, name: 'node', cmd: 'node /Users/dev/.vscode/extensions/anthropic.claude-code-2.1.0/cli.js', cwd: REPO },
+      { pid: 115, ppid: 71, name: 'node', cmd: 'node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js', cwd: REPO },
+      { pid: 116, ppid: 71, name: 'node', cmd: 'node -r dotenv/config /usr/local/bin/codex', cwd: REPO },
       ...terminalTab,
     ]);
 
     const list = await monitor.scan(1_000);
     const agents = list.filter((p) => p.category === 'agent');
-    expect(agents.map((p) => p.pid).sort((a, b) => a - b)).toEqual([100, 110, 111, 112, 113, 114]);
+    expect(agents.map((p) => p.pid).sort((a, b) => a - b)).toEqual([100, 110, 111, 112, 113, 114, 115, 116]);
     expect(agents.every((p) => p.detectedBy === 'name')).toBe(true);
+  });
+});
+
+describe('editors, desktop apps and terminals, by their program file', () => {
+  const app = (name: string, cmd = name) => isAppOrTerminal({ name, cmd });
+
+  it('recognizes the programs of named app bundles, their helpers and bundled servers', () => {
+    expect(app('/Applications/Visual Studio Code.app/Contents/MacOS/Code')).toBe(true);
+    expect(app('/Applications/Claude.app/Contents/MacOS/Claude')).toBe(true);
+    expect(app('/Applications/Claude.app/Contents/Helpers/disclaimer')).toBe(true);
+    expect(app('/Applications/Cursor.app/Contents/Resources/app/bin/cursor-tunnel')).toBe(true);
+    // the short name macOS ps can show for a helper
+    expect(app('Cursor Helper (Renderer)', 'Cursor Helper (Renderer) --type=renderer')).toBe(true);
+    expect(app('Claude Helper (Renderer)', 'Claude Helper (Renderer) --type=renderer')).toBe(true);
+    // a short name with the full path only in the command line
+    expect(app('Code', '/Applications/Visual Studio Code.app/Contents/MacOS/Code --inspect')).toBe(true);
+  });
+
+  it('recognizes terminals and editors by their exact program name, also when they renamed themselves', () => {
+    expect(app('tmux: server', 'tmux: server (/tmp/tmux-1000/default)')).toBe(true);
+    expect(app('sshd:', 'sshd: dev@pts/0')).toBe(true);
+    expect(app('kitty')).toBe(true);
+    // a remote editor server, also when an interpreter from elsewhere runs it
+    expect(app('/home/dev/.vscode-server/bin/abc/node', '/home/dev/.vscode-server/bin/abc/node /home/dev/.vscode-server/bin/abc/out/server-main.js')).toBe(true);
+    expect(app('node', 'node /home/dev/.cursor-server/bin/abc/out/server-main.js --port 0')).toBe(true);
+  });
+
+  it('never takes Claude Code for Claude Desktop, nor another program of an app bundle for the app', () => {
+    // Claude Code's native binary lives in a bundle named claude.app: it is the coding agent
+    const native = '/Users/dev/Library/Application Support/Claude/claude-code/2.1.308/claude.app/Contents/MacOS/claude';
+    expect(app(native)).toBe(false);
+    expect(app('claude', '/opt/claude-code/2.1.308/claude.app/Contents/MacOS/claude --model x')).toBe(false);
+    // build tools, bundled Java, framework Python and browsers an agent drives are not the app
+    expect(app('/Applications/Xcode.app/Contents/Developer/usr/bin/git')).toBe(false);
+    expect(app('/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home/bin/java', '/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home/bin/java -jar x.jar')).toBe(false);
+    expect(app('/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python')).toBe(false);
+    expect(app('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')).toBe(false);
+  });
+
+  it('never takes a program for an app because of a word in a path or an argument', () => {
+    expect(app('/usr/local/bin/node', 'node /Users/x/WebstormProjects/my-agent/cli.js')).toBe(false);
+    expect(app('vibe', 'vibe --open /Applications/Cursor.app/Contents/MacOS/Cursor')).toBe(false);
+    expect(app('node', 'node /x/node_modules/.bin/tsx watch --term xterm')).toBe(false);
   });
 });
 
@@ -624,6 +895,8 @@ describe('ProcessMonitor: what an agent started', () => {
     { pid: 110, ppid: 106, name: 'node', cmd: 'node node_modules/.bin/next dev', cwd: REPO, cpu: 2, rssKb: 90_000, etime: '07:59' },
     // a browser its MCP server opened
     { pid: 121, ppid: 101, name: 'Chromium', cmd: 'Chromium --headless --remote-debugging-port=9222', rssKb: 120_000, etime: '05:00' },
+    // its crash reporter is part of the browser, not something to list
+    { pid: 122, ppid: 121, name: 'chrome_crashpad_handler', cmd: '/x/chrome_crashpad_handler --database=/x/Crashpad', etime: '05:00' },
     // a tool call that just started
     { pid: 130, ppid: 100, name: 'git', cmd: 'git status', cwd: REPO, etime: '00:01' },
     // what the user started: a terminal with a watch server, a browser app, an orphaned test run
@@ -651,8 +924,26 @@ describe('ProcessMonitor: what an agent started', () => {
     const { monitor, procs } = setup(tree());
     const t0 = Date.now();
     expect((await monitor.scan(t0)).some((p) => p.pid === 130)).toBe(false);
+    procs.find((p) => p.pid === 130)!.etime = '00:04';
+    expect((await monitor.scan(t0 + 3_000)).some((p) => p.pid === 130)).toBe(false);
     procs.find((p) => p.pid === 130)!.etime = '00:05';
     expect((await monitor.scan(t0 + 4_000)).find((p) => p.pid === 130)?.category).toBe('child');
+  });
+
+  it('lists a shell an agent started when it runs no process of its own, and not when it only wraps one', async () => {
+    const { monitor } = setup([
+      agent(100, REPO, { cpu: 1 }),
+      // a watch loop in a shell script: the shell is the work
+      { pid: 140, ppid: 100, name: 'bash', cmd: 'bash ./scripts/watch.sh', cwd: REPO, etime: '10:00' },
+      { pid: 150, ppid: 100, name: 'zsh', cmd: '/bin/zsh -c npm test', cwd: REPO, etime: '10:00' },
+      { pid: 151, ppid: 150, name: 'node', cmd: 'node node_modules/.bin/vitest --watch', cwd: REPO, etime: '10:00' },
+    ]);
+    const list = await monitor.scan(1_000);
+    expect(list.map((p) => [p.pid, p.category]).sort(([a], [b]) => Number(a) - Number(b))).toEqual([
+      [100, 'agent'],
+      [140, 'child'],
+      [151, 'child'],
+    ]);
   });
 
   it('lists nothing an agent started when its age is unknown', async () => {

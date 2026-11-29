@@ -3,7 +3,12 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createDashboardApp, listenDashboardServer, type RunningDashboardServer } from '../src/server.js';
+import {
+  createDashboardApp,
+  listenDashboardServer,
+  type RunningDashboardServer,
+  startDashboardServer,
+} from '../src/server.js';
 import { getVersion } from '../src/version.js';
 import { cleanupTmpDirs, createHarness, type Harness, makeTmpDir, writeFiles } from './helpers/harness.js';
 
@@ -62,6 +67,10 @@ describe('dashboard API: read-only', () => {
     const refused = await app.request('/api/status', { method: 'POST' });
     expect(refused.status).toBe(405);
     expect(refused.headers.get('allow')).toBe('GET, HEAD');
+    // HEAD is a read like GET, and the Allow header says so
+    for (const route of ['/api/status', '/']) {
+      expect((await app.request(route, { method: 'HEAD' })).status, `HEAD ${route}`).toBe(200);
+    }
 
     for (const site of [undefined, 'same-origin', 'none']) {
       const res = await app.request('/api/status', { headers: site ? { 'Sec-Fetch-Site': site } : {} });
@@ -87,6 +96,24 @@ describe('dashboard API: read-only', () => {
     for (const host of ['localhost:4321', '127.0.0.1:4321', '[::1]:4321', 'LOCALHOST:4321', 'localhost']) {
       const res = await app.request('/api/status', { headers: { Host: host } });
       expect(res.status, host).toBe(200);
+    }
+  });
+
+  it('also answers to the host name it was given, in any case, and still to nothing else', async () => {
+    const h = createHarness();
+    const { app } = createDashboardApp({
+      rootDir: h.dir,
+      configManager: h.configManager,
+      processMonitor: h.monitor,
+      session: h.session,
+      hostname: 'DevBox.example',
+    });
+
+    for (const host of ['devbox.example:4321', 'DEVBOX.EXAMPLE:4321', 'devbox.example', 'localhost:4321']) {
+      expect((await app.request('/api/status', { headers: { Host: host } })).status, host).toBe(200);
+    }
+    for (const host of ['evil.example:4321', 'devbox.example.evil.example:4321', 'evil-devbox.example']) {
+      expect((await app.request('/api/status', { headers: { Host: host } })).status, host).toBe(403);
     }
   });
 
@@ -122,7 +149,27 @@ describe('dashboard page', () => {
     expect(csp).not.toContain("script-src 'unsafe-inline'");
     expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/);
     expect(csp).toContain("frame-ancestors 'none'");
+    // every directive, exactly: a wildcard in default-src or connect-src would let the page load
+    // from or send to any host without naming one
+    const directives = Object.fromEntries(
+      csp.split(';').map((part) => {
+        const [name, ...sources] = part.trim().split(/\s+/);
+        return [name, sources.join(' ')];
+      }),
+    );
+    expect(directives).toEqual({
+      'default-src': "'self'",
+      'script-src': `'nonce-${nonce}'`,
+      'style-src': `'self' 'nonce-${nonce}'`,
+      'connect-src': "'self'",
+      'img-src': "'self' data:",
+      'base-uri': "'none'",
+      'form-action': "'none'",
+      'frame-ancestors': "'none'",
+    });
     expect(res.headers.get('x-frame-options')).toBe('DENY');
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(res.headers.get('referrer-policy')).toBe('no-referrer');
     expect(res.headers.get('cache-control')).toBe('no-store');
 
     // a fresh nonce per response
@@ -196,8 +243,12 @@ describe('dashboard page', () => {
     const latestReader = latest.body!.getReader();
     await latestReader.read();
     expect((await readers[0].read()).done).toBe(true);
-    expect(h.session.listenerCount('update')).toBeLessThanOrEqual(16 + 1);
+    // one listener per open stream: the replaced one let go of its listener
+    expect(h.session.listenerCount('update')).toBe(16);
     for (const reader of [...readers.slice(1), latestReader]) await reader.cancel();
+    // a tab that goes away takes its listener with it at once, not at the next keep-alive
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(h.session.listenerCount('update')).toBe(0);
   });
 
   it('streams the current state to a connected dashboard', async () => {
@@ -266,6 +317,29 @@ describe('listening', () => {
     );
   });
 
+  it('tries only as many ports as it was told to, and names the range it tried', async () => {
+    // two neighboring ports, both taken
+    let first = 0;
+    for (let attempt = 0; attempt < 20 && first === 0; attempt++) {
+      const low = await blockPort();
+      const high = http.createServer((_req, res) => res.end('other app'));
+      const bound = await new Promise<boolean>((resolve) => {
+        high.once('error', () => resolve(false));
+        high.listen(low + 1, '127.0.0.1', () => resolve(true));
+      });
+      if (bound) {
+        blockers.push(high);
+        first = low;
+      }
+    }
+    expect(first, 'two neighboring free ports to block').toBeGreaterThan(0);
+
+    const h = createHarness();
+    await expect(listenDashboardServer({ ...deps(h), port: first, maxPortAttempts: 2 })).rejects.toThrow(
+      `Ports ${first}-${first + 1} are already in use`,
+    );
+  });
+
   it('closes promptly even while a dashboard is connected to the event stream', async () => {
     const h = createHarness();
     const server = await listenDashboardServer({ ...deps(h), port: 0 });
@@ -274,9 +348,31 @@ describe('listening', () => {
     await stream.body!.getReader().read();
 
     const started = Date.now();
-    await server.close();
-    expect(Date.now() - started).toBeLessThan(1500);
-    controller.abort();
+    try {
+      const outcome = await Promise.race([
+        server.close().then(() => 'closed'),
+        new Promise((resolve) => setTimeout(resolve, 1500, 'still open')),
+      ]);
+      expect(outcome).toBe('closed');
+      expect(Date.now() - started).toBeLessThan(1500);
+    } finally {
+      controller.abort();
+    }
+  });
+
+  it('binds to the loopback interface when started without waiting for it', async () => {
+    const h = createHarness();
+    const started = startDashboardServer({ ...deps(h), port: 0 });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        started.server.once('listening', resolve);
+        started.server.once('error', reject);
+      });
+      expect((started.server.address() as AddressInfo).address).toBe('127.0.0.1');
+      expect(started.hostname).toBe('127.0.0.1');
+    } finally {
+      await started.close();
+    }
   });
 
   it('ships the dashboard page it serves', () => {

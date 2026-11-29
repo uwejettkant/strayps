@@ -1,11 +1,43 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProcessMonitor } from '../src/core/process-monitor.js';
-import type { RawProcessInfo } from '../src/core/processes/types.js';
+import type { PauseOutcome, RawProcessInfo } from '../src/core/processes/types.js';
 import { agent, mcp, OTHER, REPO, setup, VSCODE_HELPER } from './helpers/processes.js';
 
 afterEach(() => {
   vi.useRealTimers();
 });
+
+/**
+ * Like `setup`, with a monotonic clock the test moves by hand, far from the wall clock the scans
+ * are given. `onLook` runs each time pause reads the process table again.
+ */
+function clocked(
+  procs: RawProcessInfo[],
+  options: { processAges?: (pids: number[]) => Map<number, number>; onLook?: (clock: { now: number }) => void } = {},
+) {
+  const clock = { now: 50_000 };
+  const kills: Array<{ pid: number; signal: NodeJS.Signals | undefined }> = [];
+  const alive = new Set(procs.map((p) => p.pid));
+  const table = [...procs];
+  const living = () => table.filter((p) => alive.has(p.pid)).map((p) => ({ ...p }));
+  const monitor = new ProcessMonitor({
+    rootDir: REPO,
+    selfPid: 999_999,
+    processLister: async () => living(),
+    processKiller: (pid, signal) => {
+      kills.push({ pid, signal });
+      return alive.has(pid);
+    },
+    processAlive: (pid) => alive.has(pid),
+    processAges: options.processAges,
+    processTree: () => {
+      options.onLook?.(clock);
+      return living();
+    },
+    monotonicNow: () => clock.now,
+  });
+  return { monitor, kills, procs: table, alive, clock };
+}
 
 describe('ProcessMonitor pause and exit', () => {
   it('continues the processes it holds when strayps exits in any way, also by a crash', async () => {
@@ -109,6 +141,11 @@ describe('ProcessMonitor pause and exit', () => {
     expect(monitor.getPauseTargets().map((t) => t.pid).sort((a, b) => a - b)).toEqual([160, 200, 201]);
     expect(monitor.pauseTargets().pids.sort((a, b) => a - b)).toEqual([160, 200, 201]);
     expect(kills.map((k) => k.pid).sort((a, b) => a - b)).toEqual([160, 200, 201]);
+    // hold() refuses strayps, its wrapper and the agent that started it, whatever offers them:
+    // every SIGSTOP goes through there
+    const internals = monitor as unknown as { hold(pid: number, elapsedSec: number, at: number): boolean };
+    expect([141, 140, 100].map((pid) => internals.hold(pid, 1200, 0))).toEqual([false, false, false]);
+    expect(kills.map((k) => k.pid).sort((a, b) => a - b)).toEqual([160, 200, 201]);
     monitor.resumePaused();
   });
 
@@ -183,6 +220,231 @@ describe('ProcessMonitor pause and exit', () => {
     monitor.pauseTargets();
     monitor.resumePaused();
     expect(process.listeners('exit')).toHaveLength(before);
+  });
+
+  it('never holds what an agent of another repository runs in this one', async () => {
+    const { monitor, kills } = setup([
+      agent(200, OTHER, { cpu: 1 }),
+      // a dev server and a tool call that agent started in the watched repository
+      { pid: 201, ppid: 200, name: 'node', cmd: 'node node_modules/.bin/vite', cwd: REPO, cpu: 1, etime: '02:00' },
+      { pid: 202, ppid: 200, name: 'bash', cmd: 'bash -c make', cwd: REPO, etime: '00:01' },
+      agent(100, REPO, { cpu: 1 }),
+    ]);
+    const listed = await monitor.scan(1_000);
+    expect(listed.find((p) => p.pid === 201)).toMatchObject({ category: 'child', agentPid: 200, inWatchedRepo: true, pauseTarget: false });
+    expect(monitor.getPauseTargets().map((t) => t.pid)).toEqual([100]);
+    expect(monitor.pauseTargets().pids).toEqual([100]);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGSTOP' }]);
+    monitor.resumePaused();
+  });
+
+  it('holds nothing twice when pause is asked again, what the list does not show included', async () => {
+    const { monitor, kills } = setup([
+      agent(100, REPO, { cpu: 1 }),
+      { pid: 105, ppid: 100, name: 'bash', cmd: 'bash -c make', cwd: REPO, etime: '00:01' },
+    ]);
+    await monitor.scan(1_000);
+    expect(monitor.pauseTargets().pids).toEqual([100, 105]);
+    // no scan in between: 105 is still a target the last scan did not list
+    expect(monitor.getPauseTargets()).toEqual([]);
+    expect(monitor.pauseTargets()).toMatchObject({ pids: [], alsoHeld: [] });
+    expect(kills.map((k) => `${k.pid}:${k.signal}`)).toEqual(['100:SIGSTOP', '105:SIGSTOP']);
+    monitor.resumePaused();
+  });
+
+  it('holds the agents before what they run, also when the list shows what they run first', async () => {
+    const { monitor, kills } = setup([
+      agent(100, REPO, { cpu: 1, rssKb: 100_000 }),
+      // a dev server that uses more memory than its agent
+      { pid: 102, ppid: 100, name: 'node', cmd: 'node node_modules/.bin/vite', cwd: REPO, cpu: 1, rssKb: 900_000, etime: '02:00' },
+    ]);
+    await monitor.scan(1_000);
+    const asked = monitor.getPauseTargets();
+    expect(asked.map((t) => t.pid)).toEqual([102, 100]);
+    expect(monitor.pauseTargets(asked).pids).toEqual([100, 102]);
+    expect(kills.map((k) => k.pid)).toEqual([100, 102]);
+    monitor.resumePaused();
+  });
+
+  it('does not count a confirmed process as held when it exited before the answer', async () => {
+    const { monitor, kills, alive } = setup([agent(100, REPO, { cpu: 1 }), mcp(101, 100, { cwd: '/' })]);
+    await monitor.scan(1_000);
+    const asked = monitor.getPauseTargets();
+    // no scan has seen it go
+    alive.delete(101);
+    expect(monitor.pauseTargets(asked).pids).toEqual([100]);
+    expect(kills.map((k) => `${k.pid}:${k.signal}`)).toEqual(['100:SIGSTOP', '101:SIGSTOP']);
+    expect(monitor.getPausedPids()).toEqual([100]);
+    expect(monitor.getProcesses().find((p) => p.pid === 101)?.paused).toBe(false);
+    monitor.resumePaused();
+  });
+
+  it('forgets a hold once the held process is gone', async () => {
+    const { monitor, kills, alive } = setup([
+      agent(100, REPO, { cpu: 1 }),
+      { pid: 105, ppid: 100, name: 'bash', cmd: 'bash -c make', cwd: REPO, etime: '00:01' },
+    ]);
+    await monitor.scan(1_000);
+    expect(monitor.pauseTargets().pids).toEqual([100, 105]);
+    // ended from outside while held: SIGKILL needs no SIGCONT
+    alive.delete(105);
+    await monitor.scan(3_000);
+    expect(monitor.getPausedPids()).toEqual([100]);
+    expect(monitor.resumePaused()).toEqual([100]);
+    expect(kills.filter((k) => k.signal === 'SIGCONT').map((k) => k.pid)).toEqual([100]);
+  });
+
+  it('counts only what resume could continue, and shows nothing as held afterwards', async () => {
+    const { monitor, kills, alive } = setup([agent(100, REPO, { cpu: 1 }), mcp(101, 100, { cwd: '/' })]);
+    await monitor.scan(1_000);
+    monitor.pauseTargets();
+    const resumed = vi.fn();
+    monitor.on('processes-resumed', resumed);
+    // ended from outside while held; no scan has seen that yet
+    alive.delete(101);
+
+    expect(monitor.resumePaused()).toEqual([100]);
+    expect(kills.filter((k) => k.signal === 'SIGCONT').map((k) => k.pid)).toEqual([100, 101]);
+    // the list says so at once, not only after the next scan
+    expect(monitor.getProcesses().filter((p) => p.paused)).toEqual([]);
+    expect(monitor.getPausedPids()).toEqual([]);
+    expect(resumed.mock.calls).toEqual([[[100]]]);
+    // nothing held: nothing to report
+    expect(monitor.resumePaused()).toEqual([]);
+    expect(resumed).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a hold through 2 s of etime rounding, and forgets it once the PID reads 3 s younger than the held process', async () => {
+    const { monitor, procs, clock } = clocked([
+      agent(100, REPO, { cpu: 1 }),
+      { pid: 105, ppid: 100, name: 'node', cmd: 'node node_modules/.bin/vite', cwd: REPO, etime: '10:00' },
+    ]);
+    // the scans get wall-clock times far from the monotonic clock
+    await monitor.scan(1_000_000);
+    expect(monitor.pauseTargets(monitor.getPauseTargets()).pids).toEqual([100, 105]);
+
+    // 2 s later ps reads 105 one second short of 10:02: rounding, still the process it held
+    clock.now += 2_000;
+    procs[0].etime = '10:02';
+    procs[1].etime = '10:01';
+    await monitor.scan(1_002_000);
+    expect(monitor.getPausedPids()).toEqual([100, 105]);
+
+    // 2 s later it still reads 10:01, 3 s short of 10:04: another process has the PID
+    clock.now += 2_000;
+    procs[0].etime = '10:04';
+    await monitor.scan(1_004_000);
+    expect(monitor.getPausedPids()).toEqual([100]);
+    expect(monitor.resumePaused()).toEqual([100]);
+  });
+
+  it('holds a confirmed process ps reads up to 2 s younger than expected, and not one 3 s younger', async () => {
+    let ages = new Map<number, number>();
+    const { monitor, kills, procs, clock } = clocked([agent(100, REPO, { cpu: 1 }), mcp(101, 100, { cwd: '/' })], {
+      processAges: () => ages,
+    });
+    await monitor.scan(1_000);
+    const asked = monitor.getPauseTargets();
+    // 1 s later both should be 601 s old: 100 reads 599, and an unrelated process 598 s old has PID 101
+    clock.now += 1_000;
+    Object.assign(procs[1], { ppid: 1, name: 'cupsd', cmd: '/usr/sbin/cupsd', etime: '09:58' });
+    ages = new Map([[100, 599], [101, 598]]);
+    expect(monitor.pauseTargets(asked)).toMatchObject({ pids: [100], gone: [101] });
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGSTOP' }]);
+    monitor.resumePaused();
+  });
+
+  it('takes an unlisted process for the one it showed within 2 s of its start time, and a younger one under its PID for one started since', async () => {
+    // a tool call younger than the listing threshold: only its start time tells it from another one
+    const shell = (etime: string): RawProcessInfo => ({ pid: 105, ppid: 100, name: 'bash', cmd: 'bash -c make', cwd: REPO, etime });
+    // etime has whole seconds: 2.5 s later it reads 0:03
+    const same = clocked([agent(100, REPO, { cpu: 1 }), shell('00:01')]);
+    await same.monitor.scan(1_000);
+    const asked = same.monitor.getPauseTargets();
+    expect(asked.find((t) => t.pid === 105)).toMatchObject({ listed: false });
+    same.clock.now += 2_500;
+    same.procs[0].etime = '10:02';
+    same.procs[1].etime = '00:03';
+    await same.monitor.scan(3_500);
+    expect(same.monitor.pauseTargets(asked)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [], belowEnding: [] });
+    same.monitor.resumePaused();
+
+    // the call ended and the agent's next tool call got its PID: held as started since
+    const reused = clocked([agent(100, REPO, { cpu: 1 }), shell('00:01')]);
+    await reused.monitor.scan(1_000);
+    const shown = reused.monitor.getPauseTargets();
+    reused.clock.now += 2_000;
+    reused.procs[0].etime = '10:02';
+    reused.procs[1].etime = '00:00';
+    await reused.monitor.scan(3_000);
+    expect(reused.monitor.pauseTargets(shown)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [105], belowEnding: [] });
+    reused.monitor.resumePaused();
+  });
+
+  it('does not take a process of unknown age for the one it showed once the ages can be read again', async () => {
+    // Without ps the fallback lister reads no ages; a PID it showed then may name another process
+    // by the time ps works again, and only "started since" is true of it
+    const { monitor, procs } = setup([
+      agent(100, REPO, { cpu: 1 }),
+      { pid: 105, ppid: 100, name: 'bash', cmd: 'bash -c make', cwd: REPO },
+    ]);
+    await monitor.scan(1_000);
+    const asked = monitor.getPauseTargets();
+    expect(asked.find((t) => t.pid === 105)).toMatchObject({ listed: false, startedAt: undefined });
+    procs[1].etime = '00:01';
+    await monitor.scan(3_000);
+    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [105], belowEnding: [] });
+    monitor.resumePaused();
+  });
+
+  it('keeps holding what its second look held while a scan that had already listed it was waiting', async () => {
+    // The scan listed 110 at 5 s, then waited 5 s for lsof; pause held 110 from a new look at 10 s.
+    // Against the age in that older list it looked like another process, was forgotten, and stayed stopped
+    let clock = 40_000;
+    const table: RawProcessInfo[] = [agent(100, REPO, { cpu: 1 })];
+    let gate: Promise<void> | null = null;
+    let open: () => void = () => {};
+    const monitor = new ProcessMonitor({
+      rootDir: REPO,
+      selfPid: 999_999,
+      processLister: async () => table.map((p) => ({ ...p })),
+      cwdResolver: async () => {
+        if (gate) await gate;
+        return new Map();
+      },
+      processKiller: (pid) => table.some((p) => p.pid === pid),
+      processTree: () => table.map((p) => ({ ...p })),
+      monotonicNow: () => clock,
+    });
+    await monitor.scan(1_000);
+    const asked = monitor.getPauseTargets();
+
+    // the agent starts a test run while the question is open; a scan lists it and waits for lsof
+    clock = 52_000;
+    table[0].etime = '10:12';
+    table.push({ pid: 110, ppid: 100, name: 'node', cmd: 'node node_modules/.bin/vitest run', cwd: REPO, etime: '00:05' });
+    gate = new Promise((resolve) => {
+      open = resolve;
+    });
+    const scanning = monitor.scan(13_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    clock = 57_000;
+    table[0].etime = '10:17';
+    table[1].etime = '00:10';
+    expect(monitor.pauseTargets(asked)).toMatchObject({ pids: [100, 110], alsoHeld: [110] });
+    open();
+    const listed = await scanning;
+    expect(listed.find((p) => p.pid === 110)).toMatchObject({ paused: true });
+    expect(monitor.getPausedPids().sort((a, b) => a - b)).toEqual([100, 110]);
+
+    // and the scan after it, 2 s later
+    gate = null;
+    clock = 59_000;
+    table[0].etime = '10:19';
+    table[1].etime = '00:12';
+    await monitor.scan(15_000);
+    expect(monitor.getPausedPids().sort((a, b) => a - b)).toEqual([100, 110]);
+    expect(monitor.resumePaused().sort((a, b) => a - b)).toEqual([100, 110]);
   });
 });
 
@@ -750,6 +1012,108 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
     ages = new Map([[100, 600], [110, 1]]);
     expect(monitor.pauseTargets(asked)).toMatchObject({ pids: [100], alsoHeld: [] });
     expect(kills).toEqual([{ pid: 100, signal: 'SIGSTOP' }]);
+    monitor.resumePaused();
+  });
+
+  it('asks about an agent below a subagent being ended together with what that agent runs', async () => {
+    // What is left to a process being ended reaches up to the nearest agent, not beyond it
+    const { monitor, kills } = setup([
+      agent(100, REPO, { cpu: 1 }),
+      agent(200, REPO, { ppid: 100, cpu: 1 }),
+      agent(210, REPO, { ppid: 200, name: 'codex', cmd: 'codex exec', cpu: 1 }),
+      { pid: 211, ppid: 210, name: 'node', cmd: 'node node_modules/.bin/vitest', cwd: REPO, etime: '02:00' },
+      { pid: 212, ppid: 210, name: 'bash', cmd: 'bash -c make', cwd: REPO, etime: '00:01' },
+    ]);
+    await monitor.scan(1_000);
+    expect(monitor.killProcess(200)).toBe(true);
+    await monitor.scan(3_000);
+    expect(monitor.getProcesses().find((p) => p.pid === 211)).toMatchObject({ agentPid: 210, pauseTarget: true });
+
+    const asked = monitor.getPauseTargets();
+    expect(asked.map((t) => t.pid).sort((a, b) => a - b)).toEqual([100, 210, 211, 212]);
+    expect(monitor.pauseTargets(asked)).toMatchObject({ pids: [100, 210, 211, 212], notAsked: [], belowEnding: [] });
+    expect(kills.map((k) => `${k.pid}:${k.signal}`)).toEqual(['200:SIGTERM', '100:SIGSTOP', '210:SIGSTOP', '211:SIGSTOP', '212:SIGSTOP']);
+    monitor.resumePaused();
+  });
+
+  it('does not name a process below a process being ended once it has exited', async () => {
+    const { monitor, alive } = setup([
+      agent(100, REPO, { cpu: 1 }),
+      { pid: 102, ppid: 100, name: 'node', cmd: 'node node_modules/.bin/vite', cwd: REPO, etime: '02:00' },
+      { pid: 103, ppid: 102, name: 'node', cmd: 'node vite-worker.js', cwd: REPO, etime: '02:00' },
+      { pid: 104, ppid: 102, name: 'bash', cmd: 'bash -c esbuild', cwd: REPO, etime: '00:01' },
+    ]);
+    await monitor.scan(1_000);
+    const before = monitor.getPauseTargets();
+    expect(monitor.killProcess(102)).toBe(true);
+    // the worker exits with it before the answer; no scan has seen that
+    alive.delete(103);
+    expect(monitor.pauseTargets(before)).toMatchObject({ pids: [100], belowEnding: [104] });
+    monitor.resumePaused();
+  });
+
+  it('does not name a process it holds already as one below a process being ended', async () => {
+    // reachable through the library, where a confirmation can name a single process
+    const { monitor } = setup([
+      agent(100, REPO, { cpu: 1 }),
+      { pid: 102, ppid: 100, name: 'node', cmd: 'node node_modules/.bin/vite', cwd: REPO, etime: '02:00' },
+      { pid: 103, ppid: 102, name: 'node', cmd: 'node vite-worker.js', cwd: REPO, etime: '02:00' },
+    ]);
+    await monitor.scan(1_000);
+    expect(monitor.pauseTargets(monitor.getPauseTargets().filter((t) => t.pid === 103)).pids).toEqual([103]);
+    expect(monitor.killProcess(102)).toBe(true);
+
+    expect(monitor.pauseTargets(monitor.getPauseTargets())).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [] });
+    expect(monitor.getPausedPids().sort((a, b) => a - b)).toEqual([100, 103]);
+    monitor.resumePaused();
+  });
+
+  it('stops holding once its looks take longer than 1.5 s, and names what it found instead', async () => {
+    // the answer runs synchronously: a slow ps must not freeze the screen and delay signal handling
+    const run = async (lookMs: number) => {
+      const { monitor, kills, procs, alive } = clocked([agent(100, REPO, { cpu: 1 })], {
+        onLook: (clock) => {
+          clock.now += lookMs;
+        },
+      });
+      await monitor.scan(1_000);
+      const asked = monitor.getPauseTargets();
+      procs.push({ pid: 110, ppid: 100, name: 'bash', cmd: 'bash -c npm test', cwd: REPO, etime: '00:01' });
+      alive.add(110);
+      const outcome = monitor.pauseTargets(asked);
+      monitor.resumePaused();
+      return { outcome, held: kills.filter((k) => k.signal === 'SIGSTOP').map((k) => k.pid) };
+    };
+    expect(await run(1_501)).toEqual({
+      outcome: { pids: [100], gone: [], notAsked: [110], alsoHeld: [], belowEnding: [] },
+      held: [100],
+    });
+    // a look of exactly 1.5 s still holds what it found
+    expect(await run(1_500)).toEqual({
+      outcome: { pids: [100, 110], gone: [], notAsked: [], alsoHeld: [110], belowEnding: [] },
+      held: [100, 110],
+    });
+  });
+
+  it('holds what the last scan saw when reading the process table again throws', async () => {
+    const { monitor, kills, procs, alive } = setup([agent(100, REPO, { cpu: 1 })], {
+      processTree: () => {
+        throw new Error('ps: fork failed');
+      },
+    });
+    const t0 = 1_000_000;
+    await monitor.scan(t0);
+    const asked = monitor.getPauseTargets();
+    procs.push({ pid: 110, ppid: 100, name: 'bash', cmd: 'bash -c npm test', cwd: REPO, etime: '00:01' });
+    alive.add(110);
+    await monitor.scan(t0 + 2_000);
+
+    let outcome: PauseOutcome | undefined;
+    expect(() => {
+      outcome = monitor.pauseTargets(asked);
+    }).not.toThrow();
+    expect(outcome).toEqual({ pids: [100, 110], gone: [], notAsked: [], alsoHeld: [110], belowEnding: [] });
+    expect(kills.map((k) => k.pid)).toEqual([100, 110]);
     monitor.resumePaused();
   });
 });

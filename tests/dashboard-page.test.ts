@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 const htmlPath = path.resolve(__dirname, '../src/ui/public/index.html');
 const html = fs.readFileSync(htmlPath, 'utf-8');
+const packageVersion = (JSON.parse(fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf-8')) as { version: string }).version;
 
 interface FakeElement {
   id: string;
@@ -61,11 +62,14 @@ function loadDashboard() {
     return elements.get(id)!;
   };
 
+  const streams: FakeEventSource[] = [];
   class FakeEventSource {
     onopen: (() => void) | null = null;
     onmessage: ((event: { data: string }) => void) | null = null;
     onerror: (() => void) | null = null;
-    constructor(public url: string) {}
+    constructor(public url: string) {
+      streams.push(this);
+    }
   }
 
   const context = vm.createContext({
@@ -94,7 +98,7 @@ function loadDashboard() {
     renderStatus: (state: unknown) => void;
     esc: (value: unknown) => string;
   };
-  return { api, elements, getElementById, requests, documentListeners };
+  return { api, context: context as Record<string, unknown>, elements, getElementById, requests, documentListeners, streams };
 }
 
 const HOSTILE = `<img src=x onerror="fetch('/api/panic',{method:'POST'})">`;
@@ -117,7 +121,9 @@ describe('dashboard page', () => {
     expect(scripts).toEqual(['<script nonce="__STRAYPS_NONCE__">']);
     expect(html.match(/<style\b[^>]*>/g)).toEqual(['<style nonce="__STRAYPS_NONCE__">']);
     expect(html).not.toMatch(/\sstyle\s*=/i);
-    expect(html).not.toContain('v0.1.0');
+    // the version is filled in by the server from package.json, never written into the page
+    expect(html).toContain('v__STRAYPS_VERSION__');
+    expect(html).not.toContain(`v${packageVersion}`);
   });
 
   it('is a view only: no token, no buttons, no dialogs, and its script only reads', async () => {
@@ -188,7 +194,7 @@ describe('dashboard page', () => {
             host: `<u>VS Code</u>`,
             uptime: `<s>1d</s>`,
             memoryMb: 12.5,
-            cpu: 0,
+            cpu: `<b>9</b>`,
             inWatchedRepo: false,
           },
           { pid: `1); alert(1); (`, status: 'ACTIVE', category: 'agent', cmd: 'claude', memoryMb: 1, cpu: 0, inWatchedRepo: true },
@@ -197,7 +203,9 @@ describe('dashboard page', () => {
     );
 
     const markup = getElementById('process-list').innerHTML;
-    for (const tag of ['<img', '<i>', '<u>', '<s>', '<script']) {
+    // a CPU value that is not a number shows as 0, never as markup
+    expect(markup).toContain('CPU: 0.0%');
+    for (const tag of ['<img', '<i>', '<u>', '<s>', '<b>', '<script']) {
       expect(markup, tag).not.toContain(tag);
     }
     expect(markup).toContain('PID 4711');
@@ -221,6 +229,67 @@ describe('dashboard page', () => {
     const markup = getElementById('process-list').innerHTML;
     expect(markup).not.toMatch(/[؜‎‏‪-‮⁦-⁩]/);
     expect(markup).toContain('a?gnp.exe ?x?');
+
+    // every one of them, the marks and isolates too, as sanitize() does in the terminal
+    const every = '؜‎‏‪‫‬‭‮⁦⁧⁨⁩';
+    api.renderStatus(
+      stateWith({ processes: [{ pid: 2, status: 'ACTIVE', category: 'agent', cmd: `node ${every}`, memoryMb: 1, cpu: 0 }] }),
+    );
+    const all = getElementById('process-list').innerHTML;
+    expect(all).not.toMatch(/[؜‎‏‪-‮⁦-⁩]/);
+    expect(all).toContain(`node ${'?'.repeat(12)}`);
+  });
+
+  it('shows the repository path and the settings as text, never as markup', () => {
+    // .strayps.json can be written by the agent being watched, and the path names a directory
+    const { api, getElementById } = loadDashboard();
+    api.renderStatus(
+      stateWith({
+        rootDir: `/work/${HOSTILE}`,
+        config: { agents: ['vibe', `<b>x</b>`], limits: { mcpSilenceTimeoutSec: `<i>45</i>`, staleSessionHours: `<u>6</u>` } },
+      }),
+    );
+    for (const [id, text] of [
+      ['repo-path', `/work/${HOSTILE}`],
+      ['agent-names', 'vibe, <b>x</b>'],
+    ] as const) {
+      expect(getElementById(id).textContent, id).toBe(text);
+      expect(getElementById(id).innerHTML, id).toBe('');
+    }
+    const limit = getElementById('metric-silence-limit');
+    expect(limit.textContent).toContain('quiet for <i>45</i>s');
+    expect(limit.textContent).toContain('older than <u>6</u>h');
+    expect(limit.innerHTML).toBe('');
+  });
+
+  it('renders what its event stream sends, and never runs a message as code', () => {
+    const { api, context, getElementById, streams } = loadDashboard();
+    expect(streams.map((s) => s.url)).toEqual(['/api/events']);
+    const [stream] = streams;
+
+    stream.onmessage!({
+      data: JSON.stringify({
+        type: 'status',
+        status: stateWith({ processes: [{ pid: 4711, status: 'ACTIVE', category: 'agent', cmd: `claude ${HOSTILE}`, memoryMb: 1, cpu: 0 }] }),
+      }),
+    });
+    const markup = getElementById('process-list').innerHTML;
+    expect(markup).toContain('PID 4711');
+    expect(markup).not.toContain('<img');
+
+    // a message that is not JSON is dropped, never evaluated, and leaves the view as it was
+    stream.onmessage!({ data: '(globalThis.pwned = true, {"status": null})' });
+    stream.onmessage!({ data: '{"status": ' });
+    expect(context.pwned).toBeUndefined();
+    expect(getElementById('process-list').innerHTML).toBe(markup);
+
+    stream.onerror!();
+    expect(getElementById('connection-text').textContent).toBe('stream: reconnecting...');
+    stream.onopen!();
+    expect(getElementById('connection-text').textContent).toBe('stream: connected');
+    // the view is still the one the stream sent
+    api.renderStatus(null);
+    expect(getElementById('process-list').innerHTML).toBe(markup);
   });
 
   it('labels a process by where it really runs, and never as safe to kill', () => {
@@ -233,15 +302,24 @@ describe('dashboard page', () => {
           { ...proc, pid: 2, inWatchedRepo: false, status: 'STALE' },
           { ...proc, pid: 3, inWatchedRepo: false, host: 'detached', status: 'FROZEN', category: 'mcp' },
           { ...proc, pid: 4, inWatchedRepo: true, pauseTarget: true, paused: true },
+          // where it works and whether pause holds it are separate facts: a dev server in this repo
+          // that no agent started, and a tool an agent of this repo runs somewhere else
+          { ...proc, pid: 5, inWatchedRepo: true, pauseTarget: false, category: 'child' },
+          { ...proc, pid: 6, inWatchedRepo: false, pauseTarget: true, category: 'child' },
         ],
       }),
     );
     const markup = getElementById('process-list').innerHTML;
-    expect(markup.match(/THIS REPO/g)).toHaveLength(2);
-    expect(markup.match(/ELSEWHERE/g)).toHaveLength(1);
+    expect(markup.match(/THIS REPO/g)).toHaveLength(3);
+    expect(markup.match(/ELSEWHERE/g)).toHaveLength(2);
     expect(markup.match(/DETACHED/g)).toHaveLength(1);
-    expect(markup.match(/AGENT TREE/g)).toHaveLength(1);
+    expect(markup.match(/AGENT TREE/g)).toHaveLength(2);
     expect(markup.match(/PAUSED/g)).toHaveLength(1);
+    const row = (pid: number) => markup.split('PID ').find((part) => part.startsWith(`${pid}<`)) ?? '';
+    expect(row(5)).toContain('THIS REPO');
+    expect(row(5)).not.toContain('AGENT TREE');
+    expect(row(6)).toContain('ELSEWHERE');
+    expect(row(6)).toContain('AGENT TREE');
     expect(markup).not.toMatch(/safe to kill|kill stale/i);
     expect(getElementById('metric-silence-limit').textContent).not.toMatch(/safe to kill|reclaimable/i);
   });

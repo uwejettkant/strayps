@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyStatus,
   type ClassifyLimits,
+  formatDuration,
   type ProcessFacts,
   STALE_CPU_BUDGET_SEC,
   STALE_QUIET_SEC,
@@ -33,6 +34,16 @@ const facts = (extra: Partial<ProcessFacts> = {}): ProcessFacts => ({
   silenceSec: 600,
   paused: false,
   ...extra,
+});
+
+describe('durations in reasons', () => {
+  it('writes seconds below a minute, minutes below an hour, then hours and minutes', () => {
+    expect(formatDuration(59)).toBe('59s');
+    expect(formatDuration(60)).toBe('1m');
+    expect(formatDuration(3599)).toBe('59m');
+    expect(formatDuration(3600)).toBe('1h 0m');
+    expect(formatDuration(3661)).toBe('1h 1m');
+  });
 });
 
 describe('process status rules', () => {
@@ -76,6 +87,30 @@ describe('process status rules', () => {
     expect(classifyStatus({ ...orphan, category: 'agent' }, limits).status).not.toBe('FROZEN');
     expect(classifyStatus({ ...orphan, elapsedSec: limits.mcpSilenceTimeoutSec }, limits).status).toBe('FROZEN');
     expect(classifyStatus({ ...orphan, elapsedSec: limits.mcpSilenceTimeoutSec - 1 }, limits).status).not.toBe('FROZEN');
+    // an orphan that still works is not frozen
+    expect(classifyStatus({ ...orphan, hasCpuActivity: true }, limits).status).toBe('ACTIVE');
+  });
+
+  it('uses the configured thresholds, never the defaults', () => {
+    // a lower age setting makes a 2 h session old enough, a higher one keeps a 7 h session young
+    const hourly: ClassifyLimits = { ...limits, staleSessionSec: 3600 };
+    expect(classifyStatus(facts({ elapsedSec: 2 * 3600, formattedUptime: '2h 0m' }), hourly).status).toBe('STALE');
+    expect(classifyStatus(facts(), { ...limits, staleSessionSec: 8 * 3600 }).status).toBe('IDLE');
+
+    // the window for "started a process" is the configured one
+    const shortWindow: ClassifyLimits = { ...limits, staleQuietSec: 120 };
+    expect(classifyStatus(facts({ sinceNewChildMs: 200_000 }), shortWindow).status).toBe('STALE');
+    expect(classifyStatus(facts({ sinceNewChildMs: 100_000 }), shortWindow).reason).toContain('in use: started a process 1m ago');
+    expect(classifyStatus(facts({ usedInWindowSec: undefined }), shortWindow).reason).toContain('watching for 2m whether');
+
+    // the silence timeout decides frozen and quiet
+    const patient: ClassifyLimits = { ...limits, mcpSilenceTimeoutSec: 120 };
+    const orphan = facts({ category: 'child', ppid: 1, pgid: 300, cwd: undefined, displayCwd: undefined, elapsedSec: 60 });
+    expect(classifyStatus(orphan, patient).status).not.toBe('FROZEN');
+    expect(classifyStatus({ ...orphan, elapsedSec: 120 }, patient).status).toBe('FROZEN');
+    const tool = facts({ category: 'child', cwd: '/work/repo', belongsToWatchedRepo: true, elapsedSec: 600, silenceSec: 60 });
+    expect(classifyStatus(tool, patient).reason).toBe('Active in current repository');
+    expect(classifyStatus({ ...tool, silenceSec: 120 }, patient).reason).toBe('Quiet: no CPU activity for 120s');
   });
 
   it('calls a process quiet from the silence timeout on, and quiet is not frozen', () => {
@@ -99,6 +134,42 @@ describe('process status rules', () => {
     const withCwd = facts({ category: 'mcp', cmd: 'node some-mcp-server', cwd: '/work/other', displayCwd: '/work/other' });
     expect(classifyStatus({ ...withCwd, host: 'VS Code' }, limits).status).toBe('STANDBY');
     expect(classifyStatus({ ...withCwd, host: 'terminal' }, limits).status).toBe('STALE');
+    // nor one whose editor is gone: only a living parent chain holds it
+    expect(classifyStatus({ ...noCwd, host: 'VS Code', hasLiveParentChain: false }, limits).status).toBe('STALE');
+    expect(classifyStatus({ ...withCwd, host: 'VS Code', hasLiveParentChain: false }, limits).status).toBe('STALE');
+  });
+
+  it('calls an MCP server without a working directory stale only when it is old, measured idle, outside the watched session and an MCP server', () => {
+    const noCwd = facts({ category: 'mcp', cmd: 'node some-mcp-server', cwd: undefined, displayCwd: undefined, host: 'terminal' });
+    expect(classifyStatus(noCwd, limits)).toEqual({
+      status: 'STALE',
+      reason: 'MCP process without a working directory, running for 7h 0m, idle: no new process and 1.00 s CPU time in the last 10m, attached to terminal',
+    });
+    // younger than the age setting: waiting for its next tool call
+    expect(classifyStatus({ ...noCwd, elapsedSec: 5 * 3600 }, limits).status).toBe('STANDBY');
+    // not watched for the whole window yet, or started a process in it
+    expect(classifyStatus({ ...noCwd, usedInWindowSec: undefined }, limits).status).toBe('STANDBY');
+    expect(classifyStatus({ ...noCwd, sinceNewChildMs: 60_000 }, limits).status).toBe('STANDBY');
+    // part of the watched session
+    expect(classifyStatus({ ...noCwd, belongsToWatchedRepo: true }, limits).status).toBe('STANDBY');
+    // an agent or a child whose working directory cannot be read is not judged by this rule
+    expect(classifyStatus({ ...noCwd, category: 'agent' }, limits).status).toBe('IDLE');
+    expect(classifyStatus({ ...noCwd, category: 'child' }, limits).status).toBe('IDLE');
+  });
+
+  it('calls an MCP server standby only while it waits and its parent chain is alive', () => {
+    const server = facts({ category: 'mcp', cmd: 'node some-mcp-server', cwd: undefined, displayCwd: undefined, elapsedSec: 600, formattedUptime: '10m 0s', silenceSec: 10 });
+    expect(classifyStatus(server, limits).status).toBe('STANDBY');
+    // working: active, and the reason says how long it runs and where it hangs off
+    expect(classifyStatus({ ...server, hasCpuActivity: true, host: 'VS Code' }, limits)).toEqual({
+      status: 'ACTIVE',
+      reason: 'Running for 10m 0s, attached to VS Code',
+    });
+    // its parent chain is gone: idle, never "parent alive"
+    expect(classifyStatus({ ...server, hasLiveParentChain: false }, limits)).toEqual({
+      status: 'IDLE',
+      reason: 'Idle MCP process waiting for requests',
+    });
   });
 
   it('keeps an idle MCP server or child of a non-stale agent out of STALE, while a sub-agent is judged on its own', () => {
@@ -127,6 +198,9 @@ describe('process status rules', () => {
     });
     const elsewhere = facts({ cmd: 'node node_modules/.bin/vite', category: 'child', elapsedSec: 100, formattedUptime: '1m 40s' });
     expect(classifyStatus(elsewhere, limits).reason).toBe('Session in /work/other (open for 1m 40s)');
+    for (const cmd of ['node node_modules/.bin/next dev', 'node node_modules/.bin/turbopack dev', 'node dist/cli.js test-server']) {
+      expect(classifyStatus({ ...vite, cmd }, limits).reason, cmd).toBe('Running dev server in current repository (7h 0m)');
+    }
   });
 
   it('never calls an agent of the watched repository stale, however old and quiet', () => {

@@ -43,6 +43,8 @@ describe('ProcessTree', () => {
   it('names the process itself first, then its ancestors, in as many steps as a walk up takes', () => {
     expect(tree.selfAndAncestors(40)).toEqual([40, 30, 20, 10]);
     expect(tree.selfAndAncestors(1)).toEqual([]);
+    expect(tree.selfAndAncestors(0)).toEqual([]);
+    expect(tree.selfAndAncestors(-5)).toEqual([]);
     const chain = new ProcessTree(Array.from({ length: 40 }, (_, i) => proc(100 + i, i === 0 ? 1 : 99 + i)));
     expect(chain.ancestors(139)).toHaveLength(MAX_TREE_DEPTH);
     expect(chain.selfAndAncestors(139)).toEqual([139, ...chain.ancestors(139).slice(0, MAX_TREE_DEPTH - 1)]);

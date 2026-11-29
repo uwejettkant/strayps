@@ -1,8 +1,9 @@
 import os from 'node:os';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProcessMonitor } from '../src/core/process-monitor.js';
-import { redactSecrets } from '../src/core/processes/command-line.js';
-import { MEMORY_READ_INTERVAL_MS } from '../src/core/processes/memory.js';
+import { formatReadableCmd, redactSecrets } from '../src/core/processes/command-line.js';
+import { homeDirectory } from '../src/core/processes/cwd.js';
+import { formatMemory, MEMORY_READ_INTERVAL_MS, sumMemory } from '../src/core/processes/memory.js';
 import { defaultProcessAges } from '../src/core/processes/system.js';
 import { createHarness } from './helpers/harness.js';
 import { agent, mcp, OTHER, REPO, setup } from './helpers/processes.js';
@@ -17,6 +18,28 @@ describe('ProcessMonitor bookkeeping', () => {
     expect(h.monitor.killProcess(300)).toBe(true);
     await h.monitor.scan();
     expect([state.cpuSamples.has(300), state.children.has(300), state.footprints.has(300)]).toEqual([false, false, false]);
+  });
+
+  it('keeps the first-seen time of a process across scans, and starts it over when its PID names a younger process', async () => {
+    const { monitor, procs } = setup([agent(300, OTHER, { etime: '10:00', cpuTimeSec: 5 })]);
+    const t0 = 1_000_000;
+    expect((await monitor.scan(t0))[0].firstSeenAt).toBe(t0);
+    // ps reads the age from the wall clock: a second less is the same process
+    procs[0].etime = '09:59';
+    expect((await monitor.scan(t0 + 2_000))[0].firstSeenAt).toBe(t0);
+    procs[0].etime = '00:03';
+    expect((await monitor.scan(t0 + 4_000))[0].firstSeenAt).toBe(t0 + 4_000);
+  });
+
+  it('places the start of a process on the monotonic clock, from its age as ps read it', async () => {
+    const monitor = new ProcessMonitor({
+      rootDir: REPO,
+      selfPid: 999_999,
+      processLister: async () => [agent(100, REPO, { etime: '00:30' })],
+      monotonicNow: () => 50_000,
+    });
+    const [proc] = await monitor.scan(1_000);
+    expect(proc).toMatchObject({ elapsedSec: 30, startedAt: 20_000 });
   });
 
   it('reads the age of several processes with one ps call, and keeps those it found', () => {
@@ -66,6 +89,9 @@ describe('secrets in command lines', () => {
         'x AIzaSyA1234567890abcdefghijklmnopqrstu AKIAIOSFODNN7EXAMPLE npm_abcdefghijklmnopqrstuvwxyz0123456789 glpat-abcdefghij1234567890',
         'x [redacted] [redacted] [redacted] [redacted]',
       ],
+      ['x sk-proj-abcdefghij1234 xoxb-1234567890-abcdefghij github_pat_11ABCDEFG0123456789_abcdefghij', 'x [redacted] [redacted] [redacted]'],
+      // a bearer token outside a header a pattern knows
+      ['mcp-remote https://mcp.example.com/sse --header Bearer abcdefghijklmnop', 'mcp-remote https://mcp.example.com/sse --header Bearer [redacted]'],
     ];
     for (const [cmd, shown] of cases) expect(redactSecrets(cmd), cmd).toBe(shown);
 
@@ -94,6 +120,7 @@ describe('secrets in command lines', () => {
       'claude --model claude-sonnet-5-5 --permission-mode acceptEdits',
       'x --token',
       'x --token= y',
+      'env API_TOKEN= node server.js',
     ]) {
       expect(redactSecrets(cmd), cmd).toBe(cmd);
     }
@@ -150,6 +177,18 @@ describe('secrets in command lines', () => {
   });
 });
 
+describe('readable command lines', () => {
+  it('shows the script of a .bin wrapper, Claude Code with its model, and cuts long lines at 100 characters', () => {
+    expect(formatReadableCmd('node', 'node /x/node_modules/.bin/some-mcp-server --port 3000')).toBe('node .bin/some-mcp-server');
+    expect(formatReadableCmd('node', 'node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js --model claude-sonnet-5-5')).toBe(
+      'claude-code (claude-sonnet-5-5)',
+    );
+    const long = `python3 /srv/tools/worker.py ${'a'.repeat(120)}`;
+    expect(formatReadableCmd('python3', long)).toBe(`${long.slice(0, 97)}...`);
+    expect(formatReadableCmd('python3', 'python3 /srv/tools/worker.py')).toBe('python3 /srv/tools/worker.py');
+  });
+});
+
 describe('working directories', () => {
   it('shortens the home directory to ~, but not a directory whose name only starts like it', async () => {
     // /Users/x-backup/repo was shown as ~-backup/repo (external audit, 21.11.2026)
@@ -160,9 +199,42 @@ describe('working directories', () => {
     expect(byPid.get(200)).toBe(`${home}-backup/repo`);
     expect(byPid.get(300)).toBe('~');
   });
+
+  describe('with a home directory from the environment', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('compares the home directory without a trailing slash', async () => {
+      vi.stubEnv('HOME', '/Users/example/');
+      expect(homeDirectory()).toBe('/Users/example');
+      const { monitor } = setup([agent(100, '/Users/example/projects/app'), agent(200, '/Users/example')]);
+      const byPid = new Map((await monitor.scan(1_000)).map((p) => [p.pid, p.cwd]));
+      expect(byPid.get(100)).toBe('~/projects/app');
+      expect(byPid.get(200)).toBe('~');
+    });
+
+    it('never shortens a path when the home directory is the root directory', async () => {
+      vi.stubEnv('HOME', '/');
+      const { monitor } = setup([agent(100, '/work/app')]);
+      const [proc] = await monitor.scan(1_000);
+      expect(proc.cwd).toBe('/work/app');
+    });
+  });
 });
 
 describe('memory', () => {
+  it('marks RSS as approximate, alone and in a sum with a footprint', () => {
+    expect(formatMemory(263, false)).toBe('263.0 MB');
+    expect(formatMemory(12.34, true)).toBe('~12.3 MB');
+    expect(formatMemory(12.6, false, 0)).toBe('13 MB');
+    const footprint = { memoryMb: 200, memorySource: 'footprint' as const };
+    const rss = { memoryMb: 50, memorySource: 'rss' as const };
+    expect(sumMemory([footprint, footprint])).toBe('400 MB');
+    expect(sumMemory([footprint, rss])).toBe('~250 MB');
+    expect(sumMemory([])).toBe('0 MB');
+  });
+
   // RSS was wrong both ways: an idle MCP server showed 12 KB RSS and 24 MB footprint, a Claude
   // session 486 MB RSS and 263 MB footprint (measured on 20.11.2026)
   function withReader(reader: (pids: number[]) => Promise<Map<number, number>>) {
@@ -206,6 +278,20 @@ describe('memory', () => {
 
     await monitor.scan(t0 + MEMORY_READ_INTERVAL_MS);
     expect(calls).toHaveLength(2);
+  });
+
+  it('drops the footprint of a PID that now names a younger process, unless it was read in that scan', async () => {
+    const { monitor, procs } = withReader(async (pids) => new Map(pids.map((pid) => [pid, 50 * MB])));
+    const t0 = 1_000_000;
+    await monitor.scan(t0);
+    // between two reads: the value belonged to the process that had the PID before
+    procs[1] = { ...procs[1], etime: '00:01' };
+    const between = (await monitor.scan(t0 + 2_000)).find((p) => p.pid === 101)!;
+    expect(between).toMatchObject({ memorySource: 'rss', memoryMb: 0 });
+    // read in the same scan: the value is the new process's own
+    procs[0] = { ...procs[0], etime: '00:02' };
+    const read = (await monitor.scan(t0 + MEMORY_READ_INTERVAL_MS)).find((p) => p.pid === 100)!;
+    expect(read).toMatchObject({ memorySource: 'footprint', memoryMb: 50 });
   });
 
   it('falls back to RSS for good when the system has no footprint tool, and for one read on any other failure', async () => {

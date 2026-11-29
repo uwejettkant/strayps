@@ -39,6 +39,8 @@ describe('MonitorSession', () => {
 
     expect(h.session.killProcess(4242)).toMatchObject({ ok: false, error: expect.stringContaining('not a monitored') });
     expect(h.session.killProcess(-1)).toMatchObject({ ok: false, error: 'Invalid PID' });
+    // kill(0) would signal the whole process group of strayps
+    expect(h.session.killProcess(0)).toMatchObject({ ok: false, error: 'Invalid PID' });
     expect(h.session.killProcess(1.5)).toMatchObject({ ok: false, error: 'Invalid PID' });
     expect(h.kills).toEqual([]);
 
@@ -115,11 +117,21 @@ describe('MonitorSession', () => {
         { pid: 801, ppid: 800, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-hub', etime: '05:00:00' },
         { pid: 802, ppid: 800, name: 'claude', cmd: 'claude', cwd: home, etime: '04:00:00' },
         { pid: 803, ppid: 800, name: 'claude', cmd: 'claude', cwd: `${home}/work/other`, etime: '04:00:00' },
+        // started from '/', both of them: '/' is not a shared repository either
+        { pid: 900, name: 'nvim', cmd: 'nvim', cwd: '/', etime: '05:00:00' },
+        { pid: 901, ppid: 900, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-hub', etime: '05:00:00' },
+        { pid: 902, ppid: 900, name: 'claude', cmd: 'claude', cwd: '/', etime: '04:00:00' },
+        // nothing known about where either of them works: not known to be the same directory
+        { pid: 950, name: 'nvim', cmd: 'nvim', etime: '05:00:00' },
+        { pid: 951, ppid: 950, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-hub', etime: '05:00:00' },
+        { pid: 952, ppid: 950, name: 'codex', cmd: 'codex', etime: '04:00:00' },
       ],
     });
     await h.monitor.scan();
     expect(h.session.getKillPlan(700)!.alsoEnds.map((p) => p.pid)).toEqual([705, 701]);
     expect(h.session.getKillPlan(800)!.alsoEnds.map((p) => p.pid)).toEqual([801]);
+    expect(h.session.getKillPlan(900)!.alsoEnds.map((p) => p.pid)).toEqual([901]);
+    expect(h.session.getKillPlan(950)!.alsoEnds.map((p) => p.pid)).toEqual([951]);
   });
 
   it('treats the home directory as home also when HOME ends with a slash', async () => {
@@ -155,10 +167,27 @@ describe('MonitorSession', () => {
         { pid: 403, ppid: 402, name: 'node', cmd: 'node node_modules/.bin/next dev', cwd: '/work/third-repo', etime: '02:00:00' },
         // nothing known about where it works: '/' says nothing, so it goes with the session
         { pid: 404, ppid: 400, name: 'Chromium', cmd: 'Chromium --headless', cwd: '/', etime: '02:00:00' },
+        // a sibling directory whose name only starts like the session's is another directory
+        { pid: 405, ppid: 400, name: 'node', cmd: 'node node_modules/.bin/vite', cwd: `${OTHER}-docs`, etime: '02:00:00' },
       ],
     });
     await h.monitor.scan();
     expect(h.session.getKillPlan(400)!.alsoEnds.map((p) => p.pid).sort()).toEqual([401, 404]);
+  });
+
+  it("ends an agent's MCP server with it also when the agent runs below a process that works elsewhere", async () => {
+    // The walk up the tree stops at the agent being ended: what lies above it says nothing about its session
+    const h = createHarness({
+      procs: [
+        { pid: 400, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '03-00:00:00' },
+        // a script of that session, in a directory of its own, starts a second agent in a third one
+        { pid: 410, ppid: 400, name: 'node', cmd: 'node scripts/run-agent.js', cwd: '/work/tools', etime: '02:00:00' },
+        { pid: 420, ppid: 410, name: 'claude', cmd: 'claude', cwd: '/work/third-repo', etime: '02:00:00' },
+        { pid: 421, ppid: 420, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '02:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+    expect(h.session.getKillPlan(420)!.alsoEnds.map((p) => p.pid)).toEqual([421]);
   });
 
   it('keeps what a session elsewhere runs through a shell out of the plan, wherever it works', async () => {
@@ -267,6 +296,112 @@ describe('MonitorSession', () => {
     await h.monitor.scan();
     expect(h.session.killProcess(400)).toEqual({ ok: true, pid: 400 });
     expect(h.kills).toEqual([{ pid: 400, signal: 'SIGTERM' }]);
+
+    // an empty confirmation confirms nothing of the session either
+    const g = createHarness({
+      procs: [
+        { pid: 400, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '03-00:00:00', cpuTimeSec: 1.5 },
+        { pid: 401, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '03-00:00:00' },
+      ],
+    });
+    await g.monitor.scan();
+    expect(g.session.killProcess(400, { also: [] })).toEqual({ ok: true, pid: 400 });
+    expect(g.kills).toEqual([{ pid: 400, signal: 'SIGTERM' }]);
+  });
+
+  it('names the confirmed processes of a session whose signal could not be delivered', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 400, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '03-00:00:00' },
+        { pid: 401, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '03-00:00:00' },
+        { pid: 402, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-time', etime: '03-00:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+    const shown = h.session.getKillPlan(400)!.alsoEnds.map((p) => ({ pid: p.pid, firstSeenAt: p.firstSeenAt }));
+    // 402 exits before the answer; no scan has seen that
+    h.procs.splice(h.procs.findIndex((p) => p.pid === 402), 1);
+    expect(h.session.killProcess(400, { also: shown })).toEqual({
+      ok: true,
+      pid: 400,
+      targetSignalled: true,
+      alsoEnded: [401],
+      leftRunning: [],
+      notFound: [],
+      failed: [402],
+    });
+  });
+
+  it('ends the confirmed processes of a session whose agent exited before the answer, and says the agent got nothing', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 400, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '03-00:00:00' },
+        { pid: 401, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '03-00:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+    const shown = h.session.getKillPlan(400)!.alsoEnds.map((p) => ({ pid: p.pid, firstSeenAt: p.firstSeenAt }));
+    // the agent exits, its MCP server keeps running; no scan has seen that
+    h.procs.splice(0, 1);
+    expect(h.session.killProcess(400, { also: shown })).toEqual({
+      ok: true,
+      pid: 400,
+      targetSignalled: false,
+      alsoEnded: [401],
+      leftRunning: [],
+      notFound: [],
+      failed: [],
+    });
+    expect(h.kills).toEqual([
+      { pid: 400, signal: 'SIGTERM' },
+      { pid: 401, signal: 'SIGTERM' },
+    ]);
+  });
+
+  it('logs the processes of a session that were not confirmed as left running', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 400, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '03-00:00:00' },
+        { pid: 401, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '03-00:00:00' },
+        { pid: 402, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-time', etime: '03-00:00:00' },
+        { pid: 403, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-fetch', etime: '03-00:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+    const first = h.session.getKillPlan(400)!.alsoEnds.find((p) => p.pid === 401)!;
+    expect(h.session.killProcess(400, { also: [{ pid: 401, firstSeenAt: first.firstSeenAt }] })).toMatchObject({
+      ok: true,
+      alsoEnded: [401],
+      leftRunning: [402, 403],
+    });
+    expect(h.kills.map((k) => k.pid)).toEqual([400, 401]);
+    expect(h.session.getSnapshot().events[0]).toMatchObject({
+      type: 'process-alert',
+      severity: 'warn',
+      message: 'PID 402, 403 belong to the session of PID 400 but were not in the confirmation, so they keep running',
+    });
+  });
+
+  it('logs each signal it sent with the PID and command, and an escalation as such', async () => {
+    vi.useFakeTimers();
+    const h = createHarness({ procs: [{ pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' }] });
+    // it ignores SIGTERM
+    h.stubborn.add(300);
+    await h.monitor.scan();
+    expect(h.session.killProcess(300)).toEqual({ ok: true, pid: 300 });
+    expect(h.session.getSnapshot().events[0]).toMatchObject({
+      type: 'process-killed',
+      severity: 'warn',
+      message: 'Sent SIGTERM to PID 300 (claude)',
+    });
+
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(h.kills.map((k) => k.signal)).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(h.session.getSnapshot().events[0]).toMatchObject({
+      type: 'process-killed',
+      severity: 'warn',
+      message: 'PID 300 (claude) did not exit after SIGTERM — sent SIGKILL',
+    });
   });
 
   it('reports stale and frozen processes, but never terminates one because of its status', async () => {
@@ -311,6 +446,81 @@ describe('MonitorSession', () => {
     expect(h.kills.slice(2).map((k) => k.signal)).toEqual(['SIGCONT', 'SIGCONT']);
     expect(h.session.getSnapshot().events[0].type).toBe('process-resumed');
     expect(h.session.resume().pids).toEqual([]);
+  });
+
+  it('logs pause and resume with how many processes and which PIDs, and nothing when nothing changed', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 100, name: 'claude', cmd: 'claude', cpu: 5, etime: '10:00' },
+        { pid: 101, ppid: 100, name: 'node', cmd: 'node some-mcp-server', cwd: '/', etime: '10:00' },
+      ],
+    });
+    h.procs[0].cwd = h.dir;
+    await h.monitor.scan();
+    const logged = () => h.session.getSnapshot().events.filter((e) => e.type === 'process-paused' || e.type === 'process-resumed');
+
+    expect(h.session.pause().pids).toEqual([100, 101]);
+    expect(logged()).toEqual([
+      expect.objectContaining({
+        type: 'process-paused',
+        severity: 'warn',
+        message: "Paused 2 processes of this repository's agents (PID 100, 101); resume continues them",
+      }),
+    ]);
+    // nothing more to hold, nothing to continue: nothing to log
+    expect(h.session.pause().pids).toEqual([]);
+    expect(h.session.resume().pids).toEqual([100, 101]);
+    expect(h.session.resume().pids).toEqual([]);
+    expect(logged()).toHaveLength(2);
+    expect(logged()[0]).toMatchObject({ type: 'process-resumed', severity: 'info', message: 'Resumed 2 processes (PID 100, 101)' });
+
+    expect(h.session.pause(h.session.getPauseTargets().filter((t) => t.pid === 101)).pids).toEqual([101]);
+    expect(logged()[0].message).toBe("Paused 1 process of this repository's agents (PID 101); resume continues them");
+    h.session.resume();
+    expect(logged()[0].message).toBe('Resumed 1 process (PID 101)');
+  });
+
+  it('shows in the question exactly what pause then holds, the shell around a tool call included', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 100, name: 'claude', cmd: 'claude', cpu: 5, etime: '10:00' },
+        { pid: 105, ppid: 100, name: 'bash', cmd: 'bash -c make', etime: '00:01' },
+      ],
+    });
+    h.procs[0].cwd = h.dir;
+    h.procs[1].cwd = h.dir;
+    await h.monitor.scan();
+    const asked = h.session.getPauseTargets();
+    expect(asked.map((t) => [t.pid, t.listed])).toEqual([
+      [100, true],
+      [105, false],
+    ]);
+    expect(h.session.pause(asked)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [], belowEnding: [] });
+    expect(h.kills.map((k) => `${k.pid}:${k.signal}`)).toEqual(['100:SIGSTOP', '105:SIGSTOP']);
+    h.session.resume();
+  });
+
+  it('refreshes the front ends after resume also when nothing held could be continued', async () => {
+    vi.useFakeTimers();
+    const h = createHarness({
+      procs: [
+        { pid: 100, name: 'claude', cmd: 'claude', cpu: 5, etime: '10:00' },
+        { pid: 101, ppid: 100, name: 'node', cmd: 'node some-mcp-server', cwd: '/', etime: '10:00' },
+      ],
+    });
+    h.procs[0].cwd = h.dir;
+    await h.monitor.scan();
+    h.session.pause();
+    await vi.advanceTimersByTimeAsync(100);
+    const updates: StatusSnapshot[] = [];
+    h.session.on('update', (snapshot: StatusSnapshot) => updates.push(snapshot));
+
+    // both end from outside while held; no scan has seen that
+    h.procs.splice(0, 2);
+    expect(h.session.resume().pids).toEqual([]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(updates).toHaveLength(1);
+    expect(updates[0].processes.filter((p) => p.paused)).toEqual([]);
   });
 
   it('pause holds what the question showed and what those agents started since, never a new agent or a PID that names an unrelated process now', async () => {
@@ -400,11 +610,14 @@ describe('MonitorSession', () => {
       ],
     });
     h.procs[0].cwd = h.dir;
-    const t0 = Date.now();
-    await h.monitor.scan(t0);
+    vi.useFakeTimers();
+    await h.monitor.scan(Date.now());
     const asked = h.session.getPauseTargets();
-    await h.monitor.scan(t0 + 4_000);
-    const inFlight = h.monitor.scan(t0 + 6_000);
+    // the clocks move on, the ages in the table stay where they were
+    vi.advanceTimersByTime(4_000);
+    await h.monitor.scan(Date.now());
+    vi.advanceTimersByTime(2_000);
+    const inFlight = h.monitor.scan(Date.now());
     const result = h.session.pause(asked);
     await inFlight;
     expect(result.pids.sort()).toEqual([100, 101]);
@@ -425,11 +638,31 @@ describe('MonitorSession', () => {
     expect(events).toHaveLength(300);
     expect(updates).toHaveLength(0);
 
-    await vi.advanceTimersByTimeAsync(100);
+    // one update per 80 ms at most, with the state at its end
+    await vi.advanceTimersByTimeAsync(79);
+    expect(updates).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
     expect(updates).toHaveLength(1);
+    expect(updates[0].events[0].message).toBe('alert 299');
 
     await vi.advanceTimersByTimeAsync(1000);
     expect(updates).toHaveLength(1);
+
+    // the next change after a quiet spell gets an update of its own
+    h.session.addEvent({ type: 'process-alert', message: 'later', severity: 'warn' });
+    await vi.advanceTimersByTimeAsync(80);
+    expect(updates).toHaveLength(2);
+    expect(updates[1].events[0].message).toBe('later');
+  });
+
+  it('keeps the newest 80 entries in the snapshot and counts every entry', () => {
+    const h = createHarness();
+    for (let i = 0; i < 300; i++) h.session.addEvent({ type: 'process-alert', message: `alert ${i}`, severity: 'warn' });
+    const { events } = h.session.getSnapshot();
+    expect(events).toHaveLength(80);
+    expect(events[0].message).toBe('alert 299');
+    expect(events[79].message).toBe('alert 220');
+    expect(h.session.getCounters()).toEqual({ 'process-alert': 300 });
   });
 
   it('reports a failing process scan once, not every two seconds', async () => {
