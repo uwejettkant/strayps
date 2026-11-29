@@ -70,6 +70,12 @@ describe('reloading a changed file', () => {
     expect(result.changes).toEqual(['limits.mcpSilenceTimeoutSec 45 → 90', 'limits.staleSessionHours 6 → 24', 'now treated as agents: vibe']);
     expect(manager.getConfig().limits.staleSessionHours).toBe(24);
     expect(manager.reload().changes).toEqual([]);
+
+    writeJson(dir, { limits: { staleSessionHours: 24, mcpSilenceTimeoutSec: 90 }, agents: [] });
+    const removed = manager.reload();
+    expect(removed.applied).toBe(true);
+    expect(removed.changes).toEqual(['no longer treated as agents: vibe']);
+    expect(manager.getConfig().agents).toEqual([]);
   });
 
   it('keeps the previous settings when the edit is not valid, and says why', () => {
@@ -89,6 +95,12 @@ describe('reloading a changed file', () => {
     const invalid = manager.reload();
     expect(invalid.applied).toBe(false);
     expect(invalid.warnings).toEqual(['limits.mcpSilenceTimeoutSec must be a number >= 1 (got 0)']);
+    expect(manager.getConfig()).toEqual(before);
+
+    writeJson(dir, { limits: [] });
+    const nonObject = manager.reload();
+    expect(nonObject.applied).toBe(false);
+    expect(nonObject.warnings).toEqual(['limits must be an object']);
     expect(manager.getConfig()).toEqual(before);
   });
 
@@ -128,6 +140,21 @@ describe('reloading a changed file', () => {
     expect(sources['limits.staleSessionHours']).toBe('file');
     expect(sources['limits.mcpSilenceTimeoutSec']).toBe('override');
     expect(sources.agents).toBe('default');
+
+    writeJson(dir, { agents: ['vibe'], limits: { staleSessionHours: 20 } });
+    manager.reload();
+    expect(manager.getSources().agents).toBe('file');
+
+    fs.rmSync(configPath(dir));
+    manager.reload();
+    expect(manager.getSources()).toEqual({
+      'limits.staleSessionHours': 'default',
+      'limits.mcpSilenceTimeoutSec': 'override',
+      agents: 'default',
+    });
+
+    const withAgentsOverride = new ConfigManager(dir, { agents: ['vibe'] });
+    expect(withAgentsOverride.getSources().agents).toBe('override');
   });
 });
 
@@ -146,20 +173,25 @@ describe('changing single values (strayps config set / unset)', () => {
   });
 
   it('validates values the way the file is validated', () => {
+    expect(parseConfigValue('limits.staleSessionHours', '1')).toEqual({ ok: true, value: 1 });
     expect(parseConfigValue('limits.staleSessionHours', '20')).toEqual({ ok: true, value: 20 });
+    expect(parseConfigValue('limits.staleSessionHours', String(Number.MAX_SAFE_INTEGER))).toEqual({
+      ok: true,
+      value: Number.MAX_SAFE_INTEGER,
+    });
     // 400 digits: Infinity, written to the file as null (external audit, 21.11.2026)
-    for (const bad of ['0', '-1', '1.5', 'many', '', '20 hours', '9'.repeat(400)]) {
+    for (const bad of ['0', '-1', '1.5', 'many', '', '20 hours', '9007199254740992', '9'.repeat(400)]) {
       expect(parseConfigValue('limits.staleSessionHours', bad), bad).toMatchObject({ ok: false });
     }
     expect(parseConfigValue('agents', 'vibe, opencode')).toEqual({ ok: true, value: ['vibe', 'opencode'] });
-    for (const bad of ['', ' , ', 'my agent', '/usr/local/bin/vibe']) {
+    for (const bad of ['', ' , ', 'my agent', '/usr/local/bin/vibe', 'C:\\bin\\vibe']) {
       expect(parseConfigValue('agents', bad), bad).toMatchObject({ ok: false });
     }
   });
 
   it('reads agent names from the file and refuses anything that is not a program name', () => {
     const dir = makeTmpDir();
-    writeJson(dir, { agents: ['vibe', 'my agent', 42, '/bin/opencode'] });
+    writeJson(dir, { agents: [' vibe ', 'my agent', 42, '/bin/opencode', 'C:\\bin\\tool', '   '] });
     const manager = new ConfigManager(dir);
     expect(manager.getConfig().agents).toEqual(['vibe']);
     expect(manager.getWarnings()).toEqual([
@@ -185,6 +217,8 @@ describe('changing single values (strayps config set / unset)', () => {
     expect(writeConfigValue(dir, 'limits.staleSessionHours', undefined)).toMatchObject({ changed: true, previous: 25 });
     expect(writeConfigValue(dir, 'limits.mcpSilenceTimeoutSec', undefined)).toMatchObject({ changed: true });
     expect(readJson(dir)).toEqual({ note: 'kept', agents: ['vibe'] });
+    expect(writeConfigValue(dir, 'agents', undefined)).toMatchObject({ changed: true, previous: ['vibe'] });
+    expect(readJson(dir)).toEqual({ note: 'kept' });
     expect(writeConfigValue(dir, 'limits.staleSessionHours', undefined)).toMatchObject({ changed: false });
   });
 
@@ -225,6 +259,10 @@ describe('a running session', () => {
     expect(event.message).toContain('.strayps.json reloaded:');
     expect(event.message).toContain('limits.staleSessionHours 6 → 12');
 
+    // an unchanged file produces no extra reload event
+    expect(h.session.reloadConfig().changes).toEqual([]);
+    expect(configEvents(h.session.getSnapshot().events)).toHaveLength(1);
+
     writeJson(h.dir, { agents: ['vibe'] });
     expect(h.session.reloadConfig().changes).toContain('now treated as agents: vibe');
     expect(h.monitor.getAgentNames()).toEqual(['vibe']);
@@ -245,10 +283,26 @@ describe('a running session', () => {
     writeJson(h.dir, { limits: { staleSessionHours: 9 } });
     h.session.reloadConfig();
     expect(h.session.getSnapshot().config.limits.staleSessionHours).toBe(9);
+
+    // breaking again after a valid reload reports the problem anew
+    writeJson(h.dir, '{ broken');
+    h.session.reloadConfig();
+    const afterRebreak = configEvents(h.session.getSnapshot().events);
+    expect(afterRebreak[0].message).toContain('was not applied, previous settings kept');
+    expect(afterRebreak.filter((e) => e.message.includes('was not applied'))).toHaveLength(2);
+
+    // notices on an applied file (e.g. unknown keys) are logged as warnings once
+    writeJson(h.dir, { limits: { staleSessionHours: 9 }, extraKey: true });
+    h.session.reloadConfig();
+    h.session.reloadConfig();
+    const noticeEvents = configEvents(h.session.getSnapshot().events).filter((e) => e.message.includes('"extraKey"'));
+    expect(noticeEvents).toHaveLength(1);
+    expect(noticeEvents[0].severity).toBe('warn');
   });
 
   it('notices edits to the file by itself, and stops when told to', async () => {
     const h = createHarness();
+    h.session.watchConfigFile(25);
     h.session.watchConfigFile(25);
     try {
       await new Promise((resolve) => setTimeout(resolve, 60));
@@ -266,5 +320,31 @@ describe('a running session', () => {
     writeFiles(h.dir, { [CONFIG_FILENAME]: JSON.stringify({ limits: { staleSessionHours: 12 } }) });
     await new Promise((resolve) => setTimeout(resolve, 400));
     expect(h.session.getSnapshot().config.limits.staleSessionHours).toBe(11);
+  });
+
+  it('waits out an empty file being written, but reloads defaults when the file is deleted', async () => {
+    const h = createHarness({
+      files: { [CONFIG_FILENAME]: JSON.stringify({ limits: { staleSessionHours: 11 } }) },
+    });
+    h.session.watchConfigFile(25);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      // an editor truncating the file mid-save leaves 0 bytes briefly: do not warn yet
+      fs.writeFileSync(configPath(h.dir), '');
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      expect(configEvents(h.session.getSnapshot().events)).toEqual([]);
+      expect(h.session.getSnapshot().config.limits.staleSessionHours).toBe(11);
+
+      // deleting the file really removes it (ino === 0): reload back to defaults
+      fs.rmSync(configPath(h.dir));
+      const started = Date.now();
+      while (h.session.getSnapshot().config.limits.staleSessionHours !== DEFAULT_CONFIG.limits.staleSessionHours) {
+        if (Date.now() - started > 1500) throw new Error('config deletion was not picked up');
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(h.monitor.getStaleSessionHours()).toBe(DEFAULT_CONFIG.limits.staleSessionHours);
+    } finally {
+      h.session.unwatchConfigFile();
+    }
   });
 });

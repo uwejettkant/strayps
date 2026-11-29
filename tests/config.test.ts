@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -50,11 +51,23 @@ describe('.strayps.json', () => {
   });
 
   it('refuses limits that are not whole numbers of at least 1', () => {
+    const atMin = managerWith({ limits: { staleSessionHours: 1, mcpSilenceTimeoutSec: 1 } });
+    expect(atMin.getWarnings()).toEqual([]);
+    expect(atMin.getConfig().limits).toEqual({ staleSessionHours: 1, mcpSilenceTimeoutSec: 1 });
+
+    const belowMin = managerWith({ limits: { staleSessionHours: 0, mcpSilenceTimeoutSec: 0.99 } });
+    expect(belowMin.getConfig()).toEqual(DEFAULT_CONFIG);
+    expect(belowMin.getWarnings()).toHaveLength(2);
+
     const manager = managerWith({ limits: { staleSessionHours: -1, mcpSilenceTimeoutSec: null } });
     expect(manager.getConfig()).toEqual(DEFAULT_CONFIG);
     const warnings = manager.getWarnings().join('\n');
     expect(warnings).toContain('limits.staleSessionHours must be a number >= 1 (got -1)');
     expect(warnings).toContain('limits.mcpSilenceTimeoutSec must be a number >= 1 (got null)');
+
+    const nonObjectLimits = managerWith({ limits: ['staleSessionHours'] });
+    expect(nonObjectLimits.getConfig()).toEqual(DEFAULT_CONFIG);
+    expect(nonObjectLimits.getWarnings()).toEqual(['limits must be an object, using the defaults']);
   });
 
   it('still loads a file written for the file guard, and says which keys no longer apply', () => {
@@ -71,6 +84,13 @@ describe('.strayps.json', () => {
     const manager = new ConfigManager(dir, { limits: { mcpSilenceTimeoutSec: 50 } });
     expect(manager.getConfig().limits.staleSessionHours).toBe(7);
     expect(manager.getConfig().limits.mcpSilenceTimeoutSec).toBe(50);
+
+    const invalidOverride = new ConfigManager(dir, {
+      limits: { staleSessionHours: Number.POSITIVE_INFINITY, mcpSilenceTimeoutSec: 0 },
+    });
+    expect(invalidOverride.getConfig().limits).toEqual({ staleSessionHours: 7, mcpSilenceTimeoutSec: 30 });
+    expect(invalidOverride.getWarnings().join('\n')).toContain('limits.staleSessionHours override must be a number >= 1');
+    expect(invalidOverride.getWarnings().join('\n')).toContain('limits.mcpSilenceTimeoutSec override must be a number >= 1');
   });
 });
 
@@ -88,6 +108,7 @@ describe('.strayps.json that is not a plain file', () => {
     expect(JSON.stringify([manager.getWarnings(), reload])).not.toContain('SECRET');
 
     expect(() => writeConfigValue(dir, 'limits.staleSessionHours', 5)).toThrow(/symbolic link/);
+    expect(() => manager.saveConfig()).toThrow(/symbolic link/);
     expect(fs.readFileSync(path.join(dir, '.env'), 'utf-8')).toBe('SECRET=from-env-123\n');
   });
 
@@ -111,6 +132,7 @@ describe('.strayps.json that is not a plain file', () => {
     expect(manager.getConfig().limits.staleSessionHours).toBe(DEFAULT_CONFIG.limits.staleSessionHours);
     expect(manager.getWarnings().join(' ')).toContain('not a plain file');
     expect(() => writeConfigValue(dir, 'limits.staleSessionHours', 9)).toThrow(/not a plain file/);
+    expect(() => manager.saveConfig()).toThrow(/not a plain file/);
     expect(fs.readFileSync(path.join(outside, 'victim.json'), 'utf-8')).toBe('{"limits": {"staleSessionHours": 3}}');
   });
 
@@ -129,5 +151,39 @@ describe('.strayps.json that is not a plain file', () => {
     } catch (err) {
       expect(String(err)).not.toContain('TOKEN');
     }
+  });
+
+  it('refuses a file larger than 1 MB and accepts one up to the exact limit', () => {
+    const dir = makeTmpDir();
+    const base = '{"limits":{"staleSessionHours":9}}';
+    const maxBytes = 1024 * 1024;
+    writeFiles(dir, { [CONFIG_FILENAME]: base + ' '.repeat(maxBytes - base.length) });
+    const atLimit = new ConfigManager(dir);
+    expect(atLimit.getConfig().limits.staleSessionHours).toBe(9);
+    expect(atLimit.getWarnings()).toEqual([]);
+
+    writeFiles(dir, { [CONFIG_FILENAME]: base + ' '.repeat(maxBytes - base.length + 1) });
+    const overLimit = new ConfigManager(dir);
+    expect(overLimit.getConfig()).toEqual(DEFAULT_CONFIG);
+    expect(overLimit.getWarnings().join(' ')).toContain('larger than 1 MB');
+    expect(atLimit.reload()).toMatchObject({ applied: false, warnings: ['it is larger than 1 MB'] });
+    expect(atLimit.getConfig().limits.staleSessionHours).toBe(9);
+    expect(() => writeConfigValue(dir, 'limits.staleSessionHours', 5)).toThrow(/larger than 1 MB/);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a directory or FIFO instead of blocking or treating it as a plain file', () => {
+    const dirWithSubdir = makeTmpDir();
+    fs.mkdirSync(path.join(dirWithSubdir, CONFIG_FILENAME));
+    const subdirManager = new ConfigManager(dirWithSubdir);
+    expect(subdirManager.getConfig()).toEqual(DEFAULT_CONFIG);
+    expect(subdirManager.getWarnings().join(' ')).toContain('not a plain file');
+    expect(() => writeConfigValue(dirWithSubdir, 'limits.staleSessionHours', 5)).toThrow(/not a plain file/);
+
+    const dirWithFifo = makeTmpDir();
+    execFileSync('mkfifo', [path.join(dirWithFifo, CONFIG_FILENAME)]);
+    const fifoManager = new ConfigManager(dirWithFifo);
+    expect(fifoManager.getConfig()).toEqual(DEFAULT_CONFIG);
+    expect(fifoManager.getWarnings().join(' ')).toContain('not a plain file');
+    expect(() => writeConfigValue(dirWithFifo, 'limits.staleSessionHours', 5)).toThrow(/not a plain file/);
   });
 });
