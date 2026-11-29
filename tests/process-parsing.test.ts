@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseLsofCwdOutput, resolveProcessCwds } from '../src/core/processes/cwd.js';
 import { parseFootprintJson } from '../src/core/processes/memory.js';
+import { programIdentity, programNames } from '../src/core/processes/program-names.js';
 import {
   formatElapsedTime,
   parseCpuTime,
@@ -30,6 +31,15 @@ describe('footprint output', () => {
     );
   });
 
+  it('counts in the unit the output names, and keeps a footprint of zero', () => {
+    const entry = { pid: 7, footprint: 10, auxiliary: { phys_footprint: 10 } };
+    expect(parseFootprintJson({ 'bytes per unit': 4096, processes: [entry] }, [7]).get(7)).toBe(40960);
+    // no usable unit: bytes
+    expect(parseFootprintJson({ 'bytes per unit': 0, processes: [entry] }, [7]).get(7)).toBe(10);
+    expect(parseFootprintJson({ 'bytes per unit': 'page', processes: [entry] }, [7]).get(7)).toBe(10);
+    expect(parseFootprintJson({ processes: [{ pid: 7, footprint: 0, auxiliary: {} }] }, [7])).toEqual(new Map([[7, 0]]));
+  });
+
   it('reads nothing from output that is not what it expects', () => {
     for (const data of [null, 'text', { processes: 'x' }, { processes: [{ pid: '41926', footprint: 1 }] }, { processes: [{ pid: 7, footprint: -1 }] }]) {
       expect(parseFootprintJson(data, [41926, 7]).size, JSON.stringify(data)).toBe(0);
@@ -43,6 +53,8 @@ describe('ps output', () => {
       '  PID  PPID  PGID    RSS  %CPU %MEM     ELAPSED      TIME ARGS',
       '41926 41925 41925 377772   1.5  2.1    20:39:41   4:09.88 /Users/me/Library/Application Support/Claude/claude-code/claude --model x',
       '  512     1   512   1024   0.0  0.0 01-02:03:04   0:00.45 node /x/node_modules/.bin/mcp-server-git',
+      // an orphan keeps the group of the parent that is gone; it started after the comm call
+      '  777     1   700   2048   0.0  0.1       05:00   0:01.00 node /x/node_modules/.bin/mcp-server-time',
     ].join('\n');
     const comm = ['  PID COMM', '41926 /Users/me/Library/Application Support/Claude/claude-code/claude', '  512 node'].join('\n');
     expect(parsePsOutput(main, comm)).toEqual([
@@ -58,7 +70,9 @@ describe('ps output', () => {
         name: '/Users/me/Library/Application Support/Claude/claude-code/claude',
         cmd: '/Users/me/Library/Application Support/Claude/claude-code/claude --model x',
       },
-      expect.objectContaining({ pid: 512, name: 'node', cpuTimeSec: 0.45, etime: '01-02:03:04', cmd: 'node /x/node_modules/.bin/mcp-server-git' }),
+      expect.objectContaining({ pid: 512, ppid: 1, pgid: 512, name: 'node', cpuTimeSec: 0.45, etime: '01-02:03:04', cmd: 'node /x/node_modules/.bin/mcp-server-git' }),
+      // without a comm line the name is the first word of the command line
+      expect.objectContaining({ pid: 777, ppid: 1, pgid: 700, name: 'node', rssKb: 2048, cpuTimeSec: 1 }),
     ]);
   });
 
@@ -79,10 +93,22 @@ describe('CPU time from ps', () => {
     expect(parseCpuTime('')).toBeUndefined();
     expect(parseCpuTime('-')).toBeUndefined();
     expect(parseCpuTime('abc')).toBeUndefined();
+    // a column read out of place never passes for a CPU time
+    expect(parseCpuTime('1:23.45x')).toBeUndefined();
+    expect(parseCpuTime('x1:23')).toBeUndefined();
   });
 });
 
 describe('elapsed time as ps prints it', () => {
+  it('reads seconds, minutes, hours and days, and an unknown age as zero', () => {
+    expect(parseElapsedTime('00:05')).toEqual({ elapsedSec: 5, formattedUptime: '5s' });
+    expect(parseElapsedTime('42')).toEqual({ elapsedSec: 42, formattedUptime: '42s' });
+    expect(parseElapsedTime('30:00')).toEqual({ elapsedSec: 1800, formattedUptime: '30m 0s' });
+    expect(parseElapsedTime('2-00:00:00')).toEqual({ elapsedSec: 2 * 86400, formattedUptime: '2d 0h' });
+    expect(parseElapsedTime('')).toEqual({ elapsedSec: 0, formattedUptime: '0s' });
+    expect(parseElapsedTime(undefined)).toEqual({ elapsedSec: 0, formattedUptime: '0s' });
+  });
+
   it('writes an age the way ps does, so that reading it back gives the same seconds', () => {
     expect(formatElapsedTime(0)).toBe('00:00');
     expect(formatElapsedTime(751)).toBe('12:31');
@@ -95,6 +121,32 @@ describe('elapsed time as ps prints it', () => {
   });
 });
 
+describe('program names from a command line', () => {
+  it('names the executable and the script an interpreter runs, without its file extension', () => {
+    expect(programNames({ name: 'python3', cmd: 'python3 /home/dev/aider/aider.py --model x' })).toEqual(['python3', 'aider']);
+    expect(programNames({ name: 'node', cmd: 'node /home/dev/tools/vibe.mjs' })).toEqual(['node', 'vibe']);
+    // a module keeps its dotted name
+    expect(programNames({ name: 'python3', cmd: 'python3 -m aider.main' })).toEqual(['python3', 'aider.main']);
+  });
+
+  it('skips the value of a loader option, so the script after it is still found', () => {
+    expect(programNames({ name: 'node', cmd: 'node -r dotenv/config /usr/local/bin/codex --full-auto' })).toEqual(['node', 'codex']);
+    expect(programNames({ name: 'node', cmd: 'node --require ./hook.cjs --import tsx /x/vibe.js' })).toEqual(['node', 'vibe']);
+  });
+
+  it('finds no script when an interpreter runs inline code', () => {
+    expect(programNames({ name: 'node', cmd: 'node -e require("codex")' })).toEqual(['node']);
+    expect(programNames({ name: 'python3', cmd: 'python3 -c import aider' })).toEqual(['python3']);
+  });
+
+  it('never names a program by its other arguments', () => {
+    expect(programNames({ name: 'git', cmd: 'git clone https://example.com/tools/aider' })).toEqual(['git']);
+    // a host is told by the program file: a tmux session named after an IDE is still tmux
+    expect(programIdentity({ name: 'tmux', cmd: 'tmux new -s antigravity' })).not.toMatch(/antigravity/);
+    expect(programIdentity({ name: 'node', cmd: 'node /x/server.js --editor windsurf' })).toBe('node node /x/server.js');
+  });
+});
+
 describe('working directory resolution', () => {
   it('parses lsof field output and skips the root directory', () => {
     const map = parseLsofCwdOutput('p100\nfcwd\nn/work/repo\np200\nfcwd\nn/\np300\nfcwd\nn/work/with space\n');
@@ -102,6 +154,8 @@ describe('working directory resolution', () => {
       [100, '/work/repo'],
       [300, '/work/with space'],
     ]);
+    // a path before any process record belongs to none
+    expect(Array.from(parseLsofCwdOutput('n/stray\np100\nn/work/repo\n').entries())).toEqual([[100, '/work/repo']]);
   });
 
   it('reads /proc/<pid>/cwd on Linux without spawning lsof', async () => {

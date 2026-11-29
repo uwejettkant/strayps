@@ -2,10 +2,56 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { ProcessMonitor } from '../src/core/process-monitor.js';
+import type * as CwdModule from '../src/core/processes/cwd.js';
+import type * as MemoryModule from '../src/core/processes/memory.js';
 import { parseElapsedTime } from '../src/core/processes/system.js';
 import type { RawProcessInfo } from '../src/core/processes/types.js';
 
+// The real lsof and footprint must never run in this file: a mutation or a wrong default would
+// point them at the made-up PIDs of a fake table, which on a real machine name anyone's process.
+const realTools = vi.hoisted(() => ({
+  readFootprints: vi.fn(async () => new Map<number, number>()),
+  resolveProcessCwds: vi.fn(async () => new Map<number, string>()),
+}));
+vi.mock('../src/core/processes/memory.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof MemoryModule>()),
+  readFootprints: realTools.readFootprints,
+}));
+vi.mock('../src/core/processes/cwd.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof CwdModule>()),
+  resolveProcessCwds: realTools.resolveProcessCwds,
+}));
+
 describe('ProcessMonitor', () => {
+  it('never reads working directories or memory of the PIDs of a custom process table', async () => {
+    realTools.readFootprints.mockClear();
+    realTools.resolveProcessCwds.mockClear();
+    const monitor = new ProcessMonitor({
+      rootDir: '/Users/dev/projects/current-app',
+      selfPid: 1000,
+      processLister: async () => [{ pid: 4201, name: 'claude', cmd: 'claude', cpu: 1, rssKb: 2048 }],
+    });
+    const [proc] = await monitor.scan(1_000);
+    expect(proc).toMatchObject({ pid: 4201, memorySource: 'rss', memoryMb: 2 });
+    expect(proc.cwd).toBeUndefined();
+    expect(realTools.readFootprints).not.toHaveBeenCalled();
+    expect(realTools.resolveProcessCwds).not.toHaveBeenCalled();
+  });
+
+  it('keeps a threshold when it is set to zero or less', () => {
+    const monitor = new ProcessMonitor({ selfPid: 1000, processLister: async () => [], staleSessionHours: 2, mcpSilenceTimeoutSec: 30 });
+    monitor.setStaleSessionHours(0);
+    monitor.setStaleSessionHours(-1);
+    monitor.setSilenceTimeoutSec(0);
+    monitor.setSilenceTimeoutSec(-5);
+    expect(monitor.getStaleSessionHours()).toBe(2);
+    expect(monitor.getSilenceTimeoutSec()).toBe(30);
+    monitor.setStaleSessionHours(0.5);
+    monitor.setSilenceTimeoutSec(90);
+    expect(monitor.getStaleSessionHours()).toBe(0.5);
+    expect(monitor.getSilenceTimeoutSec()).toBe(90);
+  });
+
   it('lists MCP servers and tracks their CPU activity, but no browser or app that no agent started', async () => {
     let mockProcesses: RawProcessInfo[] = [
       {
@@ -29,6 +75,14 @@ describe('ProcessMonitor', () => {
         cpu: 0.2,
         memory: 1.0,
       },
+      // an MCP server named only by the package scope of the protocol
+      {
+        pid: 4103,
+        name: 'node',
+        cmd: 'node /usr/local/lib/node_modules/@modelcontextprotocol/server-memory/dist/index.js',
+        cpu: 0,
+        memory: 0.3,
+      },
     ];
 
     const t0 = 1_000_000;
@@ -41,9 +95,10 @@ describe('ProcessMonitor', () => {
 
     const list = await monitor.scan(t0);
 
-    expect(list.map((p) => p.pid)).toEqual([4101]);
+    expect(list.map((p) => p.pid)).toEqual([4101, 4103]);
     expect(list[0].category).toBe('mcp');
     expect(list[0].status).toBe('ACTIVE');
+    expect(list[1].category).toBe('mcp');
   });
 
   it('marks an orphaned MCP process as FROZEN after mcpSilenceTimeoutSec and can terminate it', async () => {
@@ -96,6 +151,9 @@ describe('ProcessMonitor', () => {
     expect(frozen[0].status).toBe('FROZEN');
     expect(frozen[0].silenceSec).toBe(46);
     expect(onFrozen).toHaveBeenCalledTimes(1);
+    // reported once, not on every scan it stays frozen
+    await monitor.scan(t0 + 48_000);
+    expect(onFrozen).toHaveBeenCalledTimes(1);
 
     // 1-Click Kill
     const killed = monitor.killProcess(5001);
@@ -126,14 +184,19 @@ describe('ProcessMonitor', () => {
       processLister: async () => mockProcesses,
     });
 
+    const onRecovered = vi.fn();
+    monitor.on('process-recovered', onRecovered);
     await monitor.scan(t0);
     await monitor.scan(t0 + 50_000);
     expect(monitor.getFrozenProcesses()).toHaveLength(1);
+    expect(onRecovered).not.toHaveBeenCalled();
 
     // its own CPU activity does
     mockProcesses[0].cpu = 3;
     await monitor.scan(t0 + 52_000);
     expect(monitor.getFrozenProcesses()).toHaveLength(0);
+    expect(onRecovered).toHaveBeenCalledTimes(1);
+    expect(onRecovered.mock.calls[0][0]).toMatchObject({ pid: 6001, status: 'ACTIVE' });
   });
 
   it('monitors multiple simultaneous AI coding agents and MCP servers across repositories', async () => {
