@@ -734,12 +734,19 @@ export class ProcessMonitor extends EventEmitter {
     }
   }
 
-  /** Drops the history of what this scan no longer lists, and the holds of what is gone. */
+  /**
+   * Drops the history of what this scan no longer lists, and the holds of what is gone. A hold is
+   * forgotten only when its process is gone (or `stillHeld` found its PID on a younger process),
+   * never because a table does not list it: a table read wrong forgot every hold, and the agents
+   * stayed stopped for good (audit 2.A, 30.11.2026). A process still alive is listed as held again
+   * by the next table that has it (`addWhatAgentsStarted`).
+   */
   private forgetWhatIsGone(seenPids: Set<number>, tree: ProcessTree, heldAfterList: (pid: number) => boolean): void {
+    const gone = (pid: number): boolean => !heldAfterList(pid) && !this.processAlive(pid);
     for (const pid of Array.from(this.tracked.keys())) {
       if (!seenPids.has(pid)) {
         this.tracked.delete(pid);
-        if (!heldAfterList(pid)) this.forgetHold(pid);
+        if (gone(pid)) this.forgetHold(pid);
         this.alertedPids.delete(pid);
         this.cpuSamples.delete(pid);
         this.children.delete(pid);
@@ -748,7 +755,7 @@ export class ProcessMonitor extends EventEmitter {
 
     // Held PIDs that never made it into the list and are gone now
     for (const pid of Array.from(this.paused)) {
-      if (!tree.has(pid) && !heldAfterList(pid)) this.forgetHold(pid);
+      if (!tree.has(pid) && gone(pid)) this.forgetHold(pid);
     }
   }
 

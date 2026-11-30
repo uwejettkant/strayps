@@ -13,10 +13,14 @@ import {
   outputWidth,
   sanitize,
   shouldUseColor,
+  statusScanFailure,
   tildify,
   truncate,
   truncateStart,
 } from '../src/ui/format.js';
+import { ConfigManager } from '../src/core/config.js';
+import { ProcessMonitor } from '../src/core/process-monitor.js';
+import { MonitorSession } from '../src/core/session.js';
 import { PlainReporter } from '../src/ui/plain.js';
 import { type FrameView, renderFrame, TerminalUI } from '../src/ui/terminal.js';
 import { cleanupTmpDirs, createHarness, type Harness, stripAnsi } from './helpers/harness.js';
@@ -1123,5 +1127,31 @@ describe('plain output', () => {
     h.session.addEvent({ type: 'process-alert', message: 'still here', severity: 'warn' });
     expect(onExit).not.toHaveBeenCalled();
     expect(lines.length).toBe(before + 1);
+  });
+});
+
+describe('strayps status', () => {
+  const statusOf = async (lister: () => Promise<[]>) => {
+    const configManager = new ConfigManager(null, undefined, { readOnly: true, globalConfigPath: null });
+    const processMonitor = new ProcessMonitor({ rootDir: null, selfPid: 999_999, processLister: lister, processKiller: () => false });
+    const session = new MonitorSession({ rootDir: null, configManager, processMonitor });
+    await processMonitor.scan();
+    const snapshot = session.getSnapshot();
+    session.dispose();
+    return snapshot;
+  };
+
+  it('fails when the process table cannot be read, instead of reporting a machine without agents', async () => {
+    // It printed "No agent or MCP processes found." and exited with 0 (audit 2.A, 30.11.2026)
+    const snapshot = await statusOf(async () => {
+      throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+    });
+    expect(statusScanFailure(snapshot)).toBe('Process scan failed: process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+  });
+
+  it('reports an empty table it could read as no processes found', async () => {
+    const snapshot = await statusOf(async () => []);
+    expect(statusScanFailure(snapshot)).toBeUndefined();
+    expect(formatStatusReport(snapshot, createPalette(false)).join('\n')).toContain('No agent or MCP processes found.');
   });
 });

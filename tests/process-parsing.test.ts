@@ -9,7 +9,9 @@ import {
   parsePsOutput,
   PS_COMM_ARGS,
   PS_MAIN_ARGS,
+  readProcessTable,
 } from '../src/core/processes/system.js';
+import type { RawProcessInfo } from '../src/core/processes/types.js';
 
 describe('footprint output', () => {
   it('takes phys_footprint per requested PID from the JSON, whatever the processes are called', () => {
@@ -175,5 +177,44 @@ describe('working directory resolution', () => {
 
   it('returns an empty map for an empty PID list', async () => {
     expect((await resolveProcessCwds([])).size).toBe(0);
+  });
+});
+
+describe('reading the process table', () => {
+  const SELF = 4242;
+  const table = (...pids: number[]): RawProcessInfo[] => pids.map((pid) => ({ pid, name: 'x', cmd: 'x', cpu: 0, memory: 0 }));
+  const source = (name: string, result: RawProcessInfo[] | Error) => ({
+    name,
+    read: async () => {
+      if (result instanceof Error) throw result;
+      return result;
+    },
+  });
+  // execFile puts the whole command line into its message; the reason must not repeat it
+  const failed = (code: string | number) =>
+    Object.assign(new Error('Command failed: /bin/ps -A -ww -o pid,args\nps: fork: Resource temporarily unavailable'), { code });
+
+  it('takes the table of the second source when the first cannot be read', async () => {
+    const rows = await readProcessTable([source('ps', failed('EAGAIN')), source('ps-list', table(1, SELF))], SELF);
+    expect(rows.map((r) => r.pid)).toEqual([1, SELF]);
+  });
+
+  it('rejects with the reason of each source when neither can be read, never with an empty table', async () => {
+    // An empty table was taken for an empty machine: every hold was forgotten, and resume and the
+    // exit had nothing left to continue (audit 2.A, 30.11.2026)
+    const read = readProcessTable([source('ps', failed('EAGAIN')), source('ps-list', failed(1))], SELF);
+    await expect(read).rejects.toThrow('process table could not be read (ps: EAGAIN; ps-list: exit code 1)');
+    await expect(read).rejects.not.toThrow('/bin/ps');
+  });
+
+  it('counts a table without strayps itself as not read, and falls back', async () => {
+    const rows = await readProcessTable([source('ps', table(1, 2)), source('ps-list', table(1, SELF))], SELF);
+    expect(rows.map((r) => r.pid)).toEqual([1, SELF]);
+  });
+
+  it('rejects when no source lists strayps itself', async () => {
+    await expect(readProcessTable([source('ps', []), source('ps-list', table(1))], SELF)).rejects.toThrow(
+      'process table could not be read (ps: strayps itself is not in it; ps-list: strayps itself is not in it)',
+    );
   });
 });

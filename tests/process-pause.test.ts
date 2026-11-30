@@ -326,6 +326,64 @@ describe('ProcessMonitor pause and exit', () => {
     monitor.resumePaused();
   });
 
+  it('keeps what it holds through a scan that reads an empty table, and lists and continues it once the table is back', async () => {
+    // An empty table is no proof that a process is gone: every hold was forgotten, and resume and
+    // the exit continued nothing, so the agents stayed stopped (audit 2.A, 30.11.2026)
+    const { monitor, kills, procs } = setup([
+      agent(100, REPO, { cpu: 1 }),
+      mcp(101, 100, { cwd: '/' }),
+      // a tool call: held, never listed
+      { pid: 102, ppid: 100, name: 'zsh', cmd: 'zsh -c npm test', etime: '00:02' },
+    ]);
+    await monitor.scan(1_000);
+    expect(monitor.pauseTargets().pids.sort((a, b) => a - b)).toEqual([100, 101, 102]);
+
+    const full = [...procs];
+    procs.length = 0;
+    await monitor.scan(3_000);
+    expect(monitor.getPausedPids().sort((a, b) => a - b)).toEqual([100, 101, 102]);
+
+    procs.push(...full);
+    const list = await monitor.scan(5_000);
+    expect(list.filter((p) => p.paused).map((p) => p.pid).sort((a, b) => a - b)).toEqual([100, 101, 102]);
+    expect(monitor.resumePaused().sort((a, b) => a - b)).toEqual([100, 101, 102]);
+    expect(kills.filter((k) => k.signal === 'SIGCONT').map((k) => k.pid).sort((a, b) => a - b)).toEqual([100, 101, 102]);
+  });
+
+  it('keeps the list and what it holds when the table cannot be read, and continues everything when it stops', async () => {
+    const procs = [agent(100, REPO, { cpu: 1 }), mcp(101, 100, { cwd: '/' })];
+    let unreadable = false;
+    const kills: Array<{ pid: number; signal: NodeJS.Signals | undefined }> = [];
+    const monitor = new ProcessMonitor({
+      rootDir: REPO,
+      selfPid: 999_999,
+      processLister: async () => {
+        if (unreadable) throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+        return procs;
+      },
+      processKiller: (pid, signal) => {
+        kills.push({ pid, signal });
+        return true;
+      },
+      processAlive: () => true,
+      processTree: () => procs,
+    });
+    const errors: unknown[] = [];
+    monitor.on('scan-error', (err) => errors.push(err));
+    await monitor.scan(1_000);
+    expect(monitor.pauseTargets().pids.sort((a, b) => a - b)).toEqual([100, 101]);
+
+    unreadable = true;
+    // the scan answers with the list it had, it does not fail
+    await expect(monitor.scan(3_000)).resolves.toHaveLength(2);
+    expect(errors).toHaveLength(1);
+    expect(monitor.getProcesses().map((p) => p.pid).sort((a, b) => a - b)).toEqual([100, 101]);
+    expect(monitor.getPausedPids().sort((a, b) => a - b)).toEqual([100, 101]);
+
+    monitor.stop();
+    expect(kills.filter((k) => k.signal === 'SIGCONT').map((k) => k.pid).sort((a, b) => a - b)).toEqual([100, 101]);
+  });
+
   it('forgets a hold once the held process is gone', async () => {
     const { monitor, kills, alive } = setup([
       agent(100, REPO, { cpu: 1 }),

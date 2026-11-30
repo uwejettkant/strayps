@@ -33,6 +33,7 @@ import {
   type Palette,
   sanitize,
   shouldUseColor,
+  statusScanFailure,
   supportsTruecolor,
   tildify,
 } from './ui/format.js';
@@ -442,13 +443,16 @@ async function runStatus(dir: string): Promise<void> {
   const session = new MonitorSession({ rootDir, configManager, processMonitor });
   await processMonitor.scan();
 
-  const palette = createPalette(shouldUseColor(process.stdout), supportsTruecolor());
   const snapshot = session.getSnapshot();
+  const failure = statusScanFailure(snapshot);
+  session.dispose();
+  if (failure) throw new CliError(failure);
+
+  const palette = createPalette(shouldUseColor(process.stdout), supportsTruecolor());
   const width = outputWidth(process.stdout);
   const report = formatStatusReport(snapshot, palette, width);
 
   process.stdout.write(`\n${palette.accent('strayps status')}\n${report.join('\n')}\n\n`);
-  session.dispose();
 }
 
 /** A value for the terminal; it may come from `.strayps.json`, so it is untrusted text. */

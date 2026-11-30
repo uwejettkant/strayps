@@ -152,34 +152,82 @@ function psEnvironment(): NodeJS.ProcessEnv {
   return env;
 }
 
+/** One way to read the process table, named in the error when every way fails. */
+export interface ProcessTableSource {
+  name: string;
+  read: () => Promise<RawProcessInfo[]>;
+}
+
+/**
+ * The table of the first source that can read it, checked: a source that fails, or returns a table
+ * without strayps itself in it, counts as not read. When none can, this rejects with each reason.
+ * An empty table used to come back instead and was taken for an empty machine: the monitor forgot
+ * every process it held, and resume and the exit had nothing left to continue (audit 2.A,
+ * 30.11.2026). The process limit of the user, the moment `ps` cannot start (EAGAIN), is reached
+ * exactly when an agent starts processes without end, when pause is what a person reaches for.
+ */
+export async function readProcessTable(sources: readonly ProcessTableSource[], selfPid: number): Promise<RawProcessInfo[]> {
+  const reasons: string[] = [];
+  for (const source of sources) {
+    try {
+      const rows = await source.read();
+      if (rows.some((row) => row.pid === selfPid)) return rows;
+      reasons.push(`${source.name}: strayps itself is not in it`);
+    } catch (err) {
+      reasons.push(`${source.name}: ${failureReason(err)}`);
+    }
+  }
+  throw new Error(`process table could not be read (${reasons.join('; ')})`);
+}
+
+/**
+ * A short reason: the error code, the exit code or signal, else the first line of the message.
+ * Never the rest of an execFile message, which repeats the command line.
+ */
+function failureReason(err: unknown): string {
+  const { code, signal, message } = (err ?? {}) as { code?: unknown; signal?: unknown; message?: unknown };
+  if (typeof code === 'string' && code) return code;
+  if (typeof code === 'number') return `exit code ${code}`;
+  if (typeof signal === 'string' && signal) return signal;
+  const first = typeof message === 'string' ? message.split('\n')[0].trim() : String(err);
+  if (first.startsWith('Command failed')) return 'failed';
+  return first.length > 80 ? `${first.slice(0, 79)}…` : first || 'failed';
+}
+
+async function readWithPs(): Promise<RawProcessInfo[]> {
+  const options = { maxBuffer: 16 * 1024 * 1024, env: psEnvironment() };
+  const [main, comm] = await Promise.all([
+    execFileAsync(PS_BIN, [...PS_MAIN_ARGS], options),
+    execFileAsync(PS_BIN, [...PS_COMM_ARGS], options),
+  ]);
+  return parsePsOutput(main.stdout, comm.stdout);
+}
+
+async function readWithPsList(): Promise<RawProcessInfo[]> {
+  const psListMod = await import('ps-list');
+  const psList = psListMod.default;
+  const list = await psList();
+  return list.map((proc) => ({
+    pid: proc.pid,
+    ppid: proc.ppid,
+    name: proc.name,
+    cmd: proc.cmd ?? proc.name,
+    cpu: typeof proc.cpu === 'number' ? proc.cpu : 0,
+    memory: typeof proc.memory === 'number' ? proc.memory : 0,
+  }));
+}
+
 /**
  * Default OS process lister using POSIX `ps` (with RSS in KB and elapsed uptime) and `ps-list` fallback.
  */
-export async function defaultProcessLister(): Promise<RawProcessInfo[]> {
-  try {
-    const options = { maxBuffer: 16 * 1024 * 1024, env: psEnvironment() };
-    const [main, comm] = await Promise.all([
-      execFileAsync(PS_BIN, [...PS_MAIN_ARGS], options),
-      execFileAsync(PS_BIN, [...PS_COMM_ARGS], options),
-    ]);
-    return parsePsOutput(main.stdout, comm.stdout);
-  } catch {
-    try {
-      const psListMod = await import('ps-list');
-      const psList = psListMod.default;
-      const list = await psList();
-      return list.map((proc) => ({
-        pid: proc.pid,
-        ppid: proc.ppid,
-        name: proc.name,
-        cmd: proc.cmd ?? proc.name,
-        cpu: typeof proc.cpu === 'number' ? proc.cpu : 0,
-        memory: typeof proc.memory === 'number' ? proc.memory : 0,
-      }));
-    } catch {
-      return [];
-    }
-  }
+export function defaultProcessLister(): Promise<RawProcessInfo[]> {
+  return readProcessTable(
+    [
+      { name: 'ps', read: readWithPs },
+      { name: 'ps-list', read: readWithPsList },
+    ],
+    process.pid,
+  );
 }
 
 /**
