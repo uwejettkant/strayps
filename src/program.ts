@@ -329,14 +329,17 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
       // process left running can still be ended; one killed before it cleaned up cannot be undone
       // (audit 2.B, maintainer decision 30.11.2026)
       ui?.stop();
-      const code = exitCode === 0 ? 130 : exitCode;
       const left = processMonitor.getTerminatingPids();
-      if (left.length === 0) process.exit(code);
-      process.stdout.write(
-        `Stopped waiting: SIGTERM was sent to PID ${left.join(', ')}, which may still be running.\n`,
-        () => process.exit(code),
-      );
-      return;
+      if (left.length > 0) {
+        // Synchronously, and whatever happens to the write: waiting for a callback, a full pipe
+        // kept strayps from ending at all (safety review, 30.11.2026)
+        try {
+          fs.writeSync(1, `Stopped waiting: SIGTERM was sent to PID ${left.join(', ')}, which may still be running.\n`);
+        } catch {
+          // stdout closed or full: ending matters more than the line
+        }
+      }
+      process.exit(exitCode === 0 ? 130 : exitCode);
     }
     shuttingDown = true;
     ui?.stop();
@@ -356,7 +359,7 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
     if (ending.length > 0) {
       const seconds = Math.ceil(processMonitor.getKillGraceMs() / 1000);
       process.stdout.write(
-        `Waiting up to ${seconds}s for PID ${ending.join(', ')} to exit after SIGTERM (SIGKILL if it does not); stop again to leave ${ending.length === 1 ? 'it' : 'them'} running.\n`,
+        `Waiting up to ${seconds}s for PID ${ending.join(', ')} to exit after SIGTERM (SIGKILL if it does not); press Ctrl+C again to leave ${ending.length === 1 ? 'it' : 'them'} running.\n`,
       );
     }
     await settled;
