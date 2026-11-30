@@ -456,8 +456,11 @@ describe('text that reaches the terminal', () => {
     // no-color.org: NO_COLOR counts when it is set and not empty, and it wins over FORCE_COLOR
     expect(shouldUseColor({ isTTY: true }, { NO_COLOR: '' })).toBe(true);
     expect(shouldUseColor({ isTTY: true }, { NO_COLOR: '1', FORCE_COLOR: '1' })).toBe(false);
-    // FORCE_COLOR=0 forces nothing
+    // FORCE_COLOR=0 forces nothing, and neither does FORCE_COLOR=false, which turned color on in
+    // a pipe (audit, 29.11.2026); either way the terminal decides
     expect(shouldUseColor({ isTTY: false }, { FORCE_COLOR: '0' })).toBe(false);
+    expect(shouldUseColor({ isTTY: false }, { FORCE_COLOR: 'false' })).toBe(false);
+    expect(shouldUseColor({ isTTY: true }, { FORCE_COLOR: 'false' })).toBe(true);
     expect(createPalette(false).danger('x')).toBe('x');
     expect(createPalette(true).danger('x')).toBe('\u001b[1;31mx\u001b[0m');
   });
