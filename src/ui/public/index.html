@@ -69,6 +69,11 @@
           <p class="text-xs sm:text-sm text-[#8FA197] mt-1">
             Agent and MCP processes of this machine · what is left behind · read-only view
           </p>
+          <!-- Shown by the script when strayps runs outside every repository; the text is part of the page -->
+          <p id="repo-note" class="text-xs text-amber-300 mt-1" hidden>
+            No current repository: no session is protected and pause is off.
+            Start strayps in the repository you work in, or use <span class="text-[#C9D6CE]">strayps watch &lt;dir&gt;</span>.
+          </p>
         </div>
 
         <!-- A read-only view: every action that changes something runs in the terminal, where it asks first -->
@@ -190,7 +195,9 @@
     function renderStatus(state) {
       if (!state) return;
       const cfg = state.config;
-      document.getElementById('repo-path').textContent = state.rootDir || '.';
+      // null: strayps runs outside every repository, and the page says what that means
+      document.getElementById('repo-path').textContent = state.rootDir || '';
+      document.getElementById('repo-note').hidden = Boolean(state.rootDir);
       document.getElementById('agent-names').textContent = (cfg.agents || []).length > 0 ? cfg.agents.join(', ') : 'none';
 
       const procs = state.processes || [];
@@ -211,11 +218,12 @@
           : 'none seen · ' + mbOf(procs) + ' monitored';
       frozenEl.className = stale.length > 0 ? 'text-xs text-amber-400 font-semibold' : 'text-xs text-[#8FA197]';
       document.getElementById('metric-silence-limit').textContent =
-        'frozen: orphaned and quiet for ' + cfg.limits.mcpSilenceTimeoutSec + 's · stale: other repo, older than ' +
+        'frozen: orphaned and quiet for ' + cfg.limits.mcpSilenceTimeoutSec + 's · stale: ' +
+        (state.rootDir ? 'other repo, ' : '') + 'older than ' +
         (cfg.limits.staleSessionHours || 6) + 'h and idle for 10m';
 
       renderEvents(state.events || []);
-      renderProcesses(procs);
+      renderProcesses(procs, Boolean(state.rootDir));
     }
 
     function renderEvents(events) {
@@ -252,7 +260,8 @@
         .join('');
     }
 
-    function renderProcesses(procs) {
+    // Without a current repository "elsewhere" would say nothing true about any row: no pill then
+    function renderProcesses(procs, hasRepository) {
       const container = document.getElementById('process-list');
       if (!container) return;
 
@@ -279,7 +288,9 @@
             ? '<span class="px-1.5 py-0.2 rounded bg-[#16201B] text-[#5BE49B] border border-[#2E4237] text-[10px]">THIS REPO</span>'
             : proc.host === 'detached'
             ? '<span class="px-1.5 py-0.2 rounded bg-[#0B0F0D] text-[#B4C3BA] border border-[#2E4237] text-[10px]">DETACHED</span>'
-            : '<span class="px-1.5 py-0.2 rounded bg-[#0B0F0D] text-[#B4C3BA] border border-[#2E4237] text-[10px]">ELSEWHERE</span>';
+            : hasRepository
+            ? '<span class="px-1.5 py-0.2 rounded bg-[#0B0F0D] text-[#B4C3BA] border border-[#2E4237] text-[10px]">ELSEWHERE</span>'
+            : '';
           const pausePill = proc.paused
             ? '<span class="px-1.5 py-0.2 rounded bg-amber-950/60 text-amber-300 border border-amber-500/40 text-[10px]">PAUSED</span>'
             : proc.pauseTarget

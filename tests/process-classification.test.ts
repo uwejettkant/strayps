@@ -58,6 +58,54 @@ describe('ProcessMonitor classification (production rules)', () => {
     expect(onFrozen).not.toHaveBeenCalled();
   });
 
+  it('protects no session without a current repository: an old idle agent anywhere is called STALE, with its MCP server', async () => {
+    // Started in ~ the whole home directory was "this repo": every agent was protected by the rule
+    // above and STALE never came. Without a repository, every session is judged by the same rules
+    // (maintainer decision, 29.11.2026). Still an observation: nothing is ended because of it.
+    const table = () => [
+      agent(600, REPO, { etime: '07:00:00', cpu: 0, cpuTimeSec: 40 }),
+      mcp(601, 600, { cwd: REPO, etime: '07:00:00', cpuTimeSec: 2 }),
+    ];
+    const { monitor } = setup(table(), { rootDir: null });
+    // no repository is not the directory strayps was started in either
+    const { monitor: inCwd } = setup([agent(700, process.cwd(), { cpu: 0, etime: '07:00:00', cpuTimeSec: 40 })], { rootDir: null });
+    const [startedHere] = await inCwd.scan(1_000);
+    expect(startedHere.inWatchedRepo).toBe(false);
+    expect(startedHere.pauseTarget).toBe(false);
+    const { monitor: inRepo } = setup(table());
+    const t0 = 3_000_000;
+    const at = async (m: ProcessMonitor, offsetMs: number) => {
+      const list = await m.scan(t0 + offsetMs);
+      return { agent: list.find((p) => p.pid === 600)!, server: list.find((p) => p.pid === 601)! };
+    };
+
+    for (const offsetMs of [0, 46_000]) {
+      const { agent: seen, server } = await at(monitor, offsetMs);
+      expect(seen.status, `${offsetMs} ms`).toBe('IDLE');
+      expect(seen.inWatchedRepo).toBe(false);
+      expect(seen.pauseTarget).toBe(false);
+      expect(server.inWatchedRepo).toBe(false);
+      expect(server.pauseTarget).toBe(false);
+      // it is not said to be in a current repository: there is none
+      expect(seen.reason).not.toContain('current repository');
+      expect(seen.reason).toContain('Session in /work/current-repo');
+    }
+    const late = await at(monitor, STALE_QUIET_SEC * 1000);
+    expect(late.agent.status).toBe('STALE');
+    expect(late.server.status).toBe('STALE');
+    const farBeyond = await at(monitor, 3 * 3600_000);
+    expect(farBeyond.agent.status).toBe('STALE');
+
+    // the other direction: started in that repository, the same session stays protected
+    for (const offsetMs of [0, 46_000, STALE_QUIET_SEC * 1000, 3 * 3600_000]) {
+      const { agent: seen, server } = await at(inRepo, offsetMs);
+      expect(seen.status, `${offsetMs} ms`).toBe('IDLE');
+      expect(seen.inWatchedRepo).toBe(true);
+      expect(seen.pauseTarget).toBe(true);
+      expect(server.status).toBe('STANDBY');
+    }
+  });
+
   it('flags an old session in another repository as STALE once it has used no CPU time for the quiet window', async () => {
     const { monitor, procs, alive } = setup([
       { pid: 500, ppid: 1, name: 'Code', cmd: '/Applications/Visual Studio Code.app/Contents/MacOS/Code' },

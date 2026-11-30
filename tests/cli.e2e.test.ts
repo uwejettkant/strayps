@@ -6,7 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import * as library from '../src/index.js';
-import { cleanupTmpDirs, makeTmpDir, read, writeFiles } from './helpers/harness.js';
+import { cleanupTmpDirs, makeRepoDir, makeTmpDir, read, writeFiles } from './helpers/harness.js';
 
 /**
  * End-to-end: the real CLI entry point in a child process, driven the way a shell,
@@ -38,10 +38,10 @@ afterEach(async () => {
   cleanupTmpDirs();
 });
 
-function runCli(args: string[], options: { cwd?: string } = {}): Run {
+function runCli(args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}): Run {
   const child = spawn(process.execPath, ['--import', 'tsx', cliEntry, ...args], {
     cwd: options.cwd ?? repoRoot,
-    env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: undefined },
+    env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: undefined, ...options.env },
     stdio: ['pipe', 'pipe', 'pipe'],
   }) as ChildProcessWithoutNullStreams;
   children.push(child);
@@ -106,7 +106,7 @@ describe('strayps CLI', () => {
   });
 
   it('stops with a one-line error for a missing directory, a file and a bad port', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     writeFiles(dir, { 'a.ts': 'a\n' });
     // --demo: should a check ever let one through, it watches the fake process table, not this machine
     const cases: Array<[string[], string]> = [
@@ -131,7 +131,7 @@ describe('strayps CLI', () => {
   });
 
   it('takes every port up to 65535', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     const run = runCli(['watch', dir, '--demo', '--no-dashboard', '--port', '65535']);
     await run.waitFor(READY);
     expect(run.output()).not.toContain('Invalid --port');
@@ -143,7 +143,7 @@ describe('strayps CLI', () => {
     // the name of the directory it watches reaches the header, the log and the summary
     const parent = makeTmpDir();
     const dir = path.join(parent, 'repo\u001b]0;pwned\u0007\u001b[2J‮');
-    fs.mkdirSync(dir);
+    fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
     const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
     await run.waitFor(READY);
     await run.waitFor('process-alert');
@@ -160,7 +160,7 @@ describe('strayps CLI', () => {
   });
 
   it('stops when "exit" is typed, and summarizes the session', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
     await run.waitFor(READY);
     expect(run.output()).toContain('DEMO');
@@ -178,7 +178,7 @@ describe('strayps CLI', () => {
   });
 
   it('shows alerts and command results as log lines', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
     await run.waitFor(READY);
 
@@ -210,7 +210,7 @@ describe('strayps CLI', () => {
   it('keeps holding the demo processes across scans, so resume continues them later', async () => {
     // The demo's processes had a fixed age: two seconds after pause they looked like new processes
     // under the same PIDs, pause forgot them, and resume said "Nothing is paused"
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
     await run.waitFor(READY);
     run.child.stdin.write('pause\n');
@@ -227,7 +227,7 @@ describe('strayps CLI', () => {
   }, 30_000);
 
   it('says on exit that it continued what it held', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
     await run.waitFor(READY);
     run.child.stdin.write('pause\n');
@@ -241,7 +241,7 @@ describe('strayps CLI', () => {
   });
 
   it('keeps running when its input closes, and stops cleanly on SIGINT, SIGTERM, SIGHUP and SIGQUIT', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'] as const) {
       const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
       await run.waitFor(READY);
@@ -261,7 +261,7 @@ describe('strayps CLI', () => {
     servers.push(blocker);
     await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', resolve));
     const taken = (blocker.address() as AddressInfo).port;
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
 
     const strict = runCli(['watch', dir, '--demo', '--port', String(taken)]);
     expect(await exitWithin(strict)).toEqual({ code: 1, signal: null });
@@ -287,7 +287,7 @@ describe('strayps CLI', () => {
   });
 
   it('serves the dashboard on the loopback interface only', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     const run = runCli(['watch', dir, '--demo', '--port', '0']);
     await run.waitFor(/Dashboard: {3}http:\/\/localhost:\d+/);
     const port = Number(run.output().match(/Dashboard: {3}http:\/\/localhost:(\d+)/)![1]);
@@ -303,7 +303,7 @@ describe('strayps CLI', () => {
   });
 
   it('creates a config file once and never overwrites it unasked', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     const first = runCli(['init', dir]);
     expect((await first.exit).code).toBe(0);
     const defaults = { agents: [], limits: { mcpSilenceTimeoutSec: 45, staleSessionHours: 6 } };
@@ -323,7 +323,7 @@ describe('strayps CLI', () => {
   it('treats a link or a directory where the config file goes as present, and fails without a stack trace', async () => {
     // A link to nowhere counted as absent; the write then refused with a raw stack trace, even
     // with --force (external audit, 21.11.2026)
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     const elsewhere = path.join(makeTmpDir(), 'target.json');
     fs.symlinkSync(elsewhere, path.join(dir, '.strayps.json'));
     const refused = runCli(['init', dir]);
@@ -336,7 +336,7 @@ describe('strayps CLI', () => {
     expect(fs.lstatSync(path.join(dir, '.strayps.json')).isFile()).toBe(true);
     expect(fs.existsSync(elsewhere), 'the link target is never written').toBe(false);
 
-    const withFolder = makeTmpDir();
+    const withFolder = makeRepoDir();
     fs.mkdirSync(path.join(withFolder, '.strayps.json'));
     const folder = runCli(['init', withFolder, '--force']);
     expect((await folder.exit).code).toBe(1);
@@ -346,7 +346,7 @@ describe('strayps CLI', () => {
   });
 
   it('tells the user about problems in the config file at startup', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     writeFiles(dir, { '.strayps.json': '{"mode":"turbo","protectedFiles":[".env*"],"limits":{"staleSessionHours":-1}}' });
     const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
     await run.waitFor(READY);
@@ -363,7 +363,7 @@ describe('strayps config', () => {
   const configFile = (dir: string) => path.join(dir, '.strayps.json');
 
   it('says that an .agentguard.json from agent-leash is ignored, without opening it', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     writeFiles(dir, { '.agentguard.json': '{"limits":{"mcpSilenceTimeoutSec":90},"note":"private-marker"}' });
 
     const show = runCli(['config', dir]);
@@ -376,21 +376,21 @@ describe('strayps config', () => {
     expect(await init.exit).toEqual({ code: 0, signal: null });
     expect(init.output()).toContain('carry over what you still need with "strayps config set"');
 
-    const clean = runCli(['config', makeTmpDir()]);
+    const clean = runCli(['config', makeRepoDir()]);
     await clean.exit;
     expect(clean.output()).not.toContain('agentguard');
   });
 
   it('never opens .agentguard.json: a FIFO there would make an open hang', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     execFileSync('mkfifo', [path.join(dir, '.agentguard.json')]);
     const show = runCli(['config', dir]);
     expect(await show.exit).toEqual({ code: 0, signal: null });
     expect(show.output()).toContain('.agentguard.json is from agent-leash; strayps does not read it');
   });
 
-  it('says nothing about .agentguard.json in the demo, which looks at no file but .strayps.json', async () => {
-    const dir = makeTmpDir();
+  it('says nothing about .agentguard.json in the demo, which looks at no file but the settings files', async () => {
+    const dir = makeRepoDir();
     writeFiles(dir, { '.agentguard.json': '{}' });
     const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
     await run.waitFor('Commands:');
@@ -400,10 +400,12 @@ describe('strayps config', () => {
   });
 
   it('shows every setting with its value and where it comes from, without creating a file', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     const bare = runCli(['config', dir]);
     expect(await bare.exit).toEqual({ code: 0, signal: null });
-    expect(bare.output()).toContain('No .strayps.json here; every value is a built-in default.');
+    expect(bare.output()).toContain(
+      `  No .strayps.json in this repository.\n  No global settings file (${path.join(process.env.XDG_CONFIG_HOME!, 'strayps', 'config.json')}).\n  Every value is a built-in default.`,
+    );
     expect(bare.output()).toMatch(/limits\.mcpSilenceTimeoutSec = 45 {2}\(default\)/);
     expect(bare.output()).toMatch(/limits\.staleSessionHours = 6 {2}\(default\)/);
     expect(bare.output()).not.toMatch(/maxFiles|maxEdits|protectedFiles/);
@@ -412,15 +414,18 @@ describe('strayps config', () => {
     writeFiles(dir, { '.strayps.json': '{"agents":["vibe"],"limits":{"staleSessionHours":20,"maxFilesWarn":3}}' });
     const withFile = runCli(['config', 'show', dir]);
     expect(await withFile.exit).toEqual({ code: 0, signal: null });
-    expect(withFile.output()).toContain('.strayps.json found');
-    expect(withFile.output()).toMatch(/agents = vibe {2}\(file\)/);
-    expect(withFile.output()).toMatch(/limits\.staleSessionHours = 20 {2}\(file\)/);
+    expect(withFile.output()).toContain(
+      `  .strayps.json found; values marked (repo) come from it.\n  No global settings file (${path.join(process.env.XDG_CONFIG_HOME!, 'strayps', 'config.json')}).\n  All other values are built-in defaults.`,
+    );
+    expect(withFile.output()).not.toContain('Every value is a built-in default');
+    expect(withFile.output()).toMatch(/agents = vibe {2}\(repo\)/);
+    expect(withFile.output()).toMatch(/limits\.staleSessionHours = 20 {2}\(repo\)/);
     expect(withFile.output()).toMatch(/limits\.mcpSilenceTimeoutSec = 45 {2}\(default\)/);
     expect(withFile.output()).toContain('limits.maxFilesWarn is not a known setting and is ignored');
   });
 
   it('sets and removes one value at a time and keeps the rest of the file', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     const run = async (...args: string[]) => {
       const cli = runCli(['config', ...args, '-C', dir]);
       expect(await cli.exit, args.join(' ')).toEqual({ code: 0, signal: null });
@@ -446,9 +451,11 @@ describe('strayps config', () => {
   }, 30_000);
 
   it('refuses unknown settings, invalid values and a broken file with a one-line error, changing nothing', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     const broken = path.join(dir, 'broken');
+    // a repository of its own: inside dir, it would count as dir's subdirectory
     writeFiles(dir, { 'broken/.strayps.json': '{ "agents": ' });
+    fs.mkdirSync(path.join(broken, '.git'));
     const cases: Array<[string[], string]> = [
       [['config', 'set', 'staleSesionHours', '3', '-C', dir], 'Unknown setting "staleSesionHours". Known settings: limits.mcpSilenceTimeoutSec'],
       [['config', 'set', 'staleSessionHours', '0', '-C', dir], 'limits.staleSessionHours must be a whole number >= 1 (got "0")'],
@@ -478,11 +485,11 @@ describe('strayps config', () => {
   it('never prints control characters from .strayps.json to the terminal', async () => {
     // The watched agent can write this file: its keys, values and broken JSON are untrusted text
     const hostile = '\u001b]0;pwned\u0007\u001b[2J';
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     writeFiles(dir, {
       '.strayps.json': JSON.stringify({ [`x${hostile}`]: 1, limits: { staleSessionHours: `20${hostile}` } }),
     });
-    const broken = makeTmpDir();
+    const broken = makeRepoDir();
     // V8 quotes the start of the text in this parse error, control characters included
     writeFiles(broken, { '.strayps.json': `{"agents": a${hostile}}` });
 
@@ -506,7 +513,7 @@ describe('strayps config', () => {
   it('never echoes control characters from its arguments in an error', async () => {
     // a path or a value can come from a repository's name; the error quotes it
     const hostile = '\u001b]0;pwned\u0007\u001b[2J';
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     const cases: Array<[string[], string]> = [
       [['config', 'set', `stale${hostile}`, '3', '-C', dir], 'Unknown setting "stale?]0;pwned??[2J"'],
       [['config', 'set', 'staleSessionHours', `1${hostile}`, '-C', dir], '(got "1?]0;pwned??[2J")'],
@@ -525,7 +532,7 @@ describe('strayps config', () => {
   });
 
   it('applies edits to .strayps.json while watching', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     writeFiles(dir, { '.strayps.json': '{"limits":{"staleSessionHours":6}}\n' });
     // the process list of this machine is read but never acted on
     const run = runCli(['watch', dir, '--no-dashboard']);
@@ -550,7 +557,7 @@ describe('strayps config', () => {
   }, 30_000);
 
   it('never writes the config file in the demo', async () => {
-    const dir = makeTmpDir();
+    const dir = makeRepoDir();
     const original = '{\n  "limits": { "staleSessionHours": 9 }\n}\n';
     writeFiles(dir, { '.strayps.json': original });
     const withFile = runCli(['watch', dir, '--demo', '--no-dashboard']);
@@ -562,12 +569,178 @@ describe('strayps config', () => {
     expect((await withFile.exit).code).toBe(0);
     expect(read(dir, '.strayps.json')).toBe(original);
 
-    const bare = makeTmpDir();
+    const bare = makeRepoDir();
     const withoutFile = runCli(['watch', bare, '--demo', '--no-dashboard']);
     await withoutFile.waitFor(READY);
     withoutFile.child.stdin.write('exit\n');
     expect((await withoutFile.exit).code).toBe(0);
     expect(fs.existsSync(configFile(bare))).toBe(false);
+  }, 30_000);
+});
+
+describe('strayps outside a repository', () => {
+  const NO_REPOSITORY = 'No current repository: no session is protected and pause is off.';
+  const HINT = 'Start strayps in the repository you work in, or use strayps watch <dir>.';
+  const globalFile = () => path.join(process.env.XDG_CONFIG_HOME!, 'strayps', 'config.json');
+
+  afterEach(() => {
+    fs.rmSync(process.env.XDG_CONFIG_HOME!, { recursive: true, force: true });
+  });
+
+  it('says at the start that there is no current repository, marks no row as this repo, and pause holds nothing', async () => {
+    const dir = makeTmpDir();
+    const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
+    await run.waitFor(READY);
+    expect(run.output()).toContain(`  Repo:        none. ${NO_REPOSITORY}\n               ${HINT}\n`);
+    expect(run.output()).toContain('Limits:      stale after 6h idle, frozen after 45s as an orphan');
+
+    run.child.stdin.write('status\n');
+    await run.waitFor(/48110\s+\w+\s+—\s/);
+    expect(run.output()).not.toContain('THIS REPO');
+    expect(run.output()).not.toContain('ELSEWHERE');
+    run.child.stdin.write('pause\n');
+    await run.waitFor('pause holds nothing without a current repository: use strayps watch <dir>.');
+    run.child.stdin.write('yes\nresume\n');
+    await run.waitFor('Nothing is paused');
+    expect(run.output()).not.toMatch(/Paused \d|Pause \d/);
+    // kill still asks and ends what it named, as in a repository
+    run.child.stdin.write('kill 31877\nyes\n');
+    await run.waitFor('Sent SIGTERM to PID 31877');
+    run.child.stdin.write('exit\n');
+    expect((await run.exit).code).toBe(0);
+    expect(run.output()).toMatch(/strayps stopped after \d+s — no current repository/);
+  }, 30_000);
+
+  it('takes the home directory for no repository, even with a .git in it', async () => {
+    const home = makeRepoDir('strayps-home-');
+    const run = runCli(['watch', home, '--demo', '--no-dashboard'], { env: { HOME: home } });
+    await run.waitFor(READY);
+    expect(run.output()).toContain(`  Repo:        none. ${NO_REPOSITORY}`);
+    run.child.stdin.write('exit\n');
+    expect((await run.exit).code).toBe(0);
+  });
+
+  it('watches the root of the repository a subdirectory belongs to, and pause reaches its agents', async () => {
+    const repo = makeRepoDir();
+    const sub = path.join(repo, 'packages', 'web');
+    fs.mkdirSync(sub, { recursive: true });
+    writeFiles(repo, { '.strayps.json': '{"limits":{"staleSessionHours":9}}' });
+    const run = runCli(['watch', sub, '--demo', '--no-dashboard']);
+    await run.waitFor(READY);
+    // the root, not the subdirectory: the line ends there
+    expect(run.output()).toContain(`  Repo:        ${repo}\n               started in its subdirectory packages/web\n`);
+    expect(run.output()).toContain('stale after 9h idle in another repository');
+    run.child.stdin.write('pause\n');
+    await run.waitFor("Pause 3 processes of this repo's agents");
+    run.child.stdin.write('yes\n');
+    await run.waitFor('Paused 3 processes');
+    run.child.stdin.write('exit\n');
+    expect((await run.exit).code).toBe(0);
+  }, 30_000);
+
+  it('changes settings outside a repository only in the global file, and only when asked to with --global', async () => {
+    const dir = makeTmpDir();
+    const refused = runCli(['config', 'set', 'staleSessionHours', '12', '-C', dir]);
+    expect(await refused.exit).toEqual({ code: 1, signal: null });
+    expect(refused.output().trim()).toBe(
+      `strayps: No repository at ${dir}: no .git there or in a folder above it (the home directory and / never count). Run this in your repository, or add --global to change ${globalFile()}.`,
+    );
+    const refusedInit = runCli(['init', dir]);
+    expect((await refusedInit.exit).code).toBe(1);
+    expect(refusedInit.output()).toContain(`strayps: No repository at ${dir}`);
+    expect(fs.existsSync(path.join(dir, '.strayps.json'))).toBe(false);
+    expect(fs.existsSync(globalFile())).toBe(false);
+
+    const set = runCli(['config', 'set', '--global', 'staleSessionHours', '12', '-C', dir]);
+    expect(await set.exit).toEqual({ code: 0, signal: null });
+    expect(set.output()).toContain(`Created ${globalFile()}: limits.staleSessionHours = 12`);
+    expect(JSON.parse(fs.readFileSync(globalFile(), 'utf-8'))).toEqual({ limits: { staleSessionHours: 12 } });
+    expect(fs.existsSync(path.join(dir, '.strayps.json'))).toBe(false);
+
+    const show = runCli(['config', dir]);
+    expect(await show.exit).toEqual({ code: 0, signal: null });
+    expect(show.output()).toContain(`strayps config — no current repository`);
+    expect(show.output()).toMatch(/limits\.staleSessionHours = 12 {2}\(global\)/);
+    expect(show.output()).toMatch(/limits\.mcpSilenceTimeoutSec = 45 {2}\(default\)/);
+    expect(show.output()).toContain('strayps config set --global staleSessionHours 12');
+
+    // a repository's own file wins over the global one, value by value
+    const repo = makeRepoDir();
+    const local = runCli(['config', 'set', 'mcpSilenceTimeoutSec', '90', '-C', repo]);
+    expect((await local.exit).code).toBe(0);
+    const inRepo = runCli(['config', repo]);
+    await inRepo.exit;
+    expect(inRepo.output()).toMatch(/limits\.staleSessionHours = 12 {2}\(global\)/);
+    expect(inRepo.output()).toMatch(/limits\.mcpSilenceTimeoutSec = 90 {2}\(repo\)/);
+
+    // aimed outside every repository: ignoring --global would fail here instead of changing a
+    // repository's file (without -C, that would be the strayps checkout the tests run in)
+    const unset = runCli(['config', 'unset', '--global', 'staleSessionHours', '-C', dir]);
+    expect(await unset.exit).toEqual({ code: 0, signal: null });
+    expect(unset.output()).toContain(`Removed limits.staleSessionHours from ${globalFile()}`);
+    expect(JSON.parse(fs.readFileSync(globalFile(), 'utf-8'))).toEqual({});
+  }, 30_000);
+
+  it('creates the global file with init --global, and the repository file at the root of the repository', async () => {
+    // aimed outside every repository: ignoring --global would fail here instead of writing a
+    // repository's file (without a directory, that would be the strayps checkout the tests run in)
+    const outside = makeTmpDir();
+    const defaults = { agents: [], limits: { mcpSilenceTimeoutSec: 45, staleSessionHours: 6 } };
+    const init = runCli(['init', '--global', outside]);
+    expect(await init.exit).toEqual({ code: 0, signal: null });
+    expect(init.output()).toContain(`Created ${globalFile()} with the default settings.`);
+    expect(JSON.parse(fs.readFileSync(globalFile(), 'utf-8'))).toEqual(defaults);
+    const again = runCli(['init', '--global', outside]);
+    expect((await again.exit).code).toBe(1);
+    expect(again.output()).toContain('already exists');
+    expect(fs.existsSync(path.join(outside, '.strayps.json'))).toBe(false);
+
+    // the repository file gets the defaults, never the values of the global file
+    fs.writeFileSync(globalFile(), '{"agents":["vibe"],"limits":{"staleSessionHours":12}}\n');
+    const repo = makeRepoDir();
+    const sub = path.join(repo, 'src');
+    fs.mkdirSync(sub);
+    const inSub = runCli(['init', sub]);
+    expect(await inSub.exit).toEqual({ code: 0, signal: null });
+    expect(fs.existsSync(path.join(sub, '.strayps.json'))).toBe(false);
+    expect(fs.existsSync(path.join(repo, '.strayps.json'))).toBe(true);
+    expect(JSON.parse(read(repo, '.strayps.json'))).toEqual(defaults);
+  }, 30_000);
+
+  it('never changes or deletes a file through a linked global settings folder', async () => {
+    // A watched agent could link the strayps folder to a repository (safety review, 29.11.2026)
+    const repo = makeRepoDir();
+    const victim = path.join(repo, 'config.json');
+    fs.writeFileSync(victim, '{"keep":true}\n');
+    fs.mkdirSync(process.env.XDG_CONFIG_HOME!, { recursive: true });
+    fs.symlinkSync(repo, path.dirname(globalFile()));
+    const outside = makeTmpDir();
+
+    const init = runCli(['init', '--global', '--force', outside]);
+    const set = runCli(['config', 'set', '--global', 'agents', 'vibe', '-C', outside]);
+    const results = await Promise.all([init.exit, set.exit]);
+    expect(results).toEqual([
+      { code: 1, signal: null },
+      { code: 1, signal: null },
+    ]);
+    expect(fs.existsSync(victim), 'the linked repository keeps its file').toBe(true);
+    expect(fs.readFileSync(victim, 'utf-8')).toBe('{"keep":true}\n');
+    expect(init.output()).toContain('is a symbolic link');
+    expect(set.output()).toContain('is a symbolic link');
+  });
+
+  it('applies edits to the global file while watching, and logs them as warnings', async () => {
+    const dir = makeTmpDir();
+    const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
+    await run.waitFor(READY);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    fs.mkdirSync(path.dirname(globalFile()), { recursive: true });
+    fs.writeFileSync(globalFile(), '{"limits":{"staleSessionHours":9}}\n');
+    await run.waitFor(`WARN  config-reload      ${globalFile()} reloaded: limits.staleSessionHours 6 → 9`);
+    run.child.stdin.write('exit\n');
+    expect((await run.exit).code).toBe(0);
+    // the demo writes no file
+    expect(fs.readFileSync(globalFile(), 'utf-8')).toBe('{"limits":{"staleSessionHours":9}}\n');
   }, 30_000);
 });
 

@@ -38,7 +38,12 @@ import type {
 } from './processes/types.js';
 
 export interface ProcessMonitorOptions {
-  rootDir?: string;
+  /**
+   * The current repository: its agents are "this repo", never called stale, and what pause holds.
+   * Null when strayps runs outside every repository (machine-wide): no process belongs to one, no
+   * session is protected, and pause holds nothing. Defaults to the current directory.
+   */
+  rootDir?: string | null;
   pollIntervalMs?: number;
   mcpSilenceTimeoutSec?: number;
   /** Window for measured inactivity before STALE (default STALE_QUIET_SEC); tests use 0. */
@@ -159,7 +164,8 @@ interface ScanContext {
 }
 
 export class ProcessMonitor extends EventEmitter {
-  private rootDir: string;
+  /** The current repository as a real path, or null without one (see ProcessMonitorOptions). */
+  private rootDir: string | null;
   private pollIntervalMs: number;
   private mcpSilenceTimeoutSec: number;
   private staleSessionSec: number;
@@ -213,12 +219,18 @@ export class ProcessMonitor extends EventEmitter {
 
   constructor(options: ProcessMonitorOptions = {}) {
     super();
-    const resolvedRoot = path.resolve(options.rootDir ?? process.cwd());
-    try {
-      // The real path, as lsof reports working directories (e.g. /tmp -> /private/tmp on macOS)
-      this.rootDir = fs.realpathSync(resolvedRoot);
-    } catch {
-      this.rootDir = resolvedRoot;
+    // null is no repository, never the current directory: started in ~, that directory made every
+    // session of the machine "this repo" (maintainer decision, 29.11.2026)
+    if (options.rootDir === null) {
+      this.rootDir = null;
+    } else {
+      const resolvedRoot = path.resolve(options.rootDir ?? process.cwd());
+      try {
+        // The real path, as lsof reports working directories (e.g. /tmp -> /private/tmp on macOS)
+        this.rootDir = fs.realpathSync(resolvedRoot);
+      } catch {
+        this.rootDir = resolvedRoot;
+      }
     }
     this.pollIntervalMs = options.pollIntervalMs ?? 2000;
     this.mcpSilenceTimeoutSec = options.mcpSilenceTimeoutSec ?? 45;
@@ -385,6 +397,11 @@ export class ProcessMonitor extends EventEmitter {
       if (this.isInsideRoot(raw.cwd ?? cwdMap.get(raw.pid))) scan.repoPids.add(raw.pid);
     }
 
+    // Before any process of this list is tracked: a scan that breaks off while observing (a listener
+    // that throws) left the agent that started strayps tracked and killable (safety review, 29.11.2026).
+    // Nothing below awaits, so no pause or kill runs in between.
+    this.lastSelfAncestors = selfAncestors;
+
     // Observe agents before their MCP servers and children so each sees its agent's status from
     // this scan rather than lagging by one scan (or missing mcp-client agents added after servers)
     const ordered = [
@@ -407,7 +424,6 @@ export class ProcessMonitor extends EventEmitter {
     this.pauseExtras = this.unlistedPauseTargets(tree, selfAncestors, listedAt);
     // With the list it belongs to: set while a scan waits, it paired a new tree with the old list
     this.lastScan = { at: listedAt, tree };
-    this.lastSelfAncestors = selfAncestors;
 
     const processes = this.getProcesses();
     this.emit('scan-complete', processes);
@@ -528,9 +544,15 @@ export class ProcessMonitor extends EventEmitter {
   }
 
   private isInsideRoot(cwd: string | undefined): boolean {
+    if (this.rootDir === null) return false;
     if (typeof cwd !== 'string' || cwd.length === 0) return false;
     const resolved = path.resolve(cwd);
     return resolved === this.rootDir || resolved.startsWith(this.rootDir + path.sep);
+  }
+
+  /** The current repository (real path), or null when strayps runs machine-wide. */
+  public getRootDir(): string | null {
+    return this.rootDir;
   }
 
   /** One listed process as this scan sees it: measured, placed, classified, and whether pause holds it. */
@@ -828,6 +850,11 @@ export class ProcessMonitor extends EventEmitter {
     return this.tracked.has(pid);
   }
 
+  /** True for a process strayps runs under, as of the last scan: the wrappers, the shell, an agent. */
+  public startedStrayps(pid: number): boolean {
+    return this.lastSelfAncestors.has(pid);
+  }
+
   /**
    * Parent PID as of the last scan, for every process, listed or not. A walk up the tree over the
    * list alone stops at the first shell or npx in between.
@@ -842,7 +869,9 @@ export class ProcessMonitor extends EventEmitter {
    * a general-purpose kill for arbitrary PIDs.
    */
   public killProcess(pid: number, signal: NodeJS.Signals = 'SIGTERM'): boolean {
-    if (pid === this.selfPid) return false;
+    // Never strayps, nor an agent it runs under: ending that ends the session strayps runs in
+    // (maintainer decision, 29.11.2026; pause has refused it since 22.11.2026)
+    if (pid === this.selfPid || this.lastSelfAncestors.has(pid)) return false;
     const proc = this.tracked.get(pid);
     if (!proc) return false;
     // The list is up to one scan old: the process may have exited and its PID gone to a new one,
@@ -1079,6 +1108,8 @@ export class ProcessMonitor extends EventEmitter {
    * every SIGSTOP goes through here, so these refusals hold whatever offered the process.
    */
   private hold(pid: number, elapsedSec: number | undefined, at: number): boolean {
+    // Without a current repository pause holds nothing: there is no session it could be meant for
+    if (this.rootDir === null) return false;
     if (pid === this.selfPid || this.lastSelfAncestors.has(pid) || this.terminating.has(pid)) return false;
     if (!this.processKiller(pid, 'SIGSTOP')) return false;
     this.paused.add(pid);

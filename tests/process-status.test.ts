@@ -201,6 +201,9 @@ describe('process status rules', () => {
     for (const cmd of ['node node_modules/.bin/next dev', 'node node_modules/.bin/turbopack dev', 'node dist/cli.js test-server']) {
       expect(classifyStatus({ ...vite, cmd }, limits).reason, cmd).toBe('Running dev server in current repository (7h 0m)');
     }
+    // without a known directory it is not said to be in the current repository: there may be none
+    const nowhere = facts({ cmd: 'node node_modules/.bin/vite', cwd: undefined, displayCwd: undefined, category: 'child' });
+    expect(classifyStatus(nowhere, limits)).toEqual({ status: 'ACTIVE', reason: 'Running dev server (7h 0m)' });
   });
 
   it('never calls an agent of the watched repository stale, however old and quiet', () => {

@@ -11,22 +11,33 @@ export {
   type ConfigReloadResult,
   type ConfigSource,
   DEFAULT_CONFIG,
+  defaultGlobalConfigPath,
   type StraypsConfig,
   ConfigManager,
   type ConfigManagerOptions,
   type ConfigOverrides,
   type ConfigLimits,
+  ownFolderProblem,
   type ParsedConfigValue,
   parseConfigValue,
   resolveConfigKey,
+  type SettingsFileOptions,
   type WriteConfigValueResult,
   writeConfigValue,
+  writeConfigValueAt,
+  writeDefaultConfig,
 } from './core/config.js';
 export type { ActivityEvent, ActivityEventType } from './core/events.js';
 export { ProcessMonitor, type ProcessMonitorOptions } from './core/process-monitor.js';
 export { redactSecrets } from './core/processes/command-line.js';
 export { programNames } from './core/processes/program-names.js';
 export { BUILT_IN_AGENT_NAMES } from './core/processes/recognition.js';
+export {
+  findRepository,
+  type FindRepositoryOptions,
+  NO_REPOSITORY_HINT,
+  NO_REPOSITORY_NOTICE,
+} from './core/repository.js';
 export {
   defaultProcessKiller,
   defaultProcessLister,

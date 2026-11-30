@@ -137,13 +137,13 @@ describe('reloading a changed file', () => {
 
     const sources = manager.getSources();
     expect(Object.keys(sources).sort()).toEqual([...CONFIG_KEYS].sort());
-    expect(sources['limits.staleSessionHours']).toBe('file');
+    expect(sources['limits.staleSessionHours']).toBe('repo');
     expect(sources['limits.mcpSilenceTimeoutSec']).toBe('override');
     expect(sources.agents).toBe('default');
 
     writeJson(dir, { agents: ['vibe'], limits: { staleSessionHours: 20 } });
     manager.reload();
-    expect(manager.getSources().agents).toBe('file');
+    expect(manager.getSources().agents).toBe('repo');
 
     fs.rmSync(configPath(dir));
     manager.reload();

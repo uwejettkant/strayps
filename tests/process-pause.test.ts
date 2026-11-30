@@ -7,6 +7,38 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe('pause without a current repository', () => {
+  it('holds nothing: no process is a pause target, and a confirmation from before holds nothing either', async () => {
+    // Started in ~, pause offered every session of the machine but the one that started strayps
+    const procs = [
+      agent(100, REPO, { cpu: 3 }),
+      mcp(101, 100),
+      // a tool call: not listed, held with its agent in a repository
+      { pid: 102, ppid: 100, name: 'zsh', cmd: 'zsh -c npm test', etime: '00:02' },
+      agent(200, OTHER, { cpu: 1 }),
+      // no repository is not the directory strayps was started in either
+      agent(300, process.cwd(), { cpu: 1 }),
+    ];
+    const { monitor, kills } = setup(procs, { rootDir: null });
+    const t0 = 1_000_000;
+    for (const offsetMs of [0, 46_000, 3600_000]) {
+      const list = await monitor.scan(t0 + offsetMs);
+      expect(list.filter((p) => p.pauseTarget || p.inWatchedRepo)).toEqual([]);
+      expect(monitor.getPauseTargets()).toEqual([]);
+      expect(monitor.pauseTargets()).toMatchObject({ pids: [], alsoHeld: [] });
+    }
+    // what a repository-mode strayps would have shown for the same table
+    const { monitor: inRepo } = setup(procs);
+    await inRepo.scan(t0);
+    const shownInRepo = inRepo.getPauseTargets();
+    expect(shownInRepo.map((t) => t.pid).sort()).toEqual([100, 101, 102]);
+
+    expect(monitor.pauseTargets(shownInRepo).pids).toEqual([]);
+    expect(kills.filter((k) => k.signal === 'SIGSTOP')).toEqual([]);
+    expect(monitor.getPausedPids()).toEqual([]);
+  });
+});
+
 /**
  * Like `setup`, with a monotonic clock the test moves by hand, far from the wall clock the scans
  * are given. `onLook` runs each time pause reads the process table again.

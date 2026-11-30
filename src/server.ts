@@ -15,7 +15,7 @@ import { getVersion } from './version.js';
 const MAX_EVENT_STREAMS = 16;
 
 export interface DashboardServerDeps {
-  rootDir: string;
+  rootDir: string | null;
   configManager: ConfigManager;
   processMonitor: ProcessMonitor;
   /** Shared session. Pass the one the terminal UI uses so both views stay in sync. */

@@ -1,4 +1,5 @@
 import { formatMemory, sumMemory } from '../core/processes/memory.js';
+import { NO_REPOSITORY_NOTICE } from '../core/repository.js';
 import type { StatusSnapshot, MonitorSession } from '../core/session.js';
 import { type CommandResult, completeInput, HELP_LINES, parseCommand, runCommand } from './commands.js';
 import {
@@ -14,6 +15,7 @@ import {
   statusStyle,
   type Style,
   tildify,
+  truncate,
   truncateStart,
   whereLabel,
 } from './format.js';
@@ -184,7 +186,7 @@ function processRows(view: FrameView, count: number): Seg[][] {
       ...(narrow
         ? [seg(` ${padStart(memory(proc), 9)}  `)]
         : [
-            seg(` ${padEnd(whereLabel(proc), 10)}`, p.dim),
+            seg(` ${padEnd(whereLabel(proc, snapshot.rootDir !== null), 10)}`, p.dim),
             seg(
               ` ${padStart(memory(proc), 9)} ${padStart(sanitize(proc.uptime), 8)} ${padStart(`${proc.cpu.toFixed(1)}%`, 6)}  `,
             ),
@@ -311,18 +313,20 @@ export function renderFrame(view: FrameView): Frame {
   ];
   // The path gives way to the clock; its tail (the repo name) is the part worth keeping.
   const pathRoom = cols - segLength(titleStart) - segLength(clock) - 2;
-  const repoPath = sanitize(tildify(snapshot.rootDir));
+  const repoPath = snapshot.rootDir === null ? 'this machine' : sanitize(tildify(snapshot.rootDir));
   const title: Seg[] = [
     ...titleStart,
     seg(pathRoom >= 12 ? truncateStart(repoPath, pathRoom) : repoPath, p.strong),
   ];
+  const dashboard = view.dashboardUrl ? seg(` dashboard ${view.dashboardUrl}`, p.dim) : seg(' dashboard off', p.dim);
+  // Without a repository nothing is protected and pause is off: said where it is always in view.
+  // The notice gives way to the dashboard address, not the other way round.
+  const noticeRoom = cols - segLength([dashboard]) - 3;
   const header: Seg[][] = [
     leftRight(title, clock, cols),
-    [
-      view.dashboardUrl
-        ? seg(` dashboard ${view.dashboardUrl}`, p.dim)
-        : seg(' dashboard off', p.dim),
-    ],
+    snapshot.rootDir === null && noticeRoom >= 12
+      ? [dashboard, seg('  '), seg(truncate(NO_REPOSITORY_NOTICE, noticeRoom), p.warn)]
+      : [dashboard],
     [seg('─'.repeat(cols), p.dim)],
   ];
 

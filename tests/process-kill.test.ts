@@ -9,6 +9,33 @@ afterEach(() => {
 });
 
 describe('ProcessMonitor termination', () => {
+  it('refuses the agent strayps runs under even when the scan that listed it broke off half-way', async () => {
+    // The parent chain of strayps was recorded only after every process had been observed: a scan
+    // that failed in between left the agent listed and killable (safety review, 29.11.2026)
+    const { monitor, kills } = setup(
+      [
+        agent(500, OTHER, { cpu: 1 }),
+        { pid: 515, ppid: 500, name: 'zsh', cmd: 'zsh -c strayps', etime: '00:10' },
+        { pid: 520, ppid: 515, name: 'node', cmd: 'node /x/strayps/dist/cli.js', etime: '00:10' },
+        // observed after the agent; its alert is where the scan breaks off
+        mcp(600, 1, { pgid: 590, etime: '01:00:00' }),
+      ],
+      { selfPid: 520 },
+    );
+    monitor.on('process-frozen', () => {
+      throw new Error('a listener failed');
+    });
+    const errors: unknown[] = [];
+    monitor.on('scan-error', (err) => errors.push(err));
+    await monitor.scan(1_000);
+    expect(errors).toHaveLength(1);
+    expect(monitor.isTracked(500)).toBe(true);
+
+    expect(monitor.startedStrayps(500)).toBe(true);
+    expect(monitor.killProcess(500)).toBe(false);
+    expect(kills).toEqual([]);
+  });
+
   it('does not put a process back into the list that was ended while a scan was waiting', async () => {
     // The candidates were checked against the processes being ended before the scan waited for
     // working directories and memory, up to 10 s (review, 20.11.2026)

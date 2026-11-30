@@ -140,7 +140,10 @@ export function classifyStatus(
 
   if (!isOtherRepo && isDevServer) {
     status = 'ACTIVE';
-    reason = `Running dev server in current repository (${formattedUptime})`;
+    // Without a known directory it may run anywhere, and there may be no current repository at all
+    reason = belongsToWatchedRepo
+      ? `Running dev server in current repository (${formattedUptime})`
+      : `Running dev server (${formattedUptime})`;
   } else if (isOtherRepo && isStaleByAge && !keptAliveByOwner && quietLongEnough) {
     // Age alone called sessions stale that were still in use at an open editor:
     // a session in another repository is stale only when it is old AND has used no CPU time
