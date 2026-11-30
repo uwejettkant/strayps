@@ -1,6 +1,6 @@
 import { formatMemory, sumMemory } from '../core/processes/memory.js';
 import type { MonitoredProcess, PauseTarget } from '../core/processes/types.js';
-import type { MonitorSession } from '../core/session.js';
+import { LIST_OUTDATED_ERROR, type MonitorSession } from '../core/session.js';
 import { sanitize } from './format.js';
 
 export type LeashCommand =
@@ -155,6 +155,9 @@ export function runCommand(session: MonitorSession, command: LeashCommand): Comm
       }
       const proc = plan.target;
       // Refused before the question: a yes would change nothing (the session refuses it too)
+      if (plan.listOutdated) {
+        return { message: LIST_OUTDATED_ERROR, level: 'error' };
+      }
       if (plan.startedStrayps) {
         return {
           message: `PID ${proc.pid} started this strayps, so strayps does not end it. Run strayps from a terminal of its own to end it.`,

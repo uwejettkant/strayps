@@ -13,6 +13,8 @@ export interface Setup {
   alive: Set<number>;
   /** PIDs that refuse SIGSTOP while they run, as a process of another user does (EPERM). */
   refused: Set<number>;
+  /** false: every scan fails as when ps cannot run (the table stays as it is). */
+  setReadable: (readable: boolean) => void;
 }
 
 export function setup(
@@ -31,11 +33,15 @@ export function setup(
   const alive = new Set(procs.map((p) => p.pid));
   const refused = new Set<number>();
   const table = [...procs];
+  let readable = true;
   const monitor = new ProcessMonitor({
     rootDir: 'rootDir' in options ? options.rootDir : REPO,
     selfPid: options.selfPid ?? 999_999,
     killGraceMs: options.killGraceMs ?? 3000,
-    processLister: async () => table.filter((p) => alive.has(p.pid)),
+    processLister: async () => {
+      if (!readable) throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+      return table.filter((p) => alive.has(p.pid));
+    },
     processKiller: (pid, signal) => {
       kills.push({ pid, signal });
       if (signal === 'SIGSTOP' && refused.has(pid)) return false;
@@ -47,7 +53,7 @@ export function setup(
     // what pause sees when it looks again right after holding the agents: the table as it is now
     processTree: 'processTree' in options ? options.processTree : () => table.filter((p) => alive.has(p.pid)),
   });
-  return { monitor, kills, procs: table, alive, refused };
+  return { monitor, kills, procs: table, alive, refused, setReadable: (value) => (readable = value) };
 }
 
 export const agent = (pid: number, cwd: string, extra: Partial<RawProcessInfo> = {}): RawProcessInfo => ({

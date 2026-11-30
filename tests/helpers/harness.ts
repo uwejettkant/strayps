@@ -77,6 +77,8 @@ export interface Harness {
   stubborn: Set<number>;
   /** PIDs that refuse SIGSTOP while they run, as a process of another user does (EPERM). */
   refused: Set<number>;
+  /** false: every scan fails as when ps cannot run (the table stays as it is). */
+  setTableReadable: (readable: boolean) => void;
 }
 
 export interface HarnessOptions {
@@ -109,6 +111,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   const procs: RawProcessInfo[] = [...(options.procs ?? [])];
   const stubborn = new Set<number>();
   const refused = new Set<number>();
+  let readable = true;
 
   const monitor = new ProcessMonitor({
     rootDir,
@@ -116,7 +119,10 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     // front-end tests need a STALE row at once; the window itself is tested in process-classification
     staleQuietSec: 0,
     killGraceMs: options.killGraceMs ?? 3000,
-    processLister: async () => procs.map((p) => ({ ...p })),
+    processLister: async () => {
+      if (!readable) throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+      return procs.map((p) => ({ ...p }));
+    },
     processKiller: (pid, signal) => {
       kills.push({ pid, signal });
       const index = procs.findIndex((p) => p.pid === pid);
@@ -138,7 +144,17 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   });
 
   const session = new MonitorSession({ rootDir, configManager, processMonitor: monitor });
-  return { dir, configManager, monitor, session, kills, procs, stubborn, refused };
+  return {
+    dir,
+    configManager,
+    monitor,
+    session,
+    kills,
+    procs,
+    stubborn,
+    refused,
+    setTableReadable: (value) => (readable = value),
+  };
 }
 
 /** Removes ANSI escape sequences so assertions can look at what a user would read. */

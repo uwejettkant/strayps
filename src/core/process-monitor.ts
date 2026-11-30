@@ -214,6 +214,12 @@ export class ProcessMonitor extends EventEmitter {
   /** Footprint in bytes per PID from the last read, for processes still listed. */
   private footprints: Map<number, number> = new Map();
   private lastMemoryReadAt = -Infinity;
+  /**
+   * The last scan could not read the process table. Its list stays (a held process must not be
+   * forgotten, audit 2.A), but nothing is ended from it: ps cannot check then whether a PID still
+   * names the listed process (safety review, maintainer decision 30.11.2026).
+   */
+  private scanFailed = false;
   /** PIDs that received SIGTERM and are inside their grace period. */
   private terminating: Map<number, { timer: NodeJS.Timeout; process: MonitoredProcess; sentAt: number }> = new Map();
 
@@ -300,6 +306,11 @@ export class ProcessMonitor extends EventEmitter {
     });
   }
 
+  /** True while the last scan could not read the process table: `killProcess` refuses then. */
+  public lastScanFailed(): boolean {
+    return this.scanFailed;
+  }
+
   /** PIDs that got SIGTERM and are inside their grace period. */
   public getTerminatingPids(): number[] {
     return Array.from(this.terminating.keys());
@@ -359,6 +370,7 @@ export class ProcessMonitor extends EventEmitter {
     }
     this.scanInFlight = this.performScan(now)
       .catch((err: unknown) => {
+        this.scanFailed = true;
         this.emit('scan-error', err);
         return this.getProcesses();
       })
@@ -455,6 +467,7 @@ export class ProcessMonitor extends EventEmitter {
     // With the list it belongs to: set while a scan waits, it paired a new tree with the old list
     this.lastScan = { at: listedAt, tree };
 
+    this.scanFailed = false;
     const processes = this.getProcesses();
     this.emit('scan-complete', processes);
     return processes;
@@ -909,6 +922,7 @@ export class ProcessMonitor extends EventEmitter {
     // Never strayps, nor an agent it runs under: ending that ends the session strayps runs in
     // (maintainer decision, 29.11.2026; pause has refused it since 22.11.2026)
     if (pid === this.selfPid || this.lastSelfAncestors.has(pid)) return false;
+    if (this.scanFailed) return false;
     const proc = this.tracked.get(pid);
     if (!proc) return false;
     // The list is up to one scan old: the process may have exited and its PID gone to a new one,
@@ -954,6 +968,12 @@ export class ProcessMonitor extends EventEmitter {
     clearTimeout(pending.timer);
     this.terminating.delete(pid);
     if (!this.processAlive(pid)) return;
+    // ps cannot read the table, so the checks below cannot read the age either and would let
+    // SIGKILL through to whatever has the PID now. Left running is the mistake that can be undone.
+    if (this.scanFailed) {
+      this.emit('escalation-skipped', { pid, process: pending.process, signal: 'SIGKILL' } satisfies ProcessKilledEvent);
+      return;
+    }
     // The process may have exited on SIGTERM and the system handed its PID to a new one within the
     // grace period: a process younger than our SIGTERM is not the one that was confirmed
     const age = this.processAge(pid);

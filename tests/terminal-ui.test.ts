@@ -105,6 +105,8 @@ const NO_REPOSITORY_PAUSE = 'pause holds nothing without a current repository: u
 const STARTED_STRAYPS_500 =
   'PID 500 started this strayps, so strayps does not end it. Run strayps from a terminal of its own to end it.';
 
+const LIST_OUTDATED = 'The last scan failed and the list may be out of date: nothing is ended for now.';
+
 /** strayps started outside every repository, with an agent at work somewhere. */
 async function noRepositoryHarness(): Promise<Harness> {
   const h = createHarness({
@@ -901,6 +903,27 @@ describe('interactive terminal view', () => {
     under.ui.stop();
   });
 
+  it('refuses kill without a question while the last scan failed, and still offers pause', async () => {
+    const tui = await startUi(await busyHarness());
+    tui.h.setTableReadable(false);
+    await tui.h.monitor.scan();
+    tui.type('kill 300\r');
+    expect(tui.tty.screen).toContain(LIST_OUTDATED);
+    expect(LIST_OUTDATED.length + 1).toBeLessThanOrEqual(80);
+    expect(tui.tty.screen).not.toContain('[y/N]');
+    tui.type('y');
+    expect(tui.h.kills).toEqual([]);
+    tui.ui.stop();
+
+    const h = await busyHarness();
+    h.setTableReadable(false);
+    await h.monitor.scan();
+    expect(runCommand(h.session, parseCommand('kill 300'))).toEqual({ message: LIST_OUTDATED, level: 'error' });
+    // the emergency brake stays: pause still asks (maintainer decision 30.11.2026)
+    expect(runCommand(h.session, parseCommand('pause')).confirm?.prompt).toContain('Pause');
+    expect(h.kills).toEqual([]);
+  });
+
   it('says that pause holds, not ends, in the question and when it refuses yes', async () => {
     // The question for pause said "ENDS WHEN YOU ANSWER y" and "Nothing was ended" (external audit, 21.11.2026)
     const procs = [{ pid: 100, name: 'claude', cmd: 'claude', etime: '01:00:00' }];
@@ -1072,6 +1095,18 @@ describe('plain output', () => {
     expect(plain.lines.join('\n')).toContain(STARTED_STRAYPS_500);
     expect(plain.lines.join('\n')).not.toContain('Type "yes"');
     expect(under.kills).toEqual([]);
+  });
+
+  it('refuses kill without a question while the last scan failed', async () => {
+    const h = await busyHarness();
+    h.setTableReadable(false);
+    await h.monitor.scan();
+    const plain = startPlain(h);
+    await plain.send('kill 300\n');
+    await plain.send('yes\n');
+    expect(plain.lines.join('\n')).toContain(LIST_OUTDATED);
+    expect(plain.lines.join('\n')).not.toContain('Type "yes"');
+    expect(h.kills).toEqual([]);
   });
 
   it('accepts commands line by line and stops on exit', async () => {

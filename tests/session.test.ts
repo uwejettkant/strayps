@@ -416,6 +416,48 @@ describe('MonitorSession', () => {
     });
   });
 
+  it('refuses to end anything while the last scan failed, and says why; ends again once a scan succeeds', async () => {
+    // A PID reused since the last good scan cannot be told apart while ps cannot run (safety
+    // review, maintainer decision 30.11.2026)
+    const h = createHarness({
+      procs: [
+        { pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' },
+        { pid: 301, ppid: 300, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '01:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+    const also = h.session.getKillPlan(300)!.alsoEnds.map((p) => ({ pid: p.pid, firstSeenAt: p.firstSeenAt }));
+    h.setTableReadable(false);
+    await h.monitor.scan();
+    expect(h.session.getKillPlan(300)?.listOutdated).toBe(true);
+    const error = 'The last scan failed and the list may be out of date: nothing is ended for now.';
+    expect(h.session.killProcess(300, { also })).toEqual({ ok: false, pid: 300, error });
+    expect(h.session.killProcess(301)).toEqual({ ok: false, pid: 301, error });
+    expect(h.kills).toEqual([]);
+
+    h.setTableReadable(true);
+    await h.monitor.scan();
+    expect(h.session.getKillPlan(300)?.listOutdated).toBe(false);
+    expect(h.session.killProcess(301)).toEqual({ ok: true, pid: 301 });
+  });
+
+  it('logs that it sent no SIGKILL when the table could not be read at the end of the grace period', async () => {
+    vi.useFakeTimers();
+    const h = createHarness({ procs: [{ pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' }] });
+    h.stubborn.add(300);
+    await h.monitor.scan();
+    expect(h.session.killProcess(300)).toEqual({ ok: true, pid: 300 });
+    h.setTableReadable(false);
+    await h.monitor.scan();
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(h.kills.map((k) => k.signal)).toEqual(['SIGTERM']);
+    expect(h.session.getSnapshot().events[0]).toMatchObject({
+      type: 'process-alert',
+      severity: 'warn',
+      message: 'PID 300 (claude) did not exit after SIGTERM; no SIGKILL, because the process table could not be read to check its PID',
+    });
+  });
+
   it('logs each signal it sent with the PID and command, and an escalation as such', async () => {
     vi.useFakeTimers();
     const h = createHarness({ procs: [{ pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' }] });

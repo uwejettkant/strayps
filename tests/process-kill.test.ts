@@ -285,6 +285,41 @@ describe('ProcessMonitor termination', () => {
     expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
   });
 
+  it('ends nothing while the last scan could not read the table, and again once one could', async () => {
+    // The list stays after a failed scan (audit 2.A), but ps cannot check a PID then: one reused
+    // since the last good scan got SIGTERM (safety review, maintainer decision 30.11.2026)
+    const { monitor, kills, setReadable } = setup([agent(100, REPO), agent(200, OTHER)]);
+    await monitor.scan(1_000);
+    setReadable(false);
+    await monitor.scan(3_000);
+    expect(monitor.lastScanFailed()).toBe(true);
+    expect(monitor.killProcess(100)).toBe(false);
+    expect(monitor.killProcess(200, 'SIGKILL')).toBe(false);
+    expect(kills).toEqual([]);
+
+    setReadable(true);
+    await monitor.scan(5_000);
+    expect(monitor.lastScanFailed()).toBe(false);
+    expect(monitor.killProcess(100)).toBe(true);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+  });
+
+  it('sends no SIGKILL at the end of the grace period while the table cannot be read, and says so', async () => {
+    vi.useFakeTimers();
+    const { monitor, kills, setReadable } = setup([agent(100, REPO)]);
+    await monitor.scan(1_000);
+    const skipped = vi.fn();
+    monitor.on('escalation-skipped', skipped);
+    monitor.killProcess(100);
+    setReadable(false);
+    await monitor.scan(3_000);
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+    expect(skipped).toHaveBeenCalledTimes(1);
+    expect(skipped).toHaveBeenCalledWith(expect.objectContaining({ pid: 100 }));
+    expect(monitor.getTerminatingPids()).toEqual([]);
+  });
+
   it('sends nothing but SIGTERM when it stops inside the grace period', async () => {
     // stop() sent SIGKILL at once: "kill, yes, exit" ended a process milliseconds after SIGTERM,
     // before it could clean up (audit 2.B, 30.11.2026)

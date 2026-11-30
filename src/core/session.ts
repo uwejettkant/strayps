@@ -95,7 +95,15 @@ export interface KillPlan {
    * refuses it, and the front ends say so instead of asking.
    */
   startedStrayps: boolean;
+  /**
+   * The last scan could not read the process table: the list may be out of date and `killProcess`
+   * refuses everything, so the front ends say so instead of asking.
+   */
+  listOutdated: boolean;
 }
+
+/** Why nothing is ended while the last scan failed; one line of at most 79 characters. */
+export const LIST_OUTDATED_ERROR = 'The last scan failed and the list may be out of date: nothing is ended for now.';
 
 const MAX_SNAPSHOT_EVENTS = 80;
 const MAX_SESSION_EVENTS = 200;
@@ -151,6 +159,15 @@ export class MonitorSession extends EventEmitter {
         message: info.escalated
           ? `PID ${info.pid}${what} did not exit after SIGTERM — sent SIGKILL`
           : `Sent ${info.signal} to PID ${info.pid}${what}`,
+        severity: 'warn',
+      });
+    });
+
+    this.listen(this.processMonitor, 'escalation-skipped', (info: ProcessKilledEvent) => {
+      const what = info.process ? ` (${info.process.cmd})` : '';
+      this.addEvent({
+        type: 'process-alert',
+        message: `PID ${info.pid}${what} did not exit after SIGTERM; no SIGKILL, because the process table could not be read to check its PID`,
         severity: 'warn',
       });
     });
@@ -314,7 +331,8 @@ export class MonitorSession extends EventEmitter {
     const target = processes.find((p) => p.pid === pid);
     if (!target) return null;
     const startedStrayps = this.processMonitor.startedStrayps(pid);
-    if (target.category !== 'agent') return { target, alsoEnds: [], startedStrayps };
+    const listOutdated = this.processMonitor.lastScanFailed();
+    if (target.category !== 'agent') return { target, alsoEnds: [], startedStrayps, listOutdated };
     const byPid = new Map(processes.map((p) => [p.pid, p]));
     const home = homeDirectory();
     const sharedDirectory = (agent: MonitoredProcess): boolean =>
@@ -355,6 +373,7 @@ export class MonitorSession extends EventEmitter {
       target,
       alsoEnds: [...members.filter((p) => p.category === 'agent'), ...members.filter((p) => p.category !== 'agent')],
       startedStrayps,
+      listOutdated,
     };
   }
 
@@ -393,6 +412,10 @@ export class MonitorSession extends EventEmitter {
         pid,
         error: `PID ${pid} started this strayps, so strayps does not end it. Run strayps from a terminal of its own to end it.`,
       };
+    }
+    // The monitor refuses it too; refused here first, so that the answer says why
+    if (this.processMonitor.lastScanFailed()) {
+      return { ok: false, pid, error: LIST_OUTDATED_ERROR };
     }
     const plan = confirmedSession ? this.getKillPlan(pid) : null;
     const killed = this.processMonitor.killProcess(pid);
