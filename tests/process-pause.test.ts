@@ -50,6 +50,7 @@ function clocked(
   const clock = { now: 50_000 };
   const kills: Array<{ pid: number; signal: NodeJS.Signals | undefined }> = [];
   const alive = new Set(procs.map((p) => p.pid));
+  const refused = new Set<number>();
   const table = [...procs];
   const living = () => table.filter((p) => alive.has(p.pid)).map((p) => ({ ...p }));
   const monitor = new ProcessMonitor({
@@ -58,6 +59,7 @@ function clocked(
     processLister: async () => living(),
     processKiller: (pid, signal) => {
       kills.push({ pid, signal });
+      if (signal === 'SIGSTOP' && refused.has(pid)) return false;
       return alive.has(pid);
     },
     processAlive: (pid) => alive.has(pid),
@@ -68,7 +70,7 @@ function clocked(
     },
     monotonicNow: () => clock.now,
   });
-  return { monitor, kills, procs: table, alive, clock };
+  return { monitor, kills, procs: table, alive, clock, refused };
 }
 
 describe('ProcessMonitor pause and exit', () => {
@@ -298,6 +300,19 @@ describe('ProcessMonitor pause and exit', () => {
     monitor.resumePaused();
   });
 
+  it('names a confirmed process it could not hold: refused while it runs, or exited before the answer', async () => {
+    // A SIGSTOP that failed left the process out of the result: the answer said "Paused 1 process"
+    // and nothing about the others (audit P25, maintainer decision 30.11.2026)
+    const { monitor, refused, alive } = setup([agent(100, REPO, { cpu: 1 }), mcp(101, 100, { cwd: '/' }), mcp(102, 100, { cwd: '/' })]);
+    await monitor.scan(1_000);
+    const asked = monitor.getPauseTargets();
+    refused.add(101);
+    alive.delete(102);
+    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100], gone: [102], notAsked: [], alsoHeld: [], belowEnding: [], notHeld: [101] });
+    expect(monitor.getPausedPids()).toEqual([100]);
+    monitor.resumePaused();
+  });
+
   it('does not count a confirmed process as held when it exited before the answer', async () => {
     const { monitor, kills, alive } = setup([agent(100, REPO, { cpu: 1 }), mcp(101, 100, { cwd: '/' })]);
     await monitor.scan(1_000);
@@ -398,7 +413,7 @@ describe('ProcessMonitor pause and exit', () => {
     same.procs[0].etime = '10:02';
     same.procs[1].etime = '00:03';
     await same.monitor.scan(3_500);
-    expect(same.monitor.pauseTargets(asked)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [], belowEnding: [] });
+    expect(same.monitor.pauseTargets(asked)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [], belowEnding: [], notHeld: [] });
     same.monitor.resumePaused();
 
     // the call ended and the agent's next tool call got its PID: held as started since
@@ -409,7 +424,7 @@ describe('ProcessMonitor pause and exit', () => {
     reused.procs[0].etime = '10:02';
     reused.procs[1].etime = '00:00';
     await reused.monitor.scan(3_000);
-    expect(reused.monitor.pauseTargets(shown)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [105], belowEnding: [] });
+    expect(reused.monitor.pauseTargets(shown)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [105], belowEnding: [], notHeld: [] });
     reused.monitor.resumePaused();
   });
 
@@ -425,7 +440,7 @@ describe('ProcessMonitor pause and exit', () => {
     expect(asked.find((t) => t.pid === 105)).toMatchObject({ listed: false, startedAt: undefined });
     procs[1].etime = '00:01';
     await monitor.scan(3_000);
-    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [105], belowEnding: [] });
+    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [105], belowEnding: [], notHeld: [] });
     monitor.resumePaused();
   });
 
@@ -495,7 +510,7 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
     alive.add(110).add(111);
 
     const outcome = monitor.pauseTargets(asked);
-    expect(outcome).toEqual({ pids: [100, 101, 110, 111], gone: [], notAsked: [], alsoHeld: [110, 111], belowEnding: [] });
+    expect(outcome).toEqual({ pids: [100, 101, 110, 111], gone: [], notAsked: [], alsoHeld: [110, 111], belowEnding: [], notHeld: [] });
     expect(kills.map((k) => `${k.pid}:${k.signal}`)).toEqual(['100:SIGSTOP', '101:SIGSTOP', '110:SIGSTOP', '111:SIGSTOP']);
 
     // listed and held until resume continues them
@@ -503,6 +518,22 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
     expect(byPid.get(110)).toMatchObject({ paused: true, category: 'child', agentPid: 100 });
     expect(byPid.get(111)).toMatchObject({ paused: true });
     expect(monitor.resumePaused().sort((a, b) => a - b)).toEqual([100, 101, 110, 111]);
+  });
+
+  it('names what the agents started meanwhile when it refuses to be held, not as something to pause again', async () => {
+    // audit P25: a tool call that refused SIGSTOP was in no list at all
+    const { monitor, procs, alive, refused } = setup([agent(100, REPO, { cpu: 1 })]);
+    await monitor.scan(1_000);
+    const asked = monitor.getPauseTargets();
+    procs.push(
+      { pid: 110, ppid: 100, name: 'bash', cmd: 'bash -c npm test', cwd: REPO, etime: '00:01' },
+      { pid: 112, ppid: 100, name: 'bash', cmd: 'bash -c make', cwd: REPO, etime: '00:01' },
+    );
+    alive.add(110).add(112);
+    refused.add(112);
+    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100, 110], gone: [], notAsked: [], alsoHeld: [110], belowEnding: [], notHeld: [112] });
+    expect(monitor.getPausedPids().sort((a, b) => a - b)).toEqual([100, 110]);
+    monitor.resumePaused();
   });
 
   it('never holds a new agent or what it runs, and names it without waiting for a scan', async () => {
@@ -570,7 +601,7 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
     procs.push(...started);
     for (const p of started) alive.add(p.pid);
 
-    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [] });
+    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [], notHeld: [] });
     expect(kills.map((k) => `${k.pid}:${k.signal}`)).toEqual(['102:SIGTERM', '100:SIGSTOP']);
     monitor.resumePaused();
   });
@@ -589,7 +620,7 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
 
     const asked = monitor.getPauseTargets();
     expect(asked.map((t) => t.pid)).toEqual([100]);
-    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [] });
+    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [], notHeld: [] });
     expect(kills.map((k) => `${k.pid}:${k.signal}`)).toEqual(['102:SIGTERM', '100:SIGSTOP']);
     // hold() refuses it too, whatever offers it: every SIGSTOP goes through there
     const internals = monitor as unknown as { hold(pid: number, elapsedSec: number, at: number): boolean };
@@ -608,7 +639,7 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
 
     const asked = monitor.getPauseTargets();
     expect(asked.map((t) => t.pid)).toEqual([100]);
-    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [] });
+    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [], notHeld: [] });
     expect(kills.map((k) => `${k.pid}:${k.signal}`)).toEqual(['200:SIGTERM', '100:SIGSTOP']);
     monitor.resumePaused();
   });
@@ -641,6 +672,7 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
       notAsked: [],
       alsoHeld: [],
       belowEnding: [103, 104, 105],
+      notHeld: [],
     });
     expect(kills.map((k) => `${k.pid}:${k.signal}`)).toEqual(['102:SIGTERM', '100:SIGSTOP']);
     monitor.resumePaused();
@@ -666,6 +698,7 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
       notAsked: [],
       alsoHeld: [],
       belowEnding: [103, 104],
+      notHeld: [],
     });
     expect(kills.map((k) => `${k.pid}:${k.signal}`)).toEqual(['102:SIGTERM', '100:SIGSTOP']);
     monitor.resumePaused();
@@ -694,6 +727,7 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
       notAsked: [],
       alsoHeld: [],
       belowEnding: [103, 104],
+      notHeld: [],
     });
     monitor.resumePaused();
   });
@@ -716,6 +750,7 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
       notAsked: [],
       alsoHeld: [],
       belowEnding: [202],
+      notHeld: [],
     });
     monitor.resumePaused();
   });
@@ -735,7 +770,7 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
 
     const asked = monitor.getPauseTargets();
     expect(asked.map((t) => t.pid).sort()).toEqual([100, 210]);
-    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100, 210], gone: [], notAsked: [], alsoHeld: [], belowEnding: [201] });
+    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100, 210], gone: [], notAsked: [], alsoHeld: [], belowEnding: [201], notHeld: [] });
     expect(kills.map((k) => `${k.pid}:${k.signal}`)).toEqual(['200:SIGTERM', '100:SIGSTOP', '210:SIGSTOP']);
     monitor.resumePaused();
   });
@@ -767,7 +802,7 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
     ];
     procs.push(...started);
     for (const p of started) alive.add(p.pid);
-    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [] });
+    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [], notHeld: [] });
     expect(kills.map((k) => k.pid)).toEqual([100]);
     monitor.resumePaused();
 
@@ -1013,7 +1048,7 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
     alive.add(111);
 
     const outcome = monitor.pauseTargets(asked);
-    expect(outcome).toEqual({ pids: [100, 110], gone: [], notAsked: [], alsoHeld: [110], belowEnding: [] });
+    expect(outcome).toEqual({ pids: [100, 110], gone: [], notAsked: [], alsoHeld: [110], belowEnding: [], notHeld: [] });
     expect(kills.map((k) => k.pid)).toEqual([100, 110]);
     monitor.resumePaused();
   });
@@ -1095,8 +1130,45 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
     expect(monitor.pauseTargets(monitor.getPauseTargets().filter((t) => t.pid === 103)).pids).toEqual([103]);
     expect(monitor.killProcess(102)).toBe(true);
 
-    expect(monitor.pauseTargets(monitor.getPauseTargets())).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [] });
+    expect(monitor.pauseTargets(monitor.getPauseTargets())).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [], notHeld: [] });
     expect(monitor.getPausedPids().sort((a, b) => a - b)).toEqual([100, 103]);
+    monitor.resumePaused();
+  });
+
+  it('names what refused to be held as not held, also when the looks run out of time after it', async () => {
+    // audit P25: found again by a last look, it was offered as something to pause again
+    let looks = 0;
+    const { monitor, procs, alive, refused } = clocked([agent(100, REPO, { cpu: 1 })], {
+      onLook: (clock) => {
+        looks += 1;
+        if (looks === 2) clock.now += 1_501;
+      },
+    });
+    await monitor.scan(1_000);
+    const asked = monitor.getPauseTargets();
+    procs.push(
+      { pid: 110, ppid: 100, name: 'bash', cmd: 'bash -c npm test', cwd: REPO, etime: '00:01' },
+      { pid: 112, ppid: 100, name: 'bash', cmd: 'bash -c make', cwd: REPO, etime: '00:01' },
+    );
+    alive.add(110).add(112);
+    refused.add(112);
+    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100, 110], gone: [], notAsked: [], alsoHeld: [110], belowEnding: [], notHeld: [112] });
+    expect(looks).toBe(2);
+    monitor.resumePaused();
+  });
+
+  it('does not name a process as not held when a later look held it after all', async () => {
+    // a SIGSTOP refused once and then taken: held, and named nowhere else
+    const { monitor, refused } = clocked([agent(100, REPO, { cpu: 1 }), mcp(101, 100, { cwd: '/' })], {
+      onLook: () => refused.delete(101),
+    });
+    await monitor.scan(1_000);
+    const asked = monitor.getPauseTargets();
+    refused.add(101);
+    const outcome = monitor.pauseTargets(asked);
+    expect(outcome.pids).toEqual([100, 101]);
+    expect(outcome.notHeld).toEqual([]);
+    expect(outcome.gone).toEqual([]);
     monitor.resumePaused();
   });
 
@@ -1117,12 +1189,12 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
       return { outcome, held: kills.filter((k) => k.signal === 'SIGSTOP').map((k) => k.pid) };
     };
     expect(await run(1_501)).toEqual({
-      outcome: { pids: [100], gone: [], notAsked: [110], alsoHeld: [], belowEnding: [] },
+      outcome: { pids: [100], gone: [], notAsked: [110], alsoHeld: [], belowEnding: [], notHeld: [] },
       held: [100],
     });
     // a look of exactly 1.5 s still holds what it found
     expect(await run(1_500)).toEqual({
-      outcome: { pids: [100, 110], gone: [], notAsked: [], alsoHeld: [110], belowEnding: [] },
+      outcome: { pids: [100, 110], gone: [], notAsked: [], alsoHeld: [110], belowEnding: [], notHeld: [] },
       held: [100, 110],
     });
   });
@@ -1144,7 +1216,7 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
     expect(() => {
       outcome = monitor.pauseTargets(asked);
     }).not.toThrow();
-    expect(outcome).toEqual({ pids: [100, 110], gone: [], notAsked: [], alsoHeld: [110], belowEnding: [] });
+    expect(outcome).toEqual({ pids: [100, 110], gone: [], notAsked: [], alsoHeld: [110], belowEnding: [], notHeld: [] });
     expect(kills.map((k) => k.pid)).toEqual([100, 110]);
     monitor.resumePaused();
   });

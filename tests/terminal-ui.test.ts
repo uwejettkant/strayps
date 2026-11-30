@@ -181,6 +181,15 @@ describe('running commands against a session', () => {
     expect(h.kills).toEqual([]);
   });
 
+  it('names a confirmed process that pause could not hold, instead of leaving it out', async () => {
+    // audit P25: the answer said "Nothing was paused" and nothing about the process still running
+    const h = await busyHarness();
+    const pause = runCommand(h.session, parseCommand('pause'));
+    h.refused.add(100);
+    expect(pause.confirm!.run().message).toBe('Nothing was paused; PID 100 could not be held (gone, or not permitted)');
+    expect(h.session.getSnapshot().processes.find((p) => p.pid === 100)?.paused).toBe(false);
+  });
+
   it('names what pause held beyond the question: what the confirmed agents started while it was open', async () => {
     const h = await busyHarness();
     const pause = runCommand(h.session, parseCommand('pause'));

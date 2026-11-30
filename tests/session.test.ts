@@ -600,7 +600,7 @@ describe('MonitorSession', () => {
       [100, true],
       [105, false],
     ]);
-    expect(h.session.pause(asked)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [], belowEnding: [] });
+    expect(h.session.pause(asked)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [], belowEnding: [], notHeld: [] });
     expect(h.kills.map((k) => `${k.pid}:${k.signal}`)).toEqual(['100:SIGSTOP', '105:SIGSTOP']);
     h.session.resume();
   });
@@ -651,7 +651,7 @@ describe('MonitorSession', () => {
     await h.monitor.scan();
 
     const result = h.session.pause(asked);
-    expect(result).toEqual({ pids: [100, 102], gone: [101], notAsked: [103], alsoHeld: [102], belowEnding: [] });
+    expect(result).toEqual({ pids: [100, 102], gone: [101], notAsked: [103], alsoHeld: [102], belowEnding: [], notHeld: [] });
     expect(h.kills).toEqual([
       { pid: 100, signal: 'SIGSTOP' },
       { pid: 102, signal: 'SIGSTOP' },
@@ -677,7 +677,7 @@ describe('MonitorSession', () => {
     expect(h.session.getPauseTargets().map((t) => t.pid).sort()).toEqual([100, 101]);
 
     const result = h.session.pause(asked);
-    expect(result).toEqual({ pids: [100, 101], gone: [], notAsked: [], alsoHeld: [101], belowEnding: [] });
+    expect(result).toEqual({ pids: [100, 101], gone: [], notAsked: [], alsoHeld: [101], belowEnding: [], notHeld: [] });
     h.session.resume();
   });
 
@@ -697,7 +697,7 @@ describe('MonitorSession', () => {
     await h.monitor.scan();
 
     const result = h.session.pause(h.session.getPauseTargets());
-    expect(result).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [103] });
+    expect(result).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [103], notHeld: [] });
     expect(h.kills).toEqual([
       { pid: 102, signal: 'SIGTERM' },
       { pid: 100, signal: 'SIGSTOP' },

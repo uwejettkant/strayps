@@ -11,6 +11,8 @@ export interface Setup {
   kills: Array<{ pid: number; signal: NodeJS.Signals | undefined }>;
   procs: RawProcessInfo[];
   alive: Set<number>;
+  /** PIDs that refuse SIGSTOP while they run, as a process of another user does (EPERM). */
+  refused: Set<number>;
 }
 
 export function setup(
@@ -27,6 +29,7 @@ export function setup(
 ): Setup {
   const kills: Setup['kills'] = [];
   const alive = new Set(procs.map((p) => p.pid));
+  const refused = new Set<number>();
   const table = [...procs];
   const monitor = new ProcessMonitor({
     rootDir: 'rootDir' in options ? options.rootDir : REPO,
@@ -35,6 +38,7 @@ export function setup(
     processLister: async () => table.filter((p) => alive.has(p.pid)),
     processKiller: (pid, signal) => {
       kills.push({ pid, signal });
+      if (signal === 'SIGSTOP' && refused.has(pid)) return false;
       return alive.has(pid);
     },
     processAlive: (pid) => alive.has(pid),
@@ -43,7 +47,7 @@ export function setup(
     // what pause sees when it looks again right after holding the agents: the table as it is now
     processTree: 'processTree' in options ? options.processTree : () => table.filter((p) => alive.has(p.pid)),
   });
-  return { monitor, kills, procs: table, alive };
+  return { monitor, kills, procs: table, alive, refused };
 }
 
 export const agent = (pid: number, cwd: string, extra: Partial<RawProcessInfo> = {}): RawProcessInfo => ({

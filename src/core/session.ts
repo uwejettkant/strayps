@@ -44,6 +44,8 @@ export interface PauseResult {
   alsoHeld?: number[];
   /** pause: what runs below a process being ended (in its SIGTERM grace period); not held. */
   belowEnding?: number[];
+  /** pause: confirmed (or started by a confirmed agent meanwhile), but SIGSTOP failed; not held. */
+  notHeld?: number[];
   /** pause: refused, there is no current repository; nothing is held. */
   noRepository?: true;
 }
