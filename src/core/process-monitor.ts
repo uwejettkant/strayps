@@ -64,9 +64,10 @@ export interface ProcessMonitorOptions {
    */
   processAlive?: (pid: number) => boolean;
   /**
-   * Seconds since the process with this PID started, or undefined if unknown. Before SIGKILL the
-   * monitor checks that the PID still names the process it sent SIGTERM to. Defaults to `ps` with
-   * the built-in killer, and to "unknown" when a custom `processKiller` is supplied.
+   * Seconds since the process with this PID started, or undefined if unknown. Before SIGTERM and
+   * SIGKILL the monitor checks that the PID still names the process it listed. Throws when the age
+   * cannot be read right now (ps gave no answer): nothing is sent then. Defaults to `ps` with the
+   * built-in killer, and to "unknown" when a custom `processKiller` is supplied.
    */
   processAge?: (pid: number) => number | undefined;
   /**
@@ -215,9 +216,10 @@ export class ProcessMonitor extends EventEmitter {
   private footprints: Map<number, number> = new Map();
   private lastMemoryReadAt = -Infinity;
   /**
-   * The last scan could not read the process table. Its list stays (a held process must not be
-   * forgotten, audit 2.A), but nothing is ended from it: ps cannot check then whether a PID still
-   * names the listed process (safety review, maintainer decision 30.11.2026).
+   * The last scan could not read the process table, or ps gave no answer since when an age was read
+   * for kill. The list stays (a held process must not be forgotten, audit 2.A), but nothing is ended
+   * from it until a scan succeeds: ps cannot check then whether a PID still names the listed process
+   * (safety review, maintainer decision 30.11.2026).
    */
   private scanFailed = false;
   /** PIDs that received SIGTERM and are inside their grace period. */
@@ -306,7 +308,7 @@ export class ProcessMonitor extends EventEmitter {
     });
   }
 
-  /** True while the last scan could not read the process table: `killProcess` refuses then. */
+  /** True while ps cannot be relied on (see `scanFailed`): `killProcess` refuses then. */
   public lastScanFailed(): boolean {
     return this.scanFailed;
   }
@@ -928,7 +930,9 @@ export class ProcessMonitor extends EventEmitter {
     // The list is up to one scan old: the process may have exited and its PID gone to a new one,
     // which is younger than the listed process was. Pause has checked this since fe40c47; kill did
     // not (external audit, 21.11.2026)
-    if (this.isYoungerThanListed(pid, proc.elapsedSec)) return false;
+    const age = this.readAge(pid);
+    if (age === null) return false;
+    if (age !== undefined && age + 2 < proc.elapsedSec) return false;
 
     const sent = this.processKiller(pid, signal);
     if (!sent) return false;
@@ -956,10 +960,18 @@ export class ProcessMonitor extends EventEmitter {
     return true;
   }
 
-  /** True when `ps` reads the PID as younger than the listed process was at its scan (2 s slack: etime has whole seconds). */
-  private isYoungerThanListed(pid: number, listedAgeSec: number): boolean {
-    const age = this.processAge(pid);
-    return age !== undefined && age + 2 < listedAgeSec;
+  /**
+   * The age `ps` reads for a PID (undefined: unknown), or null when ps gave no answer. Then the
+   * table cannot be read either: the list counts as out of date, as after a failed scan, until a
+   * scan succeeds (safety review, 30.11.2026).
+   */
+  private readAge(pid: number): number | undefined | null {
+    try {
+      return this.processAge(pid);
+    } catch {
+      this.scanFailed = true;
+      return null;
+    }
   }
 
   private escalateKill(pid: number): void {
@@ -970,13 +982,13 @@ export class ProcessMonitor extends EventEmitter {
     if (!this.processAlive(pid)) return;
     // ps cannot read the table, so the checks below cannot read the age either and would let
     // SIGKILL through to whatever has the PID now. Left running is the mistake that can be undone.
-    if (this.scanFailed) {
+    const age = this.scanFailed ? null : this.readAge(pid);
+    if (age === null) {
       this.emit('escalation-skipped', { pid, process: pending.process, signal: 'SIGKILL' } satisfies ProcessKilledEvent);
       return;
     }
     // The process may have exited on SIGTERM and the system handed its PID to a new one within the
     // grace period: a process younger than our SIGTERM is not the one that was confirmed
-    const age = this.processAge(pid);
     if (age !== undefined && age + 1 < Math.max(0, this.monotonicNow() - pending.sentAt) / 1000) return;
     // or, gone and replaced before SIGTERM, a process younger than the one that was listed
     if (age !== undefined && age + 2 < pending.process.elapsedSec) return;

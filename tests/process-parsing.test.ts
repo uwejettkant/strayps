@@ -9,6 +9,7 @@ import {
   parsePsOutput,
   PS_COMM_ARGS,
   PS_MAIN_ARGS,
+  psFoundNothing,
   readProcessTable,
 } from '../src/core/processes/system.js';
 import type { RawProcessInfo } from '../src/core/processes/types.js';
@@ -216,5 +217,17 @@ describe('reading the process table', () => {
     await expect(readProcessTable([source('ps', []), source('ps-list', table(1))], SELF)).rejects.toThrow(
       'process table could not be read (ps: strayps itself is not in it; ps-list: strayps itself is not in it)',
     );
+  });
+});
+
+describe('telling "ps found no such process" from "ps could not answer"', () => {
+  it('takes only a ps that ran and exited non-zero for "no such process"', () => {
+    // Shapes of execFileSync errors, as measured on macOS (30.11.2026)
+    expect(psFoundNothing({ status: 1, signal: null })).toBe(true);
+    // could not start (process limit, missing binary), or killed by the timeout: no answer at all
+    expect(psFoundNothing({ code: 'EAGAIN', status: null, signal: null })).toBe(false);
+    expect(psFoundNothing({ code: 'ENOENT', status: null, signal: null })).toBe(false);
+    expect(psFoundNothing({ code: 'ETIMEDOUT', status: null, signal: 'SIGTERM' })).toBe(false);
+    expect(psFoundNothing(new Error('anything else'))).toBe(false);
   });
 });

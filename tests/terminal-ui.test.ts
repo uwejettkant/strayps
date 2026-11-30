@@ -105,7 +105,7 @@ const NO_REPOSITORY_PAUSE = 'pause holds nothing without a current repository: u
 const STARTED_STRAYPS_500 =
   'PID 500 started this strayps, so strayps does not end it. Run strayps from a terminal of its own to end it.';
 
-const LIST_OUTDATED = 'The last scan failed and the list may be out of date: nothing is ended for now.';
+const LIST_OUTDATED = 'The process table cannot be read now: nothing is ended until a scan succeeds.';
 
 /** strayps started outside every repository, with an agent at work somewhere. */
 async function noRepositoryHarness(): Promise<Harness> {

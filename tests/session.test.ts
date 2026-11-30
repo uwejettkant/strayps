@@ -1,5 +1,6 @@
 import os from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ProcessMonitor } from '../src/core/process-monitor.js';
 import { MonitorSession, type StatusSnapshot } from '../src/core/session.js';
 import { cleanupTmpDirs, commitAll, createHarness, exists, initGitRepo, read, writeFiles } from './helpers/harness.js';
 
@@ -430,7 +431,7 @@ describe('MonitorSession', () => {
     h.setTableReadable(false);
     await h.monitor.scan();
     expect(h.session.getKillPlan(300)?.listOutdated).toBe(true);
-    const error = 'The last scan failed and the list may be out of date: nothing is ended for now.';
+    const error = 'The process table cannot be read now: nothing is ended until a scan succeeds.';
     expect(h.session.killProcess(300, { also })).toEqual({ ok: false, pid: 300, error });
     expect(h.session.killProcess(301)).toEqual({ ok: false, pid: 301, error });
     expect(h.kills).toEqual([]);
@@ -439,6 +440,40 @@ describe('MonitorSession', () => {
     await h.monitor.scan();
     expect(h.session.getKillPlan(300)?.listOutdated).toBe(false);
     expect(h.session.killProcess(301)).toEqual({ ok: true, pid: 301 });
+  });
+
+  it('says why nothing was sent when ps cannot check the PID at the moment of the kill', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' },
+        { pid: 400, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' },
+        { pid: 401, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '01:00:00' },
+      ],
+    });
+    const monitor = new ProcessMonitor({
+      rootDir: h.dir,
+      selfPid: 999_999,
+      processLister: async () => h.procs.map((p) => ({ ...p })),
+      processKiller: (pid, signal) => {
+        h.kills.push({ pid, signal });
+        return true;
+      },
+      processAlive: () => true,
+      processAge: () => {
+        throw Object.assign(new Error('spawnSync /bin/ps EAGAIN'), { code: 'EAGAIN' });
+      },
+    });
+    const session = new MonitorSession({ rootDir: h.dir, configManager: h.configManager, processMonitor: monitor });
+    await monitor.scan();
+    const error = 'The process table cannot be read now: nothing is ended until a scan succeeds.';
+    // an agent with the session it started, as confirmed
+    const also = session.getKillPlan(400)!.alsoEnds.map((p) => ({ pid: p.pid, firstSeenAt: p.firstSeenAt }));
+    expect(also.map((c) => c.pid)).toEqual([401]);
+    expect(session.killProcess(400, { also })).toEqual({ ok: false, pid: 400, error });
+    // one process; refused before ps is asked again, until a scan succeeds
+    expect(session.killProcess(300)).toEqual({ ok: false, pid: 300, error });
+    expect(h.kills).toEqual([]);
+    session.dispose();
   });
 
   it('logs that it sent no SIGKILL when the table could not be read at the end of the grace period', async () => {

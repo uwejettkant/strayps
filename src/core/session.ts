@@ -96,14 +96,14 @@ export interface KillPlan {
    */
   startedStrayps: boolean;
   /**
-   * The last scan could not read the process table: the list may be out of date and `killProcess`
-   * refuses everything, so the front ends say so instead of asking.
+   * ps could not read the process table (in the last scan, or since): the list may be out of date
+   * and `killProcess` refuses everything, so the front ends say so instead of asking.
    */
   listOutdated: boolean;
 }
 
-/** Why nothing is ended while the last scan failed; one line of at most 79 characters. */
-export const LIST_OUTDATED_ERROR = 'The last scan failed and the list may be out of date: nothing is ended for now.';
+/** Why nothing is ended while ps cannot read the table; one line of at most 79 characters. */
+export const LIST_OUTDATED_ERROR = 'The process table cannot be read now: nothing is ended until a scan succeeds.';
 
 const MAX_SNAPSHOT_EVENTS = 80;
 const MAX_SESSION_EVENTS = 200;
@@ -422,6 +422,7 @@ export class MonitorSession extends EventEmitter {
 
     if (!plan) {
       this.scheduleUpdate();
+      if (!killed && this.processMonitor.lastScanFailed()) return { ok: false, pid, error: LIST_OUTDATED_ERROR };
       return killed
         ? { ok: true, pid }
         : { ok: false, pid, error: 'Nothing was sent: the process is gone, its PID belongs to another process now, or the signal was not permitted' };
@@ -448,6 +449,10 @@ export class MonitorSession extends EventEmitter {
       });
     }
     this.scheduleUpdate();
+    // ps stopped answering while the PIDs were checked: say why rather than "nothing was sent"
+    if (!killed && alsoEnded.length === 0 && this.processMonitor.lastScanFailed()) {
+      return { ok: false, pid, error: LIST_OUTDATED_ERROR };
+    }
     if (!killed && alsoEnded.length === 0) {
       return { ok: false, pid, error: 'Nothing was sent: the process is gone, its PID belongs to another process now, or the signal was not permitted' };
     }

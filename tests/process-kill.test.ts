@@ -320,6 +320,50 @@ describe('ProcessMonitor termination', () => {
     expect(monitor.getTerminatingPids()).toEqual([]);
   });
 
+  it('sends no SIGTERM when ps cannot read the age right now, even after a good scan, and refuses until the next one', async () => {
+    // The last scan read the table, then ps stopped answering (process limit reached): the age
+    // check passed unread and SIGTERM went to whatever has the PID now (safety review, 30.11.2026)
+    let psWorks = true;
+    const { monitor, kills } = setup([agent(100, REPO), agent(200, OTHER)], {
+      processAge: () => {
+        if (!psWorks) throw Object.assign(new Error('spawnSync /bin/ps EAGAIN'), { code: 'EAGAIN' });
+        return 600;
+      },
+    });
+    await monitor.scan(1_000);
+    psWorks = false;
+    expect(monitor.killProcess(100)).toBe(false);
+    expect(monitor.lastScanFailed()).toBe(true);
+    psWorks = true;
+    // the list is still the one ps could not check: refused until a scan succeeds
+    expect(monitor.killProcess(200)).toBe(false);
+    expect(kills).toEqual([]);
+
+    await monitor.scan(3_000);
+    expect(monitor.killProcess(100)).toBe(true);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+  });
+
+  it('sends no SIGKILL when ps cannot read the age at the end of the grace period, though the last scan succeeded', async () => {
+    vi.useFakeTimers();
+    let psWorks = true;
+    const { monitor, kills } = setup([agent(100, REPO)], {
+      processAge: () => {
+        if (!psWorks) throw Object.assign(new Error('spawnSync /bin/ps EAGAIN'), { code: 'EAGAIN' });
+        return 600;
+      },
+    });
+    await monitor.scan(1_000);
+    const skipped = vi.fn();
+    monitor.on('escalation-skipped', skipped);
+    expect(monitor.killProcess(100)).toBe(true);
+    psWorks = false;
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+    expect(skipped).toHaveBeenCalledTimes(1);
+    expect(monitor.lastScanFailed()).toBe(true);
+  });
+
   it('sends nothing but SIGTERM when it stops inside the grace period', async () => {
     // stop() sent SIGKILL at once: "kill, yes, exit" ended a process milliseconds after SIGTERM,
     // before it could clean up (audit 2.B, 30.11.2026)
