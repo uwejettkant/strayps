@@ -1079,14 +1079,16 @@ export class ProcessMonitor extends EventEmitter {
     const { alsoHeld, missed, belowEnding: sparedNow, refused, alive } = this.holdWhatTheyStarted(heldAgents);
     held.push(...alsoHeld);
     // A failed SIGSTOP is named: as gone when the new look no longer finds the process, else as
-    // not held. (A process being ended never gets here: neither the targets nor the looks offer it)
-    notHeld = Array.from(new Set([...notHeld, ...refused])).filter((pid) => !held.includes(pid));
+    // not held; a PID the question showed for another process counts as gone already. Each PID is
+    // named once (safety review, 30.11.2026). A process being ended never gets here: neither the
+    // targets nor the looks offer it
+    notHeld = Array.from(new Set([...notHeld, ...refused])).filter((pid) => !held.includes(pid) && !gone.includes(pid));
     gone.push(...notHeld.filter((pid) => alive !== undefined && !alive.has(pid) && !gone.includes(pid)));
     notHeld = notHeld.filter((pid) => alive === undefined || alive.has(pid));
     // A PID held now is neither "not held" nor "keeps running"; one the last look missed has ended
     gone = gone.filter((pid) => !alsoHeld.includes(pid));
     notAsked = Array.from(new Set([...notAsked, ...missed])).filter(
-      (pid) => !held.includes(pid) && (alive === undefined || alive.has(pid)),
+      (pid) => !held.includes(pid) && !notHeld.includes(pid) && (alive === undefined || alive.has(pid)),
     );
     // in the order of the tree, parents first; what only the last scan knew after that
     const belowEnding = Array.from(new Set([...sparedNow, ...spared.map((t) => t.pid)])).filter(
@@ -1096,7 +1098,9 @@ export class ProcessMonitor extends EventEmitter {
     // at all when the person ended it (safety review, 22.11.2026)
     gone = gone.filter((pid) => !belowEnding.includes(pid) && !this.terminating.has(pid));
     if (held.length > 0) this.emit('processes-paused', held);
-    return { pids: held, gone, notAsked, alsoHeld, belowEnding, notHeld };
+    // What the question showed is not "started by the agents after it", also when a look held it
+    const shown = new Set(targets.map((target) => target.pid));
+    return { pids: held, gone, notAsked, alsoHeld: alsoHeld.filter((pid) => !shown.has(pid)), belowEnding, notHeld };
   }
 
   /**

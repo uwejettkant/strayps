@@ -210,6 +210,17 @@ export class MonitorSession extends EventEmitter {
   }
 
   /**
+   * Logs, for the start of strayps, each settings file whose values apply and each problem in
+   * them, every line naming its file. Warnings like every reload, so they show with --quiet: the
+   * watched agent can write both files (safety review L5, maintainer decision 30.11.2026).
+   */
+  public logSettingsAtStart(): void {
+    for (const line of [...this.configManager.getAppliedLines(), ...this.configManager.getWarningLines()]) {
+      this.addEvent({ type: 'config-reload', message: line, severity: 'warn' });
+    }
+  }
+
+  /**
    * Re-reads `.strayps.json` and applies it when it is valid. An invalid file changes nothing:
    * the previous settings stay and the activity log says why (once per distinct problem).
    */

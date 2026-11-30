@@ -377,14 +377,8 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
       truecolor: supportsTruecolor(),
       onExit: (reason) => void shutdown(reason),
     });
-    // Each line names its file: .strayps.json or the global one. Values from the files are warnings
-    // like every reload, so they show with --quiet too: the watched agent can write both files
-    for (const line of configManager.getAppliedLines()) {
-      session.addEvent({ type: 'config-reload', message: line, severity: 'warn' });
-    }
-    for (const line of configManager.getWarningLines()) {
-      session.addEvent({ type: 'config-reload', message: line, severity: 'warn' });
-    }
+    // What the settings files set, and their problems, each line naming its file
+    session.logSettingsAtStart();
     if (legacyNotice) session.addEvent({ type: 'config-reload', message: legacyNotice, severity: 'info' });
     ui.start();
     return;

@@ -536,6 +536,21 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
     monitor.resumePaused();
   });
 
+  it('names a tool call a scan showed during the question once: as not held, not also as one to pause again', async () => {
+    // A scan during the question made the call a target the confirmation did not show; refused in
+    // the look, it was both "could not be held" and "type pause again" (safety review, 30.11.2026)
+    const { monitor, procs, alive, refused } = setup([agent(100, REPO, { cpu: 1 })]);
+    await monitor.scan(1_000);
+    const asked = monitor.getPauseTargets();
+    procs.push({ pid: 110, ppid: 100, name: 'bash', cmd: 'sudo make install', cwd: REPO, etime: '00:01' });
+    alive.add(110);
+    await monitor.scan(3_000);
+    expect(monitor.getPauseTargets().map((t) => t.pid)).toContain(110);
+    refused.add(110);
+    expect(monitor.pauseTargets(asked)).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [], notHeld: [110] });
+    monitor.resumePaused();
+  });
+
   it('never holds a new agent or what it runs, and names it without waiting for a scan', async () => {
     // A codex started by the confirmed agent ran on and nothing said so: only a finished scan
     // could report it (safety review, 22.11.2026)
@@ -1169,6 +1184,8 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
     expect(outcome.pids).toEqual([100, 101]);
     expect(outcome.notHeld).toEqual([]);
     expect(outcome.gone).toEqual([]);
+    // it was shown in the question: not something the agents started after it
+    expect(outcome.alsoHeld).toEqual([]);
     monitor.resumePaused();
   });
 

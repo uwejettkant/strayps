@@ -497,15 +497,20 @@ describe('strayps config', () => {
     const refused = runCli(['config', 'set', 'agents', 'vibe', '-C', broken]);
     const watch = runCli(['watch', broken, '--demo', '--no-dashboard']);
     const watchUnknownKey = runCli(['watch', dir, '--demo', '--no-dashboard']);
-    for (const run of [watch, watchUnknownKey]) {
-      await run.waitFor(READY);
+    // a valid agent name may hold control characters: watch names it at its start (safety review L5)
+    const named = makeRepoDir();
+    writeFiles(named, { '.strayps.json': JSON.stringify({ agents: [`vibe${hostile}`] }) });
+    const watchNamed = runCli(['watch', named, '--demo', '--no-dashboard']);
+    for (const run of [watch, watchUnknownKey, watchNamed]) {
+      await run.waitFor('Commands:');
       run.child.stdin.write('exit\n');
     }
-    await Promise.all([set.exit, refused.exit, watch.exit, watchUnknownKey.exit]);
+    await Promise.all([set.exit, refused.exit, watch.exit, watchUnknownKey.exit, watchNamed.exit]);
 
     expect(set.output()).toContain('(was 20?]0;pwned??[2J)');
     expect(refused.output()).toContain('is not valid JSON');
-    for (const run of [set, refused, watch, watchUnknownKey]) {
+    expect(watchNamed.output()).toContain('Settings from .strayps.json: agents = vibe?]0;pwned??[2J');
+    for (const run of [set, refused, watch, watchUnknownKey, watchNamed]) {
       expect(run.output()).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f]/);
     }
   }, 30_000);

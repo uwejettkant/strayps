@@ -215,6 +215,19 @@ describe('the global settings file', () => {
 });
 
 describe('a running session with a global file', () => {
+  it('logs at its start each file whose values apply, and each problem in them, as warnings naming the file', () => {
+    // As warnings, like every reload: they show with --quiet (safety review L5, 30.11.2026)
+    const global = globalFile();
+    writeJson(global, { agents: ['vibe'], limits: { mcpSilenceTimeoutSec: 0 } });
+    const h = createHarness({ files: { [CONFIG_FILENAME]: JSON.stringify({ limits: { staleSessionHours: 9 } }) }, globalConfigPath: global });
+    h.session.logSettingsAtStart();
+    expect(configEvents(h.session.getSnapshot().events).map((e) => [e.severity, e.message]).reverse()).toEqual([
+      ['warn', 'Settings from .strayps.json: limits.staleSessionHours = 9'],
+      ['warn', `Settings from ${global}: agents = vibe`],
+      ['warn', `${global}: limits.mcpSilenceTimeoutSec must be a number >= 1 (got 0), using 45`],
+    ]);
+  });
+
   it('applies a valid change to the global file at once and warns about it, naming the file', () => {
     const h = createHarness({ noRepository: true });
     const global = h.configManager.globalConfigPath!;
