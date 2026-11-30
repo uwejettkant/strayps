@@ -29,7 +29,7 @@
   <circle cx="56" cy="48" r="5.5" fill="#2A3A31" />
   <circle cx="74" cy="48" r="5.5" fill="#2A3A31" />
   <circle cx="92" cy="48" r="5.5" fill="#2A3A31" />
-  <text x="114" y="52" class="mono" font-size="13" fill="#8FA197">~/repo — npx strayps</text>
+  <text x="114" y="52" class="mono" font-size="13" fill="#8FA197">~/repo — strayps</text>
 
   <!-- Live Status Chip -->
   <circle cx="1050" cy="48" r="4.5" fill="#5BE49B" />
@@ -37,7 +37,7 @@
 
   <!-- Prompt Line -->
   <text x="64" y="112" class="mono" font-size="15" fill="#5BE49B">$</text>
-  <text x="82" y="112" class="mono" font-size="15" fill="#8FA197">npx strayps</text>
+  <text x="82" y="112" class="mono" font-size="15" fill="#8FA197">strayps</text>
 
   <!-- Main Headline -->
   <text x="64" y="176" class="mono" font-size="56" font-weight="700" fill="#F2F7F4" letter-spacing="-1.5">

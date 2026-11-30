@@ -44,6 +44,8 @@ export interface PauseResult {
   alsoHeld?: number[];
   /** pause: what runs below a process being ended (in its SIGTERM grace period); not held. */
   belowEnding?: number[];
+  /** pause: confirmed (or started by a confirmed agent meanwhile), but SIGSTOP failed; not held. */
+  notHeld?: number[];
   /** pause: refused, there is no current repository; nothing is held. */
   noRepository?: true;
 }
@@ -208,6 +210,17 @@ export class MonitorSession extends EventEmitter {
   }
 
   /**
+   * Logs, for the start of strayps, each settings file whose values apply and each problem in
+   * them, every line naming its file. Warnings like every reload, so they show with --quiet: the
+   * watched agent can write both files (safety review L5, maintainer decision 30.11.2026).
+   */
+  public logSettingsAtStart(): void {
+    for (const line of [...this.configManager.getAppliedLines(), ...this.configManager.getWarningLines()]) {
+      this.addEvent({ type: 'config-reload', message: line, severity: 'warn' });
+    }
+  }
+
+  /**
    * Re-reads `.strayps.json` and applies it when it is valid. An invalid file changes nothing:
    * the previous settings stay and the activity log says why (once per distinct problem).
    */
@@ -289,7 +302,9 @@ export class MonitorSession extends EventEmitter {
    * decides, never a status. An agent it started counts only when it works in the same directory,
    * and never when that directory is the home directory or `/`: an editor taken for an agent (one
    * that starts MCP servers and is not a known host) is often started there, and the sessions in
-   * its terminals, in other repositories, must not end with it.
+   * its terminals, in other repositories, must not end with it. Any other program it started counts
+   * when it works inside the agent's directory, or where that says nothing (home, `/`, unknown);
+   * for an agent in home, `/` or an unknown directory, only the latter.
    */
   public getKillPlan(pid: number): KillPlan | null {
     return this.killPlanFrom(this.processMonitor.getProcesses(), pid);
@@ -307,9 +322,11 @@ export class MonitorSession extends EventEmitter {
     const saysNothing = (dir: string | undefined): boolean => !dir || ['/', '~', home].includes(dir);
     const inside = (dir: string, root: string): boolean => dir === root || dir.startsWith(root.endsWith('/') ? root : `${root}/`);
     // What an agent started in another directory is a session of its own: an agent strayps does not
-    // recognize, started by this one in another repository, ended with it (review, 20.11.2026)
+    // recognize, started by this one in another repository, ended with it (review, 20.11.2026).
+    // An agent in home or / says nothing about where its work is, and every folder is inside those:
+    // then only what also works there goes with it (audit S08, maintainer decision 30.11.2026)
     const elsewhere = (proc: MonitoredProcess): boolean =>
-      proc.category === 'child' && !saysNothing(proc.cwd) && !saysNothing(target.cwd) && !inside(proc.cwd!, target.cwd!);
+      proc.category === 'child' && !saysNothing(proc.cwd) && (saysNothing(target.cwd) || !inside(proc.cwd!, target.cwd!));
     // Up the whole tree, not only the list: a walk over the list alone stopped at the first shell
     // or npx, and what ran below it in '/' ended with the session (external audit, 21.11.2026)
     const underElsewhere = (proc: MonitoredProcess): boolean => {

@@ -497,15 +497,20 @@ describe('strayps config', () => {
     const refused = runCli(['config', 'set', 'agents', 'vibe', '-C', broken]);
     const watch = runCli(['watch', broken, '--demo', '--no-dashboard']);
     const watchUnknownKey = runCli(['watch', dir, '--demo', '--no-dashboard']);
-    for (const run of [watch, watchUnknownKey]) {
-      await run.waitFor(READY);
+    // a valid agent name may hold control characters: watch names it at its start (safety review L5)
+    const named = makeRepoDir();
+    writeFiles(named, { '.strayps.json': JSON.stringify({ agents: [`vibe${hostile}`] }) });
+    const watchNamed = runCli(['watch', named, '--demo', '--no-dashboard']);
+    for (const run of [watch, watchUnknownKey, watchNamed]) {
+      await run.waitFor('Commands:');
       run.child.stdin.write('exit\n');
     }
-    await Promise.all([set.exit, refused.exit, watch.exit, watchUnknownKey.exit]);
+    await Promise.all([set.exit, refused.exit, watch.exit, watchUnknownKey.exit, watchNamed.exit]);
 
     expect(set.output()).toContain('(was 20?]0;pwned??[2J)');
     expect(refused.output()).toContain('is not valid JSON');
-    for (const run of [set, refused, watch, watchUnknownKey]) {
+    expect(watchNamed.output()).toContain('Settings from .strayps.json: agents = vibe?]0;pwned??[2J');
+    for (const run of [set, refused, watch, watchUnknownKey, watchNamed]) {
       expect(run.output()).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f]/);
     }
   }, 30_000);
@@ -534,8 +539,8 @@ describe('strayps config', () => {
   it('applies edits to .strayps.json while watching', async () => {
     const dir = makeRepoDir();
     writeFiles(dir, { '.strayps.json': '{"limits":{"staleSessionHours":6}}\n' });
-    // the process list of this machine is read but never acted on
-    const run = runCli(['watch', dir, '--no-dashboard']);
+    // the demo reloads the file like a real run, and reaches no real process (AGENTS.md section 6)
+    const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
     await run.waitFor(READY);
     expect(run.output()).toContain('stale after 6h');
     await new Promise((resolve) => setTimeout(resolve, 150));
@@ -554,6 +559,27 @@ describe('strayps config', () => {
 
     run.child.stdin.write('exit\n');
     expect((await run.exit).code).toBe(0);
+  }, 30_000);
+
+  it('names at the start each settings file whose values apply, with the values', async () => {
+    // A value the watched agent wrote applied at startup without a word (safety review L5)
+    const dir = makeRepoDir();
+    const xdg = makeTmpDir('strayps-xdg-');
+    writeFiles(dir, { '.strayps.json': '{"limits":{"staleSessionHours":9}}\n' });
+    writeFiles(xdg, { 'strayps/config.json': '{"agents":["vibe"],"limits":{"staleSessionHours":12}}\n' });
+    const run = runCli(['watch', dir, '--demo', '--no-dashboard'], { env: { XDG_CONFIG_HOME: xdg } });
+    await run.waitFor('Commands:');
+    expect(run.output()).toContain('  Config:      Settings from .strayps.json: limits.staleSessionHours = 9\n');
+    expect(run.output()).toContain(`  Config:      Settings from ${path.join(xdg, 'strayps', 'config.json')}: agents = vibe\n`);
+    run.child.stdin.write('exit\n');
+    expect((await run.exit).code).toBe(0);
+
+    // nothing to name without a file
+    const bare = runCli(['watch', makeRepoDir(), '--demo', '--no-dashboard'], { env: { XDG_CONFIG_HOME: makeTmpDir('strayps-xdg-') } });
+    await bare.waitFor('Commands:');
+    expect(bare.output()).not.toContain('Settings from');
+    bare.child.stdin.write('exit\n');
+    expect((await bare.exit).code).toBe(0);
   }, 30_000);
 
   it('never writes the config file in the demo', async () => {

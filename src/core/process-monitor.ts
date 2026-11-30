@@ -1053,6 +1053,7 @@ export class ProcessMonitor extends EventEmitter {
     const ages = this.processAges(targets.map((t) => t.pid));
     const held: number[] = [];
     const heldAgents = new Set<number>();
+    let notHeld: number[] = [];
     // The agents first, so they start nothing new while what they run is held
     targets.sort((a, b) => Number(b.category === 'agent') - Number(a.category === 'agent'));
     for (const target of targets) {
@@ -1068,17 +1069,26 @@ export class ProcessMonitor extends EventEmitter {
       if (this.hold(target.pid, target.elapsedSec, at)) {
         held.push(target.pid);
         if (target.category === 'agent') heldAgents.add(target.pid);
+      } else {
+        notHeld.push(target.pid);
       }
     }
     // An agent at work starts its next tool call while the person reads the question; held only
     // as far as the question went, the agent stopped and the call ran on (maintainer decision,
     // 22.11.2026). The agents are stopped now and start nothing more.
-    const { alsoHeld, missed, belowEnding: sparedNow, alive } = this.holdWhatTheyStarted(heldAgents);
+    const { alsoHeld, missed, belowEnding: sparedNow, refused, alive } = this.holdWhatTheyStarted(heldAgents);
     held.push(...alsoHeld);
+    // A failed SIGSTOP is named: as gone when the new look no longer finds the process, else as
+    // not held; a PID the question showed for another process counts as gone already. Each PID is
+    // named once (safety review, 30.11.2026). A process being ended never gets here: neither the
+    // targets nor the looks offer it
+    notHeld = Array.from(new Set([...notHeld, ...refused])).filter((pid) => !held.includes(pid) && !gone.includes(pid));
+    gone.push(...notHeld.filter((pid) => alive !== undefined && !alive.has(pid) && !gone.includes(pid)));
+    notHeld = notHeld.filter((pid) => alive === undefined || alive.has(pid));
     // A PID held now is neither "not held" nor "keeps running"; one the last look missed has ended
     gone = gone.filter((pid) => !alsoHeld.includes(pid));
     notAsked = Array.from(new Set([...notAsked, ...missed])).filter(
-      (pid) => !held.includes(pid) && (alive === undefined || alive.has(pid)),
+      (pid) => !held.includes(pid) && !notHeld.includes(pid) && (alive === undefined || alive.has(pid)),
     );
     // in the order of the tree, parents first; what only the last scan knew after that
     const belowEnding = Array.from(new Set([...sparedNow, ...spared.map((t) => t.pid)])).filter(
@@ -1088,7 +1098,9 @@ export class ProcessMonitor extends EventEmitter {
     // at all when the person ended it (safety review, 22.11.2026)
     gone = gone.filter((pid) => !belowEnding.includes(pid) && !this.terminating.has(pid));
     if (held.length > 0) this.emit('processes-paused', held);
-    return { pids: held, gone, notAsked, alsoHeld, belowEnding };
+    // What the question showed is not "started by the agents after it", also when a look held it
+    const shown = new Set(targets.map((target) => target.pid));
+    return { pids: held, gone, notAsked, alsoHeld: alsoHeld.filter((pid) => !shown.has(pid)), belowEnding, notHeld };
   }
 
   /**
@@ -1148,13 +1160,15 @@ export class ProcessMonitor extends EventEmitter {
     alsoHeld: number[];
     missed: number[];
     belowEnding: number[];
+    refused: number[];
     alive?: Set<number>;
   } {
     const alsoHeld: number[] = [];
     const missed = new Set<number>();
     const spared = new Set<number>();
+    const refused = new Set<number>();
     let alive: Set<number> | undefined;
-    if (agents.size === 0) return { alsoHeld, missed: [], belowEnding: [] };
+    if (agents.size === 0) return { alsoHeld, missed: [], belowEnding: [], refused: [] };
     const startedAt = this.monotonicNow();
     for (let look = 0; ; look++) {
       let fresh: RawProcessInfo[] | undefined;
@@ -1182,15 +1196,19 @@ export class ProcessMonitor extends EventEmitter {
         if (this.hold(raw.pid, elapsedSec, at)) {
           alsoHeld.push(raw.pid);
           heldNow = true;
+        } else {
+          refused.add(raw.pid);
         }
       }
       // The last scan shows the same each time; a new look shows more only below what was just held
       if (!fresh || !heldNow) break;
     }
+    // What refused SIGSTOP is not something to pause again: it is named as not held
     return {
       alsoHeld,
-      missed: Array.from(missed).filter((pid) => !alsoHeld.includes(pid)),
+      missed: Array.from(missed).filter((pid) => !alsoHeld.includes(pid) && !refused.has(pid)),
       belowEnding: Array.from(spared).filter((pid) => !alsoHeld.includes(pid)),
+      refused: Array.from(refused).filter((pid) => !alsoHeld.includes(pid)),
       alive,
     };
   }

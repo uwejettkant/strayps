@@ -100,13 +100,16 @@ export function createPalette(enabled: boolean, truecolor: boolean = false): Pal
   };
 }
 
-/** Honors NO_COLOR (https://no-color.org) and FORCE_COLOR, otherwise colors only on a TTY. */
+/**
+ * Honors NO_COLOR (https://no-color.org) and FORCE_COLOR, otherwise colors only on a TTY.
+ * FORCE_COLOR=0 and FORCE_COLOR=false force nothing: "false" turned color on in a pipe.
+ */
 export function shouldUseColor(
   stream: { isTTY?: boolean },
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   if (env.NO_COLOR !== undefined && env.NO_COLOR !== '') return false;
-  if (env.FORCE_COLOR !== undefined && env.FORCE_COLOR !== '0') return true;
+  if (env.FORCE_COLOR !== undefined && env.FORCE_COLOR !== '0' && env.FORCE_COLOR !== 'false') return true;
   if (env.TERM === 'dumb') return false;
   return Boolean(stream.isTTY);
 }

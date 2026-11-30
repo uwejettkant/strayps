@@ -113,6 +113,31 @@ describe('the global settings file', () => {
     ]);
   });
 
+  it('names each file whose values apply, with those values, for the start of strayps', () => {
+    // A value the watched agent wrote into either file applied at startup without a word; only
+    // later edits were logged (safety review L5, maintainer decision 30.11.2026)
+    const repo = makeTmpDir();
+    const global = globalFile();
+    writeJson(global, { agents: ['vibe', 'crush'], limits: { staleSessionHours: 12, mcpSilenceTimeoutSec: 90 } });
+    writeFiles(repo, { [CONFIG_FILENAME]: JSON.stringify({ limits: { staleSessionHours: 3 } }) });
+    expect(new ConfigManager(repo, undefined, { globalConfigPath: global }).getAppliedLines()).toEqual([
+      'Settings from .strayps.json: limits.staleSessionHours = 3',
+      `Settings from ${global}: limits.mcpSilenceTimeoutSec = 90; agents = vibe, crush`,
+    ]);
+    // what the repository file sets is not named for the global file, where it does not apply
+    writeFiles(repo, { [CONFIG_FILENAME]: JSON.stringify({ agents: [], limits: { staleSessionHours: 3, mcpSilenceTimeoutSec: 45 } }) });
+    expect(new ConfigManager(repo, undefined, { globalConfigPath: global }).getAppliedLines()).toEqual([
+      'Settings from .strayps.json: limits.mcpSilenceTimeoutSec = 45; limits.staleSessionHours = 3; agents = none',
+    ]);
+    // without a repository only the global file applies; without files, there is no line
+    expect(new ConfigManager(null, undefined, { globalConfigPath: global }).getAppliedLines()).toEqual([
+      `Settings from ${global}: limits.mcpSilenceTimeoutSec = 90; limits.staleSessionHours = 12; agents = vibe, crush`,
+    ]);
+    expect(new ConfigManager(makeTmpDir(), undefined, { globalConfigPath: globalFile() }).getAppliedLines()).toEqual([]);
+    // a value given on the command line comes from no file
+    expect(new ConfigManager(null, { limits: { staleSessionHours: 2 } }, { globalConfigPath: globalFile() }).getAppliedLines()).toEqual([]);
+  });
+
   it('writes a value to the global file only when asked, creating its folder, and keeps the rest of it', () => {
     const global = globalFile();
     expect(fs.existsSync(path.dirname(global))).toBe(false);
@@ -190,6 +215,19 @@ describe('the global settings file', () => {
 });
 
 describe('a running session with a global file', () => {
+  it('logs at its start each file whose values apply, and each problem in them, as warnings naming the file', () => {
+    // As warnings, like every reload: they show with --quiet (safety review L5, 30.11.2026)
+    const global = globalFile();
+    writeJson(global, { agents: ['vibe'], limits: { mcpSilenceTimeoutSec: 0 } });
+    const h = createHarness({ files: { [CONFIG_FILENAME]: JSON.stringify({ limits: { staleSessionHours: 9 } }) }, globalConfigPath: global });
+    h.session.logSettingsAtStart();
+    expect(configEvents(h.session.getSnapshot().events).map((e) => [e.severity, e.message]).reverse()).toEqual([
+      ['warn', 'Settings from .strayps.json: limits.staleSessionHours = 9'],
+      ['warn', `Settings from ${global}: agents = vibe`],
+      ['warn', `${global}: limits.mcpSilenceTimeoutSec must be a number >= 1 (got 0), using 45`],
+    ]);
+  });
+
   it('applies a valid change to the global file at once and warns about it, naming the file', () => {
     const h = createHarness({ noRepository: true });
     const global = h.configManager.globalConfigPath!;

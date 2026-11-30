@@ -377,10 +377,8 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
       truecolor: supportsTruecolor(),
       onExit: (reason) => void shutdown(reason),
     });
-    // Each line names its file: .strayps.json or the global one
-    for (const line of configManager.getWarningLines()) {
-      session.addEvent({ type: 'config-reload', message: line, severity: 'warn' });
-    }
+    // What the settings files set, and their problems, each line naming its file
+    session.logSettingsAtStart();
     if (legacyNotice) session.addEvent({ type: 'config-reload', message: legacyNotice, severity: 'info' });
     ui.start();
     return;
@@ -406,8 +404,9 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
   if (requestedPort === undefined && running && running.port !== DEFAULT_PORT) {
     out(palette.warn(`  Note:        port ${DEFAULT_PORT} was taken, using ${running.port}`));
   }
+  // Values from the files, and warnings about them: the watched agent can write both files
+  for (const line of configManager.getAppliedLines()) out(`  Config:      ${sanitize(line)}`);
   for (const line of configManager.getWarningLines()) {
-    // Warnings quote keys and values from the files, which the watched agent can write
     out(palette.warn(`  Config:      ${sanitize(line)}`));
   }
   if (legacyNotice) out(`  Config:      ${legacyNotice}`);

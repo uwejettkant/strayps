@@ -488,6 +488,29 @@ export class ConfigManager {
     ];
   }
 
+  /**
+   * One line per settings file whose values apply now, naming those values: at startup a value the
+   * watched agent wrote into either file applied without a word, while every later edit is logged
+   * (safety review L5, maintainer decision 30.11.2026). The values are untrusted text.
+   */
+  public getAppliedLines(): string[] {
+    const config = this.getConfig();
+    const valueOf = (key: ConfigKey): string =>
+      key === 'agents'
+        ? config.agents.length > 0 ? config.agents.join(', ') : 'none'
+        : String(config.limits[key.slice('limits.'.length) as keyof ConfigLimits]);
+    const files: Array<[ConfigSource, string]> = [
+      ['repo', CONFIG_FILENAME],
+      ['global', this.globalPath ? displayPath(this.globalPath) : 'global settings'],
+    ];
+    const lines: string[] = [];
+    for (const [source, label] of files) {
+      const keys = CONFIG_KEYS.filter((key) => this.sources[key] === source);
+      if (keys.length > 0) lines.push(`Settings from ${label}: ${keys.map((key) => `${key} = ${valueOf(key)}`).join('; ')}`);
+    }
+    return lines;
+  }
+
   /** Where each effective value comes from: built-in default, the global file, the repository file, or an override. */
   public getSources(): Record<ConfigKey, ConfigSource> {
     return { ...this.sources };

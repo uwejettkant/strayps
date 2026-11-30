@@ -75,6 +75,8 @@ export interface Harness {
   procs: RawProcessInfo[];
   /** PIDs that survive SIGTERM (only SIGKILL removes them). */
   stubborn: Set<number>;
+  /** PIDs that refuse SIGSTOP while they run, as a process of another user does (EPERM). */
+  refused: Set<number>;
 }
 
 export interface HarnessOptions {
@@ -106,6 +108,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   const kills: Harness['kills'] = [];
   const procs: RawProcessInfo[] = [...(options.procs ?? [])];
   const stubborn = new Set<number>();
+  const refused = new Set<number>();
 
   const monitor = new ProcessMonitor({
     rootDir,
@@ -118,6 +121,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
       kills.push({ pid, signal });
       const index = procs.findIndex((p) => p.pid === pid);
       if (index === -1) return false;
+      if (signal === 'SIGSTOP' && refused.has(pid)) return false;
       // pause and resume hold and continue a process; they never end it
       if (signal === 'SIGSTOP' || signal === 'SIGCONT') return true;
       if (signal === 'SIGKILL' || !stubborn.has(pid)) {
@@ -134,7 +138,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   });
 
   const session = new MonitorSession({ rootDir, configManager, processMonitor: monitor });
-  return { dir, configManager, monitor, session, kills, procs, stubborn };
+  return { dir, configManager, monitor, session, kills, procs, stubborn, refused };
 }
 
 /** Removes ANSI escape sequences so assertions can look at what a user would read. */

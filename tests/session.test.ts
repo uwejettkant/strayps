@@ -175,6 +175,40 @@ describe('MonitorSession', () => {
     expect(h.session.getKillPlan(400)!.alsoEnds.map((p) => p.pid).sort()).toEqual([401, 404]);
   });
 
+  it('keeps what an agent in the home directory, / or an unknown directory started in a folder of its own out of the plan', async () => {
+    // Home and / say nothing about where an agent's work is, so "inside its directory" meant every
+    // folder: an editor taken for an agent took along an unrecognized agent at work in a project
+    // (audit S08, maintainer decision 30.11.2026)
+    const home = os.homedir();
+    const h = createHarness({
+      procs: [
+        { pid: 600, name: 'claude', cmd: 'claude', cwd: home, etime: '05:00:00' },
+        { pid: 601, ppid: 600, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '05:00:00' },
+        // in a folder of its own, below home or elsewhere: a session of its own
+        { pid: 602, ppid: 600, name: 'gemini', cmd: 'gemini', cwd: `${home}/work/app`, etime: '04:00:00' },
+        { pid: 603, ppid: 600, name: 'node', cmd: 'node node_modules/.bin/vite', cwd: '/srv/app', etime: '04:00:00' },
+        // and what that session runs, wherever it works
+        { pid: 607, ppid: 602, name: 'node', cmd: 'node server.js', cwd: '/', etime: '04:00:00' },
+        // where nothing is known about the work, it goes with the agent
+        { pid: 604, ppid: 600, name: 'Chromium', cmd: 'Chromium --headless', cwd: '/', etime: '04:00:00' },
+        { pid: 605, ppid: 600, name: 'node', cmd: 'node scratch.js', cwd: home, etime: '04:00:00' },
+        { pid: 606, ppid: 600, name: 'node', cmd: 'node worker.js', etime: '04:00:00' },
+        { pid: 700, name: 'claude', cmd: 'claude', cwd: '/', etime: '05:00:00' },
+        { pid: 701, ppid: 700, name: 'node', cmd: 'node node_modules/.bin/next dev', cwd: '/work/app', etime: '04:00:00' },
+        { pid: 702, ppid: 700, name: 'node', cmd: 'node tool.js', cwd: '/', etime: '04:00:00' },
+        { pid: 703, ppid: 700, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', cwd: '/srv/mcp', etime: '04:00:00' },
+        // nothing known about where the agent works: the same as home or /
+        { pid: 800, name: 'claude', cmd: 'claude', etime: '05:00:00' },
+        { pid: 801, ppid: 800, name: 'node', cmd: 'node node_modules/.bin/vite', cwd: '/srv/x', etime: '04:00:00' },
+        { pid: 802, ppid: 800, name: 'node', cmd: 'node worker.js', etime: '04:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+    expect(h.session.getKillPlan(600)!.alsoEnds.map((p) => p.pid).sort()).toEqual([601, 604, 605, 606]);
+    expect(h.session.getKillPlan(700)!.alsoEnds.map((p) => p.pid).sort()).toEqual([702, 703]);
+    expect(h.session.getKillPlan(800)!.alsoEnds.map((p) => p.pid)).toEqual([802]);
+  });
+
   it("ends an agent's MCP server with it also when the agent runs below a process that works elsewhere", async () => {
     // The walk up the tree stops at the agent being ended: what lies above it says nothing about its session
     const h = createHarness({
@@ -571,7 +605,7 @@ describe('MonitorSession', () => {
       [100, true],
       [105, false],
     ]);
-    expect(h.session.pause(asked)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [], belowEnding: [] });
+    expect(h.session.pause(asked)).toEqual({ pids: [100, 105], gone: [], notAsked: [], alsoHeld: [], belowEnding: [], notHeld: [] });
     expect(h.kills.map((k) => `${k.pid}:${k.signal}`)).toEqual(['100:SIGSTOP', '105:SIGSTOP']);
     h.session.resume();
   });
@@ -622,7 +656,7 @@ describe('MonitorSession', () => {
     await h.monitor.scan();
 
     const result = h.session.pause(asked);
-    expect(result).toEqual({ pids: [100, 102], gone: [101], notAsked: [103], alsoHeld: [102], belowEnding: [] });
+    expect(result).toEqual({ pids: [100, 102], gone: [101], notAsked: [103], alsoHeld: [102], belowEnding: [], notHeld: [] });
     expect(h.kills).toEqual([
       { pid: 100, signal: 'SIGSTOP' },
       { pid: 102, signal: 'SIGSTOP' },
@@ -648,7 +682,29 @@ describe('MonitorSession', () => {
     expect(h.session.getPauseTargets().map((t) => t.pid).sort()).toEqual([100, 101]);
 
     const result = h.session.pause(asked);
-    expect(result).toEqual({ pids: [100, 101], gone: [], notAsked: [], alsoHeld: [101], belowEnding: [] });
+    expect(result).toEqual({ pids: [100, 101], gone: [], notAsked: [], alsoHeld: [101], belowEnding: [], notHeld: [] });
+    h.session.resume();
+  });
+
+  it('pause names a PID that names another process now as gone, also when that process refuses to be held', async () => {
+    // it was in both lists, "had exited or is another process now" and "could not be held"
+    // (safety review, 30.11.2026)
+    const h = createHarness({
+      procs: [
+        { pid: 100, name: 'claude', cmd: 'claude', cpu: 5, etime: '10:00' },
+        { pid: 101, ppid: 100, name: 'node', cmd: 'node some-mcp-server', cwd: '/', etime: '10:00' },
+      ],
+    });
+    h.procs[0].cwd = h.dir;
+    const t0 = Date.now();
+    await h.monitor.scan(t0);
+    const asked = h.session.getPauseTargets();
+    h.procs[1] = { pid: 101, ppid: 100, name: 'node', cmd: 'node other-mcp-server', cwd: '/', etime: '00:06' };
+    await h.monitor.scan(t0 + 2_000);
+    h.refused.add(101);
+
+    const result = h.session.pause(asked);
+    expect(result).toMatchObject({ pids: [100], gone: [101], alsoHeld: [], notHeld: [] });
     h.session.resume();
   });
 
@@ -668,7 +724,7 @@ describe('MonitorSession', () => {
     await h.monitor.scan();
 
     const result = h.session.pause(h.session.getPauseTargets());
-    expect(result).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [103] });
+    expect(result).toEqual({ pids: [100], gone: [], notAsked: [], alsoHeld: [], belowEnding: [103], notHeld: [] });
     expect(h.kills).toEqual([
       { pid: 102, signal: 'SIGTERM' },
       { pid: 100, signal: 'SIGSTOP' },
