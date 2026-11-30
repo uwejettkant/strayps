@@ -74,6 +74,8 @@ export type KillResult =
       notFound?: number[];
       /** Confirmed processes of the session whose signal could not be delivered. */
       failed?: number[];
+      /** `failed` includes processes refused because ps stopped answering: try again after a scan. */
+      listOutdated?: true;
     }
   | { ok: false; pid: number; error: string };
 
@@ -456,7 +458,9 @@ export class MonitorSession extends EventEmitter {
     if (!killed && alsoEnded.length === 0) {
       return { ok: false, pid, error: 'Nothing was sent: the process is gone, its PID belongs to another process now, or the signal was not permitted' };
     }
-    return { ok: true, pid, targetSignalled: killed, alsoEnded, leftRunning, notFound, failed };
+    // ps stopped answering half-way: the rest was refused, not lost, and can be ended later
+    const listOutdated = failed.length > 0 && this.processMonitor.lastScanFailed() ? { listOutdated: true as const } : {};
+    return { ok: true, pid, targetSignalled: killed, alsoEnded, leftRunning, notFound, failed, ...listOutdated };
   }
 
   /**

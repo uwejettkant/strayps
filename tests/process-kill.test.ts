@@ -364,6 +364,34 @@ describe('ProcessMonitor termination', () => {
     expect(monitor.lastScanFailed()).toBe(true);
   });
 
+  it('sends nothing to a PID that ps reports gone, and leaves kill unlocked', async () => {
+    // "gone" counted as "unknown" and the check passed: a PID reused since got the signal
+    // (safety review, 30.11.2026)
+    let age: number | 'gone' = 'gone';
+    const { monitor, kills } = setup([agent(100, REPO), agent(200, OTHER)], { processAge: () => age });
+    await monitor.scan(1_000);
+    expect(monitor.killProcess(100)).toBe(false);
+    expect(monitor.lastScanFailed()).toBe(false);
+    age = 600;
+    expect(monitor.killProcess(200)).toBe(true);
+    expect(kills).toEqual([{ pid: 200, signal: 'SIGTERM' }]);
+  });
+
+  it('sends no SIGKILL when ps reports the PID gone at the end of the grace period', async () => {
+    vi.useFakeTimers();
+    let age: number | 'gone' = 600;
+    const { monitor, kills } = setup([agent(100, REPO)], { processAge: () => age });
+    await monitor.scan(1_000);
+    const skipped = vi.fn();
+    monitor.on('escalation-skipped', skipped);
+    expect(monitor.killProcess(100)).toBe(true);
+    // processAlive still says yes: the process exited right after, or the PID went on
+    age = 'gone';
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+    expect(skipped).not.toHaveBeenCalled();
+  });
+
   it('sends nothing but SIGTERM when it stops inside the grace period', async () => {
     // stop() sent SIGKILL at once: "kill, yes, exit" ended a process milliseconds after SIGTERM,
     // before it could clean up (audit 2.B, 30.11.2026)

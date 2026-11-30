@@ -2,6 +2,7 @@ import os from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProcessMonitor } from '../src/core/process-monitor.js';
 import { MonitorSession, type StatusSnapshot } from '../src/core/session.js';
+import { parseCommand, runCommand } from '../src/ui/commands.js';
 import { cleanupTmpDirs, commitAll, createHarness, exists, initGitRepo, read, writeFiles } from './helpers/harness.js';
 
 afterEach(() => {
@@ -473,6 +474,42 @@ describe('MonitorSession', () => {
     // one process; refused before ps is asked again, until a scan succeeds
     expect(session.killProcess(300)).toEqual({ ok: false, pid: 300, error });
     expect(h.kills).toEqual([]);
+    session.dispose();
+  });
+
+  it('says which processes of a confirmed session it left running when ps stopped answering half-way', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 400, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' },
+        { pid: 401, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '01:00:00' },
+      ],
+    });
+    let reads = 0;
+    const monitor = new ProcessMonitor({
+      rootDir: h.dir,
+      selfPid: 999_999,
+      processLister: async () => h.procs.map((p) => ({ ...p })),
+      processKiller: (pid, signal) => {
+        h.kills.push({ pid, signal });
+        return true;
+      },
+      processAlive: () => true,
+      // the agent's age is read, then ps stops answering
+      processAge: () => {
+        if (reads++ > 0) throw Object.assign(new Error('spawnSync /bin/ps EAGAIN'), { code: 'EAGAIN' });
+        return 3600;
+      },
+    });
+    const session = new MonitorSession({ rootDir: h.dir, configManager: h.configManager, processMonitor: monitor });
+    await monitor.scan();
+    const also = session.getKillPlan(400)!.alsoEnds.map((p) => ({ pid: p.pid, firstSeenAt: p.firstSeenAt }));
+    expect(runCommand(session, parseCommand('kill 400')).confirm?.run()).toEqual({
+      message:
+        'Sent SIGTERM to PID 400 and the 0 processes it started; PID 401: nothing sent, the process table cannot be read now (end it again once a scan succeeds)',
+      level: 'warn',
+    });
+    expect(also.map((c) => c.pid)).toEqual([401]);
+    expect(h.kills).toEqual([{ pid: 400, signal: 'SIGTERM' }]);
     session.dispose();
   });
 

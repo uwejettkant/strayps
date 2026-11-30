@@ -22,7 +22,7 @@ export function setup(
   options: {
     killGraceMs?: number;
     selfPid?: number;
-    processAge?: (pid: number) => number | undefined;
+    processAge?: (pid: number) => number | undefined | 'gone';
     processAges?: (pids: number[]) => Map<number, number>;
     processTree?: () => RawProcessInfo[] | undefined;
     /** null: no current repository (machine-wide mode). */

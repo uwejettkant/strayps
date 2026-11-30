@@ -64,12 +64,13 @@ export interface ProcessMonitorOptions {
    */
   processAlive?: (pid: number) => boolean;
   /**
-   * Seconds since the process with this PID started, or undefined if unknown. Before SIGTERM and
-   * SIGKILL the monitor checks that the PID still names the process it listed. Throws when the age
-   * cannot be read right now (ps gave no answer): nothing is sent then. Defaults to `ps` with the
-   * built-in killer, and to "unknown" when a custom `processKiller` is supplied.
+   * Seconds since the process with this PID started, undefined if unknown, or 'gone' when no such
+   * process runs. Before SIGTERM and SIGKILL the monitor checks that the PID still names the process
+   * it listed; nothing is sent to one that is gone. Throws when the age cannot be read right now (ps
+   * gave no answer): nothing is sent then either. Defaults to `ps` with the built-in killer, and to
+   * "unknown" when a custom `processKiller` is supplied.
    */
-  processAge?: (pid: number) => number | undefined;
+  processAge?: (pid: number) => number | undefined | 'gone';
   /**
    * Seconds since each of these processes started, read right before pause holds them; a PID
    * missing from the result is unknown. Defaults to one `ps` call with the built-in killer, and to
@@ -177,7 +178,7 @@ export class ProcessMonitor extends EventEmitter {
   private processLister: () => Promise<RawProcessInfo[]>;
   private processKiller: (pid: number, signal?: NodeJS.Signals) => boolean;
   private processAlive: (pid: number) => boolean;
-  private processAge: (pid: number) => number | undefined;
+  private processAge: (pid: number) => number | undefined | 'gone';
   private processAges: (pids: number[]) => Map<number, number>;
   private processTree: () => RawProcessInfo[] | undefined;
   private cwdResolver: (pids: number[]) => Promise<Map<number, string>>;
@@ -931,7 +932,8 @@ export class ProcessMonitor extends EventEmitter {
     // which is younger than the listed process was. Pause has checked this since fe40c47; kill did
     // not (external audit, 21.11.2026)
     const age = this.readAge(pid);
-    if (age === null) return false;
+    // gone: a PID handed on since would get the signal (safety review, 30.11.2026)
+    if (age === null || age === 'gone') return false;
     if (age !== undefined && age + 2 < proc.elapsedSec) return false;
 
     const sent = this.processKiller(pid, signal);
@@ -965,7 +967,7 @@ export class ProcessMonitor extends EventEmitter {
    * table cannot be read either: the list counts as out of date, as after a failed scan, until a
    * scan succeeds (safety review, 30.11.2026).
    */
-  private readAge(pid: number): number | undefined | null {
+  private readAge(pid: number): number | undefined | 'gone' | null {
     try {
       return this.processAge(pid);
     } catch {
@@ -987,6 +989,8 @@ export class ProcessMonitor extends EventEmitter {
       this.emit('escalation-skipped', { pid, process: pending.process, signal: 'SIGKILL' } satisfies ProcessKilledEvent);
       return;
     }
+    // exited on SIGTERM after all; a PID reused just now would get SIGKILL (safety review, 30.11.2026)
+    if (age === 'gone') return;
     // The process may have exited on SIGTERM and the system handed its PID to a new one within the
     // grace period: a process younger than our SIGTERM is not the one that was confirmed
     if (age !== undefined && age + 1 < Math.max(0, this.monotonicNow() - pending.sentAt) / 1000) return;

@@ -221,9 +221,16 @@ describe('reading the process table', () => {
 });
 
 describe('telling "ps found no such process" from "ps could not answer"', () => {
-  it('takes only a ps that ran and exited non-zero for "no such process"', () => {
+  it('takes only a ps that ran, exited with 1 and said nothing on stderr for "no such process"', () => {
     // Shapes of execFileSync errors, as measured on macOS (30.11.2026)
-    expect(psFoundNothing({ status: 1, signal: null })).toBe(true);
+    expect(psFoundNothing({ status: 1, signal: null, stderr: '' })).toBe(true);
+    // ps ran but failed inside (a sysctl, /proc with the file table full): it says so on stderr,
+    // with the same exit code 1 (safety review, 30.11.2026)
+    expect(psFoundNothing({ status: 1, signal: null, stderr: 'ps: sysctl: Cannot allocate memory\n' })).toBe(false);
+    expect(psFoundNothing({ status: 1, signal: null, stderr: 'ps: process id too large: 999999\n' })).toBe(false);
+    expect(psFoundNothing({ status: 2, signal: null, stderr: '' })).toBe(false);
+    // stderr not captured: nothing to tell the two apart by
+    expect(psFoundNothing({ status: 1, signal: null })).toBe(false);
     // could not start (process limit, missing binary), or killed by the timeout: no answer at all
     expect(psFoundNothing({ code: 'EAGAIN', status: null, signal: null })).toBe(false);
     expect(psFoundNothing({ code: 'ENOENT', status: null, signal: null })).toBe(false);

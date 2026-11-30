@@ -21,12 +21,12 @@ describe('reading the age of one process', () => {
     expect(defaultProcessAge(4242)).toBe(3723);
   });
 
-  it('answers "unknown" when ps ran and found no such process', () => {
+  it('answers "gone" when ps ran and found no such process', () => {
     execFileSync.mockImplementation(() => {
-      throw failure({ status: 1, signal: null });
+      throw failure({ status: 1, signal: null, stderr: '', stdout: '' });
     });
     expect(() => defaultProcessAge(4242)).not.toThrow();
-    expect(defaultProcessAge(4242)).toBeUndefined();
+    expect(defaultProcessAge(4242)).toBe('gone');
   });
 
   it('throws when ps gave no answer, so that kill sends nothing to a PID it could not check', () => {
@@ -34,11 +34,22 @@ describe('reading the age of one process', () => {
     for (const fields of [
       { code: 'EAGAIN', status: null, signal: null },
       { code: 'ETIMEDOUT', status: null, signal: 'SIGTERM' },
+      // ran, but failed inside: exit code 1 too, with a message
+      { code: 'exit 1 with stderr', status: 1, signal: null, stderr: 'ps: sysctl: Cannot allocate memory\n' },
     ]) {
       execFileSync.mockImplementation(() => {
         throw failure(fields);
       });
       expect(() => defaultProcessAge(4242), String(fields.code)).toThrow();
     }
+    // ran, exited 0, printed no age
+    execFileSync.mockReturnValue('\n');
+    expect(() => defaultProcessAge(4242), 'no output').toThrow();
+  });
+
+  it('captures what ps writes to stderr, so that a failure inside ps can be told from "no such process"', () => {
+    execFileSync.mockReturnValue('00:05\n');
+    defaultProcessAge(4242);
+    expect(execFileSync.mock.calls[0][2]).toMatchObject({ stdio: ['ignore', 'pipe', 'pipe'] });
   });
 });

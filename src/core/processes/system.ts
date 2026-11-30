@@ -261,33 +261,37 @@ export function defaultProcessKiller(pid: number, signal: NodeJS.Signals = 'SIGT
 }
 
 /**
- * True when an execFileSync error says that ps ran and exited non-zero: for `ps -p`, no such
- * process. False when ps gave no answer at all: it could not start (EAGAIN at the process limit,
- * ENOENT) or was ended by the timeout. Then `status` is null.
+ * True when an execFileSync error says that ps ran and found no such process: exit code 1 and
+ * nothing on stderr (measured on macOS, 30.11.2026). ps that failed inside (a sysctl, /proc with
+ * the file table full) exits with 1 too, but says why on stderr. Without an exit code ps gave no
+ * answer at all: it could not start (EAGAIN at the process limit, ENOENT) or the timeout ended it.
  */
 export function psFoundNothing(err: unknown): boolean {
-  const { status } = (err ?? {}) as { status?: unknown };
-  return typeof status === 'number' && status !== 0;
+  const { status, stderr } = (err ?? {}) as { status?: unknown; stderr?: unknown };
+  return status === 1 && typeof stderr === 'string' && stderr.trim() === '';
 }
 
 /**
- * Seconds since `pid` started, from `ps -o etime=`; undefined when ps finds no such process. Throws
- * when ps gives no answer: an age not read counted as a check passed, and kill sent SIGTERM and
- * SIGKILL to a PID it could not check (safety review, 30.11.2026).
+ * Seconds since `pid` started, from `ps -o etime=`; 'gone' when ps finds no such process. Throws
+ * for anything else: an age not read counted as a check passed, and kill sent SIGTERM and SIGKILL
+ * to a PID it could not check (safety review, 30.11.2026).
  */
-export function defaultProcessAge(pid: number): number | undefined {
+export function defaultProcessAge(pid: number): number | 'gone' {
+  let etime: string;
   try {
-    const etime = execFileSync(PS_BIN, ['-o', 'etime=', '-p', String(pid)], {
+    etime = execFileSync(PS_BIN, ['-o', 'etime=', '-p', String(pid)], {
       encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
+      // stderr is how a failure inside ps differs from "no such process"
+      stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 1000,
       env: { ...process.env, LC_NUMERIC: 'C' },
     }).trim();
-    return etime ? parseElapsedTime(etime).elapsedSec : undefined;
   } catch (err) {
-    if (psFoundNothing(err)) return undefined;
+    if (psFoundNothing(err)) return 'gone';
     throw err;
   }
+  if (!etime) throw new Error('ps printed no age');
+  return parseElapsedTime(etime).elapsedSec;
 }
 
 /** Seconds since each PID started, from one `ps -o pid=,etime=` call; unknown ones are left out. */
