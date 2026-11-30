@@ -265,19 +265,49 @@ export class ProcessMonitor extends EventEmitter {
   }
 
   /**
-   * Stops polling. Processes still inside their SIGTERM grace period are checked one last time,
-   * so that quitting right after a kill does not leave a process behind that ignores SIGTERM.
+   * Stops polling and continues what is held. Processes inside their SIGTERM grace period are left
+   * to it: SIGKILL at once ended a process milliseconds after SIGTERM when a person typed "exit"
+   * right after a kill (audit 2.B, 30.11.2026). `settleTerminations` waits out the rest.
    */
   public stop(): void {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
-    // Never leave an agent held when strayps goes away
+    // Never leave an agent held when strayps goes away. Before the wait for what is being ended:
+    // a process cleaning up on SIGTERM may need the children pause held until now.
     this.resumePaused();
-    for (const pid of Array.from(this.terminating.keys())) {
-      this.escalateKill(pid);
-    }
+  }
+
+  /**
+   * Resolves once no SIGTERM grace period is open: each process has exited, or its grace timer ran
+   * `escalateKill` (with every check there), so it takes `killGraceMs` at most. The first check runs
+   * at once. The checks run on a timer that keeps Node running while strayps shuts down: the grace
+   * timers do not, and without it they would never fire.
+   */
+  public settleTerminations(pollMs = 50): Promise<void> {
+    return new Promise((resolve) => {
+      const check = (): void => {
+        for (const [pid, pending] of Array.from(this.terminating)) {
+          if (this.processAlive(pid)) continue;
+          clearTimeout(pending.timer);
+          this.terminating.delete(pid);
+        }
+        if (this.terminating.size === 0) resolve();
+        else setTimeout(check, pollMs);
+      };
+      check();
+    });
+  }
+
+  /** PIDs that got SIGTERM and are inside their grace period. */
+  public getTerminatingPids(): number[] {
+    return Array.from(this.terminating.keys());
+  }
+
+  /** How long a process gets after SIGTERM before SIGKILL, in milliseconds. */
+  public getKillGraceMs(): number {
+    return this.killGraceMs;
   }
 
   public setSilenceTimeoutSec(seconds: number): void {

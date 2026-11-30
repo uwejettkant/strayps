@@ -325,9 +325,18 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
 
   const shutdown = async (reason: string, exitCode: number = 0): Promise<void> => {
     if (shuttingDown) {
-      // A second request while cleaning up: stop waiting
+      // A second request while cleaning up: stop waiting, and send no SIGKILL on the way out. A
+      // process left running can still be ended; one killed before it cleaned up cannot be undone
+      // (audit 2.B, maintainer decision 30.11.2026)
       ui?.stop();
-      process.exit(exitCode === 0 ? 130 : exitCode);
+      const code = exitCode === 0 ? 130 : exitCode;
+      const left = processMonitor.getTerminatingPids();
+      if (left.length === 0) process.exit(code);
+      process.stdout.write(
+        `Stopped waiting: SIGTERM was sent to PID ${left.join(', ')}, which may still be running.\n`,
+        () => process.exit(code),
+      );
+      return;
     }
     shuttingDown = true;
     ui?.stop();
@@ -336,8 +345,21 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
       process.stdout.write(`\nShutting down strayps (${reason})...\n`);
     }
     const held = processMonitor.getPausedPids();
+    // Continues what is held first: a process ending on SIGTERM may need its held children to exit
     processMonitor.stop();
     const continued = held.filter((pid) => !processMonitor.getPausedPids().includes(pid));
+    // SIGKILL never comes before the grace period is over, not even on exit (audit 2.B, 30.11.2026).
+    // Before the summary, so that an escalation is among its last alerts.
+    // Its first check runs at once and drops what has exited: only what still runs is named
+    const settled = processMonitor.settleTerminations();
+    const ending = processMonitor.getTerminatingPids();
+    if (ending.length > 0) {
+      const seconds = Math.ceil(processMonitor.getKillGraceMs() / 1000);
+      process.stdout.write(
+        `Waiting up to ${seconds}s for PID ${ending.join(', ')} to exit after SIGTERM (SIGKILL if it does not); stop again to leave ${ending.length === 1 ? 'it' : 'them'} running.\n`,
+      );
+    }
+    await settled;
     const within = <T>(work: Promise<T>, ms: number) =>
       Promise.race([work, new Promise<void>((resolve) => setTimeout(resolve, ms).unref())]);
     if (running) {
