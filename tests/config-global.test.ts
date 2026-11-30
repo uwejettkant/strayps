@@ -113,6 +113,31 @@ describe('the global settings file', () => {
     ]);
   });
 
+  it('names each file whose values apply, with those values, for the start of strayps', () => {
+    // A value the watched agent wrote into either file applied at startup without a word; only
+    // later edits were logged (safety review L5, maintainer decision 30.11.2026)
+    const repo = makeTmpDir();
+    const global = globalFile();
+    writeJson(global, { agents: ['vibe', 'crush'], limits: { staleSessionHours: 12, mcpSilenceTimeoutSec: 90 } });
+    writeFiles(repo, { [CONFIG_FILENAME]: JSON.stringify({ limits: { staleSessionHours: 3 } }) });
+    expect(new ConfigManager(repo, undefined, { globalConfigPath: global }).getAppliedLines()).toEqual([
+      'Settings from .strayps.json: limits.staleSessionHours = 3',
+      `Settings from ${global}: limits.mcpSilenceTimeoutSec = 90; agents = vibe, crush`,
+    ]);
+    // what the repository file sets is not named for the global file, where it does not apply
+    writeFiles(repo, { [CONFIG_FILENAME]: JSON.stringify({ agents: [], limits: { staleSessionHours: 3, mcpSilenceTimeoutSec: 45 } }) });
+    expect(new ConfigManager(repo, undefined, { globalConfigPath: global }).getAppliedLines()).toEqual([
+      'Settings from .strayps.json: limits.mcpSilenceTimeoutSec = 45; limits.staleSessionHours = 3; agents = none',
+    ]);
+    // without a repository only the global file applies; without files, there is no line
+    expect(new ConfigManager(null, undefined, { globalConfigPath: global }).getAppliedLines()).toEqual([
+      `Settings from ${global}: limits.mcpSilenceTimeoutSec = 90; limits.staleSessionHours = 12; agents = vibe, crush`,
+    ]);
+    expect(new ConfigManager(makeTmpDir(), undefined, { globalConfigPath: globalFile() }).getAppliedLines()).toEqual([]);
+    // a value given on the command line comes from no file
+    expect(new ConfigManager(null, { limits: { staleSessionHours: 2 } }, { globalConfigPath: globalFile() }).getAppliedLines()).toEqual([]);
+  });
+
   it('writes a value to the global file only when asked, creating its folder, and keeps the rest of it', () => {
     const global = globalFile();
     expect(fs.existsSync(path.dirname(global))).toBe(false);

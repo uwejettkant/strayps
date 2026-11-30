@@ -556,6 +556,27 @@ describe('strayps config', () => {
     expect((await run.exit).code).toBe(0);
   }, 30_000);
 
+  it('names at the start each settings file whose values apply, with the values', async () => {
+    // A value the watched agent wrote applied at startup without a word (safety review L5)
+    const dir = makeRepoDir();
+    const xdg = makeTmpDir('strayps-xdg-');
+    writeFiles(dir, { '.strayps.json': '{"limits":{"staleSessionHours":9}}\n' });
+    writeFiles(xdg, { 'strayps/config.json': '{"agents":["vibe"],"limits":{"staleSessionHours":12}}\n' });
+    const run = runCli(['watch', dir, '--demo', '--no-dashboard'], { env: { XDG_CONFIG_HOME: xdg } });
+    await run.waitFor('Commands:');
+    expect(run.output()).toContain('  Config:      Settings from .strayps.json: limits.staleSessionHours = 9\n');
+    expect(run.output()).toContain(`  Config:      Settings from ${path.join(xdg, 'strayps', 'config.json')}: agents = vibe\n`);
+    run.child.stdin.write('exit\n');
+    expect((await run.exit).code).toBe(0);
+
+    // nothing to name without a file
+    const bare = runCli(['watch', makeRepoDir(), '--demo', '--no-dashboard'], { env: { XDG_CONFIG_HOME: makeTmpDir('strayps-xdg-') } });
+    await bare.waitFor('Commands:');
+    expect(bare.output()).not.toContain('Settings from');
+    bare.child.stdin.write('exit\n');
+    expect((await bare.exit).code).toBe(0);
+  }, 30_000);
+
   it('never writes the config file in the demo', async () => {
     const dir = makeRepoDir();
     const original = '{\n  "limits": { "staleSessionHours": 9 }\n}\n';
