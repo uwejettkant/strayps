@@ -534,8 +534,8 @@ describe('strayps config', () => {
   it('applies edits to .strayps.json while watching', async () => {
     const dir = makeRepoDir();
     writeFiles(dir, { '.strayps.json': '{"limits":{"staleSessionHours":6}}\n' });
-    // the process list of this machine is read but never acted on
-    const run = runCli(['watch', dir, '--no-dashboard']);
+    // the demo reloads the file like a real run, and reaches no real process (AGENTS.md section 6)
+    const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
     await run.waitFor(READY);
     expect(run.output()).toContain('stale after 6h');
     await new Promise((resolve) => setTimeout(resolve, 150));
