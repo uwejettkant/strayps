@@ -175,6 +175,35 @@ describe('MonitorSession', () => {
     expect(h.session.getKillPlan(400)!.alsoEnds.map((p) => p.pid).sort()).toEqual([401, 404]);
   });
 
+  it('keeps what an agent in the home directory or / started in a folder of its own out of the plan', async () => {
+    // Home and / say nothing about where an agent's work is, so "inside its directory" meant every
+    // folder: an editor taken for an agent took along an unrecognized agent at work in a project
+    // (audit S08, maintainer decision 30.11.2026)
+    const home = os.homedir();
+    const h = createHarness({
+      procs: [
+        { pid: 600, name: 'claude', cmd: 'claude', cwd: home, etime: '05:00:00' },
+        { pid: 601, ppid: 600, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '05:00:00' },
+        // in a folder of its own, below home or elsewhere: a session of its own
+        { pid: 602, ppid: 600, name: 'gemini', cmd: 'gemini', cwd: `${home}/work/app`, etime: '04:00:00' },
+        { pid: 603, ppid: 600, name: 'node', cmd: 'node node_modules/.bin/vite', cwd: '/srv/app', etime: '04:00:00' },
+        // and what that session runs, wherever it works
+        { pid: 607, ppid: 602, name: 'node', cmd: 'node server.js', cwd: '/', etime: '04:00:00' },
+        // where nothing is known about the work, it goes with the agent
+        { pid: 604, ppid: 600, name: 'Chromium', cmd: 'Chromium --headless', cwd: '/', etime: '04:00:00' },
+        { pid: 605, ppid: 600, name: 'node', cmd: 'node scratch.js', cwd: home, etime: '04:00:00' },
+        { pid: 606, ppid: 600, name: 'node', cmd: 'node worker.js', etime: '04:00:00' },
+        { pid: 700, name: 'claude', cmd: 'claude', cwd: '/', etime: '05:00:00' },
+        { pid: 701, ppid: 700, name: 'node', cmd: 'node node_modules/.bin/next dev', cwd: '/work/app', etime: '04:00:00' },
+        { pid: 702, ppid: 700, name: 'node', cmd: 'node tool.js', cwd: '/', etime: '04:00:00' },
+        { pid: 703, ppid: 700, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', cwd: '/srv/mcp', etime: '04:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+    expect(h.session.getKillPlan(600)!.alsoEnds.map((p) => p.pid).sort()).toEqual([601, 604, 605, 606]);
+    expect(h.session.getKillPlan(700)!.alsoEnds.map((p) => p.pid).sort()).toEqual([702, 703]);
+  });
+
   it("ends an agent's MCP server with it also when the agent runs below a process that works elsewhere", async () => {
     // The walk up the tree stops at the agent being ended: what lies above it says nothing about its session
     const h = createHarness({

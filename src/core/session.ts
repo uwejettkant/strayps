@@ -289,7 +289,9 @@ export class MonitorSession extends EventEmitter {
    * decides, never a status. An agent it started counts only when it works in the same directory,
    * and never when that directory is the home directory or `/`: an editor taken for an agent (one
    * that starts MCP servers and is not a known host) is often started there, and the sessions in
-   * its terminals, in other repositories, must not end with it.
+   * its terminals, in other repositories, must not end with it. Any other program it started counts
+   * when it works inside the agent's directory, or where that says nothing (home, `/`, unknown);
+   * for an agent in home, `/` or an unknown directory, only the latter.
    */
   public getKillPlan(pid: number): KillPlan | null {
     return this.killPlanFrom(this.processMonitor.getProcesses(), pid);
@@ -307,9 +309,11 @@ export class MonitorSession extends EventEmitter {
     const saysNothing = (dir: string | undefined): boolean => !dir || ['/', '~', home].includes(dir);
     const inside = (dir: string, root: string): boolean => dir === root || dir.startsWith(root.endsWith('/') ? root : `${root}/`);
     // What an agent started in another directory is a session of its own: an agent strayps does not
-    // recognize, started by this one in another repository, ended with it (review, 20.11.2026)
+    // recognize, started by this one in another repository, ended with it (review, 20.11.2026).
+    // An agent in home or / says nothing about where its work is, and every folder is inside those:
+    // then only what also works there goes with it (audit S08, maintainer decision 30.11.2026)
     const elsewhere = (proc: MonitoredProcess): boolean =>
-      proc.category === 'child' && !saysNothing(proc.cwd) && !saysNothing(target.cwd) && !inside(proc.cwd!, target.cwd!);
+      proc.category === 'child' && !saysNothing(proc.cwd) && (saysNothing(target.cwd) || !inside(proc.cwd!, target.cwd!));
     // Up the whole tree, not only the list: a walk over the list alone stopped at the first shell
     // or npx, and what ran below it in '/' ended with the session (external audit, 21.11.2026)
     const underElsewhere = (proc: MonitoredProcess): boolean => {
