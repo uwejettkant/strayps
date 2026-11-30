@@ -13,15 +13,20 @@ import { formatMemory } from './processes/memory.js';
 import type { MonitoredProcess, PauseTarget, ProcessKilledEvent } from './processes/types.js';
 
 export interface MonitorSessionDeps {
-  /** The current repository: its agents are the ones `pause` holds and the list marks as "this repo". */
-  rootDir: string;
+  /**
+   * The current repository: its agents are the ones `pause` holds and the list marks as "this
+   * repo". Null when strayps runs outside every repository: then no session is protected and pause
+   * holds nothing.
+   */
+  rootDir: string | null;
   configManager: ConfigManager;
   processMonitor: ProcessMonitor;
 }
 
 /** One consistent view of the monitor state. The dashboard and the terminal UI both render this. */
 export interface StatusSnapshot {
-  rootDir: string;
+  /** The current repository, or null when there is none (machine-wide). */
+  rootDir: string | null;
   config: StraypsConfig;
   events: ActivityEvent[];
   processes: MonitoredProcess[];
@@ -39,6 +44,8 @@ export interface PauseResult {
   alsoHeld?: number[];
   /** pause: what runs below a process being ended (in its SIGTERM grace period); not held. */
   belowEnding?: number[];
+  /** pause: refused, there is no current repository; nothing is held. */
+  noRepository?: true;
 }
 
 /**
@@ -81,6 +88,11 @@ export interface KillPlan {
   target: MonitoredProcess;
   /** Agents first, then the rest; each in the order of the process list. */
   alsoEnds: MonitoredProcess[];
+  /**
+   * strayps runs under this process (an agent that ran it, directly or further up): `killProcess`
+   * refuses it, and the front ends say so instead of asking.
+   */
+  startedStrayps: boolean;
 }
 
 const MAX_SNAPSHOT_EVENTS = 80;
@@ -101,7 +113,7 @@ const CONFIG_SETTLE_MS = 150;
  * - `update` (StatusSnapshot): state changed; coalesced to at most one per 80 ms
  */
 export class MonitorSession extends EventEmitter {
-  public readonly rootDir: string;
+  public readonly rootDir: string | null;
   public readonly configManager: ConfigManager;
   public readonly processMonitor: ProcessMonitor;
 
@@ -111,7 +123,7 @@ export class MonitorSession extends EventEmitter {
   private scanErrorReported = false;
   private eventSeq = 0;
   private disposers: Array<() => void> = [];
-  private configWatchPath: string | null = null;
+  private configWatchPaths: string[] = [];
   private configListener: ((curr: fs.Stats, prev: fs.Stats) => void) | null = null;
   private configReloadTimer: NodeJS.Timeout | null = null;
   private lastConfigProblem: string | null = null;
@@ -185,6 +197,11 @@ export class MonitorSession extends EventEmitter {
     };
   }
 
+  /** False when strayps runs outside every repository: no session is protected, pause is off. */
+  public hasRepository(): boolean {
+    return this.rootDir !== null;
+  }
+
   /** How many events of each type this session has seen (not capped like the event list). */
   public getCounters(): Partial<Record<ActivityEventType, number>> {
     return { ...this.counters };
@@ -196,15 +213,13 @@ export class MonitorSession extends EventEmitter {
    */
   public reloadConfig(): ConfigReloadResult {
     const result = this.configManager.reload();
+    // Which file: the repository's .strayps.json, the global file, or both
+    const files = (result.files.length > 0 ? result.files : [CONFIG_FILENAME]).join(' and ');
     if (!result.applied) {
-      const problem = result.warnings.join('; ');
+      const problem = `${files} changed but was not applied, previous settings kept: ${result.warnings.join('; ')}`;
       if (problem !== this.lastConfigProblem) {
         this.lastConfigProblem = problem;
-        this.addEvent({
-          type: 'config-reload',
-          message: `${CONFIG_FILENAME} changed but was not applied, previous settings kept: ${problem}`,
-          severity: 'warn',
-        });
+        this.addEvent({ type: 'config-reload', message: problem, severity: 'warn' });
       }
       return result;
     }
@@ -212,28 +227,30 @@ export class MonitorSession extends EventEmitter {
     if (result.changes.length > 0) {
       this.applyLimits(this.configManager.getConfig());
       // A warning, not an info line: the change alters what strayps does, and the agent being
-      // watched can write this file as easily as the user can. It has to show up with --quiet too.
+      // watched can write these files as easily as the user can. It has to show up with --quiet too.
       this.addEvent({
         type: 'config-reload',
-        message: `${CONFIG_FILENAME} reloaded: ${result.changes.join('; ')}`,
+        message: `${files} reloaded: ${result.changes.join('; ')}`,
         severity: 'warn',
       });
     }
-    const notice = result.warnings.join('; ');
+    // Each line names its file
+    const notice = this.configManager.getWarningLines().join('; ');
     if (notice && notice !== this.lastConfigProblem) {
-      this.addEvent({ type: 'config-reload', message: `${CONFIG_FILENAME}: ${notice}`, severity: 'warn' });
+      this.addEvent({ type: 'config-reload', message: notice, severity: 'warn' });
     }
     this.lastConfigProblem = notice || null;
     return result;
   }
 
   /**
-   * Starts applying changes to `.strayps.json` while strayps runs (polling; works with
-   * editors that save by replacing the file, and notices when the file is created or deleted).
+   * Starts applying changes to `.strayps.json` and to the global file while strayps runs
+   * (polling; works with editors that save by replacing the file, and notices when a file is
+   * created or deleted).
    */
   public watchConfigFile(intervalMs: number = 500): void {
-    if (this.configWatchPath) return;
-    const filePath = this.configManager.configFilePath;
+    if (this.configListener) return;
+    const filePaths = this.configManager.watchedFiles();
     this.configListener = (curr, prev) => {
       const unchanged =
         curr.mtimeMs === prev.mtimeMs && curr.size === prev.size && curr.ino === prev.ino;
@@ -247,19 +264,21 @@ export class MonitorSession extends EventEmitter {
       }, CONFIG_SETTLE_MS);
       this.configReloadTimer.unref();
     };
-    fs.watchFile(filePath, { interval: intervalMs, persistent: false }, this.configListener);
-    this.configWatchPath = filePath;
+    for (const filePath of filePaths) {
+      fs.watchFile(filePath, { interval: intervalMs, persistent: false }, this.configListener);
+    }
+    this.configWatchPaths = filePaths;
   }
 
   public unwatchConfigFile(): void {
-    if (this.configWatchPath && this.configListener) {
-      fs.unwatchFile(this.configWatchPath, this.configListener);
+    if (this.configListener) {
+      for (const filePath of this.configWatchPaths) fs.unwatchFile(filePath, this.configListener);
     }
     if (this.configReloadTimer) {
       clearTimeout(this.configReloadTimer);
       this.configReloadTimer = null;
     }
-    this.configWatchPath = null;
+    this.configWatchPaths = [];
     this.configListener = null;
   }
 
@@ -279,7 +298,8 @@ export class MonitorSession extends EventEmitter {
   private killPlanFrom(processes: MonitoredProcess[], pid: number): KillPlan | null {
     const target = processes.find((p) => p.pid === pid);
     if (!target) return null;
-    if (target.category !== 'agent') return { target, alsoEnds: [] };
+    const startedStrayps = this.processMonitor.startedStrayps(pid);
+    if (target.category !== 'agent') return { target, alsoEnds: [], startedStrayps };
     const byPid = new Map(processes.map((p) => [p.pid, p]));
     const home = homeDirectory();
     const sharedDirectory = (agent: MonitoredProcess): boolean =>
@@ -317,6 +337,7 @@ export class MonitorSession extends EventEmitter {
     return {
       target,
       alsoEnds: [...members.filter((p) => p.category === 'agent'), ...members.filter((p) => p.category !== 'agent')],
+      startedStrayps,
     };
   }
 
@@ -345,6 +366,16 @@ export class MonitorSession extends EventEmitter {
     }
     if (options.firstSeenAt !== undefined && current.firstSeenAt !== options.firstSeenAt) {
       return { ok: false, pid, error: `PID ${pid} now belongs to a different process than the one shown, so nothing was ended` };
+    }
+    // Ending it ends the session strayps runs in, e.g. the agent that ran strayps as a tool
+    // (maintainer decision, 29.11.2026). Every agent whose session could hold it runs above
+    // strayps too, so it is refused here as well, before anything is sent.
+    if (this.processMonitor.startedStrayps(pid)) {
+      return {
+        ok: false,
+        pid,
+        error: `PID ${pid} started this strayps, so strayps does not end it. Run strayps from a terminal of its own to end it.`,
+      };
     }
     const plan = confirmedSession ? this.getKillPlan(pid) : null;
     const killed = this.processMonitor.killProcess(pid);
@@ -388,6 +419,7 @@ export class MonitorSession extends EventEmitter {
    * targets and what the agents run beyond the list (a shell around a tool call, a young call).
    */
   public getPauseTargets(): PauseTarget[] {
+    if (!this.hasRepository()) return [];
     return this.processMonitor.getPauseTargets();
   }
 
@@ -399,6 +431,9 @@ export class MonitorSession extends EventEmitter {
    * open, never a new agent; without it, every current target and what they started since.
    */
   public pause(confirmed?: PauseTarget[]): PauseResult {
+    // Without a current repository there is no session pause could be meant for: started in ~, it
+    // offered every session of the machine (maintainer decision, 29.11.2026)
+    if (!this.hasRepository()) return { pids: [], noRepository: true };
     const outcome = this.processMonitor.pauseTargets(confirmed);
     this.scheduleUpdate();
     return outcome;

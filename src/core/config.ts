@@ -1,10 +1,11 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export interface ConfigLimits {
   /** Seconds without CPU activity before an orphaned process (parent gone) counts as frozen. */
   mcpSilenceTimeoutSec: number;
-  /** Hours after which a session in another repository counts as stale. */
+  /** Hours after which a session outside the current repository (any, without one) counts as stale. */
   staleSessionHours: number;
 }
 
@@ -24,9 +25,32 @@ export interface ConfigOverrides {
 export interface ConfigManagerOptions {
   /** Never write `.strayps.json` (used by `--demo`). Reading and reloading still work. */
   readOnly?: boolean;
+  /**
+   * The global settings file, for every repository and for strayps without one (default:
+   * `defaultGlobalConfigPath()`); null reads none.
+   */
+  globalConfigPath?: string | null;
 }
 
 export const CONFIG_FILENAME = '.strayps.json';
+
+/**
+ * Where the global settings file lives: `$XDG_CONFIG_HOME/strayps/config.json`, or
+ * `~/.config/strayps/config.json` when that variable is not an absolute path (the XDG Base
+ * Directory specification says to ignore a relative one).
+ */
+export function defaultGlobalConfigPath(env: NodeJS.ProcessEnv = process.env, homeDir: string = os.homedir()): string {
+  const xdg = env.XDG_CONFIG_HOME;
+  const base = xdg && path.isAbsolute(xdg) ? xdg : path.join(homeDir, '.config');
+  return path.join(base, 'strayps', 'config.json');
+}
+
+/** A path as a person reads it in a message: the home directory as ~. */
+function displayPath(filePath: string): string {
+  const home = os.homedir().replace(/\/+$/, '');
+  if (home.length > 1 && (filePath === home || filePath.startsWith(`${home}/`))) return `~${filePath.slice(home.length)}`;
+  return filePath;
+}
 
 /** The file agent-leash read before the rename. strayps never opens it. */
 export const LEGACY_CONFIG_FILENAME = '.agentguard.json';
@@ -77,21 +101,32 @@ function isProgramName(value: unknown): value is string {
 /** What each setting does. Shown by `strayps config`; the README table mirrors it. */
 export const CONFIG_KEY_INFO: Record<ConfigKey, string> = {
   'limits.mcpSilenceTimeoutSec': 'seconds without CPU activity before an orphaned process (its parent is gone) counts as frozen',
-  'limits.staleSessionHours': 'hours after which a session in another repository counts as stale, if it is also idle for ten minutes (no new process, under 8 s CPU time)',
+  'limits.staleSessionHours': 'hours after which a session outside the current repository (any session when there is none) counts as stale, if it is also idle for ten minutes (no new process, under 8 s CPU time)',
   agents:
     'more program names to treat as coding agents (exact name, e.g. vibe); agents that start MCP servers are found without this',
 };
 
-/** Where an effective value comes from. */
-export type ConfigSource = 'default' | 'file' | 'override';
+/**
+ * Where an effective value comes from: the built-in default, the global file, the repository's
+ * `.strayps.json`, or an override from the programmatic API.
+ */
+export type ConfigSource = 'default' | 'global' | 'repo' | 'override';
 
 export interface ConfigReloadResult {
-  /** True if the file was valid and its values are now in effect. */
+  /** True if both files were valid and their values are now in effect. */
   applied: boolean;
   /** Settings whose effective value changed, e.g. "limits.staleSessionHours 6 → 12". */
   changes: string[];
-  /** Problems in the file. When `applied` is false, they are the reason. */
+  /**
+   * When `applied` is false: the problems that are the reason, each prefixed with its file when
+   * both files have one. Otherwise: the notices about `.strayps.json` (see `getWarnings`).
+   */
   warnings: string[];
+  /**
+   * The files this result is about, as a person reads them (`.strayps.json`, the global file's
+   * path): the invalid ones when nothing was applied, otherwise the ones that changed.
+   */
+  files: string[];
 }
 
 /** Upper bound for .strayps.json; a real one is a few hundred bytes. */
@@ -100,11 +135,40 @@ const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 /** A FIFO put in place of .strayps.json must not block strayps in open(). */
 const O_NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
 
+/** How a settings file is read and written. */
+export interface SettingsFileOptions {
+  /**
+   * The file lives in a folder of strayps's own (the global file's `strayps` folder): that folder
+   * is created when a value is written, and refused when it is a symbolic link. A watched agent
+   * could link it to a repository, whose config.json would then be read, rewritten and deleted
+   * (safety review, 29.11.2026). The repository's `.strayps.json` sits in the repository root,
+   * which strayps never creates.
+   */
+  ownFolder?: boolean;
+}
+
+/** Why the folder of a file in a folder of strayps's own cannot be used, or null when it can. */
+export function ownFolderProblem(filePath: string): string | null {
+  try {
+    const stat = fs.lstatSync(path.dirname(filePath));
+    if (stat.isSymbolicLink()) return 'its folder is a symbolic link';
+    if (!stat.isDirectory()) return 'its folder is not a folder';
+  } catch {
+    // not there yet: created when a value is written
+  }
+  return null;
+}
+
 /**
  * Reads .strayps.json only when it is a plain file. A link there would make strayps read
  * whatever it points to (.env), and the JSON error message would quote it into the log.
  */
-function readConfigText(filePath: string): { state: 'missing' } | { state: 'ok'; text: string } | { state: 'invalid'; reason: string } {
+function readConfigText(
+  filePath: string,
+  options: SettingsFileOptions = {},
+): { state: 'missing' } | { state: 'ok'; text: string } | { state: 'invalid'; reason: string } {
+  const folder = options.ownFolder ? ownFolderProblem(filePath) : null;
+  if (folder) return { state: 'invalid', reason: `${folder}; strayps reads only a plain file in a folder of its own there` };
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(filePath);
@@ -149,8 +213,19 @@ function describeJsonError(err: unknown): string {
   return 'file is not valid JSON';
 }
 
-/** Writes .strayps.json; refuses a link at that path instead of writing to its target. */
-function writeConfigText(filePath: string, text: string): void {
+/**
+ * Writes a settings file; refuses a link at that path instead of writing to its target. Only a
+ * folder of strayps's own is created when missing, private to the user, and never used through a
+ * link.
+ */
+function writeConfigText(filePath: string, text: string, options: SettingsFileOptions = {}): void {
+  if (options.ownFolder) {
+    const folder = ownFolderProblem(filePath);
+    if (folder) {
+      throw new Error(`${path.dirname(filePath)} is not usable: ${folder}; strayps writes only into a folder of its own there. Nothing was changed.`);
+    }
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  }
   try {
     if (fs.lstatSync(filePath).isSymbolicLink()) {
       throw new Error(`${filePath} is a symbolic link; strayps writes only a plain file there. Nothing was changed.`);
@@ -200,9 +275,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function readConfigFile(filePath: string): FileRead {
+function readConfigFile(filePath: string, options: SettingsFileOptions = {}): FileRead {
   const result: FileRead = { state: 'missing', limits: {}, errors: [], notices: [] };
-  const file = readConfigText(filePath);
+  const file = readConfigText(filePath, options);
   if (file.state === 'missing') return result;
   if (file.state === 'invalid') {
     result.state = 'invalid';
@@ -303,20 +378,66 @@ function describeChanges(before: StraypsConfig, after: StraypsConfig): string[] 
 
 // --- The manager ------------------------------------------------------------------------------
 
+/** One settings file as last read: where it is, what a person calls it, what was in it. */
+interface Layer {
+  path: string;
+  label: string;
+  read: FileRead;
+}
+
+/** The warnings a file read at startup gives: invalid values fall back to the defaults. */
+function startupWarnings(file: FileRead): string[] {
+  const warnings: string[] = [];
+  if (file.state === 'invalid') warnings.push(`${file.invalidReason}, using the defaults`);
+  for (const error of file.errors) warnings.push(`${error.message}${error.startupSuffix}`);
+  warnings.push(...file.notices);
+  return warnings;
+}
+
+/** A file whose content a running strayps does not apply: broken, unreadable, or a bad value. */
+function cannotApply(file: FileRead): string[] | null {
+  if (file.state === 'invalid') return [file.invalidReason ?? 'file is not valid JSON'];
+  if (file.errors.length > 0) return [...file.errors.map((e) => e.message), ...file.notices];
+  return null;
+}
+
+/** What was read, to tell which file a reload changed. */
+function signature(file: FileRead): string {
+  return JSON.stringify([file.state, file.invalidReason, file.agents, file.limits, file.errors, file.notices]);
+}
+
+const EMPTY_READ: FileRead = { state: 'missing', limits: {}, errors: [], notices: [] };
+
+/**
+ * The settings strayps works with, from up to two files: the `.strayps.json` of the current
+ * repository, and a global file for every repository and for strayps without one. Each setting
+ * comes from the repository file, else from the global file, else from the default.
+ */
 export class ConfigManager {
-  private rootDir: string;
+  private rootDir: string | null;
+  private globalPath: string | null;
   private config: StraypsConfig;
+  /** About `.strayps.json`, and about overrides. */
   private warnings: string[] = [];
+  /** About the global file. */
+  private globalWarnings: string[] = [];
   private overrides: ConfigOverrides;
   private readOnly: boolean;
   private sources: Record<ConfigKey, ConfigSource>;
+  private lastSignature = { repo: signature(EMPTY_READ), global: signature(EMPTY_READ) };
 
+  /**
+   * `rootDir` is the current repository; null when there is none, and then no `.strayps.json` is
+   * read at all, only the global file.
+   */
   constructor(
-    rootDir: string = process.cwd(),
+    rootDir: string | null = process.cwd(),
     initialConfig?: ConfigOverrides,
     options: ConfigManagerOptions = {},
   ) {
-    this.rootDir = path.resolve(rootDir);
+    this.rootDir = rootDir === null ? null : path.resolve(rootDir);
+    this.globalPath =
+      options.globalConfigPath === null ? null : path.resolve(options.globalConfigPath ?? defaultGlobalConfigPath());
     this.overrides = initialConfig ?? {};
     this.readOnly = options.readOnly ?? false;
     this.sources = Object.fromEntries(CONFIG_KEYS.map((key) => [key, 'default'])) as Record<
@@ -326,8 +447,19 @@ export class ConfigManager {
     this.config = this.loadFromDiskOrDefaults();
   }
 
-  public get configFilePath(): string {
-    return path.join(this.rootDir, CONFIG_FILENAME);
+  /** The repository's `.strayps.json`, or null without a current repository. */
+  public get configFilePath(): string | null {
+    return this.rootDir === null ? null : path.join(this.rootDir, CONFIG_FILENAME);
+  }
+
+  /** The global settings file, or null when none is read. */
+  public get globalConfigPath(): string | null {
+    return this.globalPath;
+  }
+
+  /** The files a running strayps watches for changes. */
+  public watchedFiles(): string[] {
+    return [this.configFilePath, this.globalPath].filter((file): file is string => file !== null);
   }
 
   public getConfig(): StraypsConfig {
@@ -337,24 +469,41 @@ export class ConfigManager {
     };
   }
 
-  /** Problems found in `.strayps.json` during the last load or reload. */
+  /** Problems found in `.strayps.json` (and in overrides) during the last load or reload. */
   public getWarnings(): string[] {
     return [...this.warnings];
   }
 
-  /** Where each effective value comes from: built-in default, the file, or an override. */
+  /** Problems found in the global file during the last load or reload. */
+  public getGlobalWarnings(): string[] {
+    return [...this.globalWarnings];
+  }
+
+  /** Every warning as a line for a person, each starting with the file it is about. */
+  public getWarningLines(): string[] {
+    const globalLabel = this.globalPath ? displayPath(this.globalPath) : 'global settings';
+    return [
+      ...this.warnings.map((warning) => `${CONFIG_FILENAME}: ${warning}`),
+      ...this.globalWarnings.map((warning) => `${globalLabel}: ${warning}`),
+    ];
+  }
+
+  /** Where each effective value comes from: built-in default, the global file, the repository file, or an override. */
   public getSources(): Record<ConfigKey, ConfigSource> {
     return { ...this.sources };
   }
 
-  /** Something is there, followed or not: a link that points nowhere is reported, not called missing. */
+  /**
+   * Something is there as `.strayps.json`, followed or not: a link that points nowhere is
+   * reported, not called missing. False without a current repository.
+   */
   public hasConfigFile(): boolean {
-    try {
-      fs.lstatSync(this.configFilePath);
-      return true;
-    } catch {
-      return false;
-    }
+    return this.configFilePath !== null && entryThere(this.configFilePath);
+  }
+
+  /** Something is there as the global file, followed or not. */
+  public hasGlobalConfigFile(): boolean {
+    return this.globalPath !== null && entryThere(this.globalPath);
   }
 
   public isReadOnly(): boolean {
@@ -362,51 +511,64 @@ export class ConfigManager {
   }
 
   /**
-   * Loads the file as at startup: invalid values fall back to the defaults, with a warning each.
+   * Loads the files as at startup: invalid values fall back to the defaults, with a warning each.
    * Passing `overrides` replaces the overrides given to the constructor.
    */
   public loadFromDiskOrDefaults(overrides?: ConfigOverrides): StraypsConfig {
     if (overrides) this.overrides = overrides;
-    const file = readConfigFile(this.configFilePath);
-    const warnings: string[] = [];
-    if (file.state === 'invalid') {
-      warnings.push(`${file.invalidReason}, using the defaults`);
-    }
-    for (const error of file.errors) {
-      warnings.push(`${error.message}${error.startupSuffix}`);
-    }
-    warnings.push(...file.notices);
-
-    const merged = this.merge(file);
+    const { repo, global } = this.readLayers();
+    const merged = this.merge(repo.read, global.read);
     this.config = merged.config;
-    this.warnings = [...warnings, ...merged.notices];
+    this.warnings = [...startupWarnings(repo.read), ...merged.notices];
+    this.globalWarnings = startupWarnings(global.read);
+    this.lastSignature = { repo: signature(repo.read), global: signature(global.read) };
     return this.getConfig();
   }
 
   /**
-   * Re-reads the file while strayps runs. A file with invalid content is not applied at all:
-   * the previous settings stay in effect and the result says why.
+   * Re-reads both files while strayps runs. When either has invalid content, nothing is applied:
+   * the previous settings stay in effect and the result says why. A half-applied pair would be a
+   * state nobody wrote.
    */
   public reload(): ConfigReloadResult {
-    const file = readConfigFile(this.configFilePath);
-    if (file.state === 'invalid') {
-      return { applied: false, changes: [], warnings: [file.invalidReason ?? 'file is not valid JSON'] };
-    }
-    if (file.errors.length > 0) {
-      return { applied: false, changes: [], warnings: [...file.errors.map((e) => e.message), ...file.notices] };
+    const { repo, global } = this.readLayers();
+    const problems = [repo, global]
+      .map((layer) => ({ layer, problems: cannotApply(layer.read) }))
+      .filter((entry): entry is { layer: Layer; problems: string[] } => entry.problems !== null);
+    if (problems.length > 0) {
+      const warnings =
+        problems.length === 1
+          ? problems[0].problems
+          : problems.flatMap(({ layer, problems: list }) => list.map((problem) => `${layer.label}: ${problem}`));
+      return { applied: false, changes: [], warnings, files: problems.map(({ layer }) => layer.label) };
     }
 
+    const changedFiles = [
+      ...(signature(repo.read) !== this.lastSignature.repo ? [repo.label] : []),
+      ...(signature(global.read) !== this.lastSignature.global ? [global.label] : []),
+    ];
     const before = this.getConfig();
-    const merged = this.merge(file);
+    const merged = this.merge(repo.read, global.read);
     this.config = merged.config;
-    this.warnings = [...file.notices, ...merged.notices];
-    return { applied: true, changes: describeChanges(before, this.config), warnings: this.getWarnings() };
+    this.warnings = [...repo.read.notices, ...merged.notices];
+    this.globalWarnings = [...global.read.notices];
+    this.lastSignature = { repo: signature(repo.read), global: signature(global.read) };
+    return {
+      applied: true,
+      changes: describeChanges(before, this.config),
+      warnings: this.getWarnings(),
+      files: changedFiles.length > 0 ? changedFiles : [repo.label],
+    };
   }
 
-  /** Writes the complete effective configuration (used by `strayps init`). */
+  /** Writes the complete effective configuration to `.strayps.json` (library API). */
   public saveConfig(customConfig?: StraypsConfig): string {
     if (this.readOnly) {
       throw new Error(`${CONFIG_FILENAME} is read-only in this session`);
+    }
+    const filePath = this.configFilePath;
+    if (filePath === null) {
+      throw new Error(`${CONFIG_FILENAME} cannot be written: there is no current repository`);
     }
     if (customConfig) {
       this.config = {
@@ -414,12 +576,25 @@ export class ConfigManager {
         limits: { ...customConfig.limits },
       };
     }
-    writeConfigText(this.configFilePath, JSON.stringify(this.config, null, 2) + '\n');
-    for (const key of CONFIG_KEYS) this.sources[key] = 'file';
-    return this.configFilePath;
+    writeConfigText(filePath, JSON.stringify(this.config, null, 2) + '\n');
+    for (const key of CONFIG_KEYS) this.sources[key] = 'repo';
+    return filePath;
   }
 
-  private merge(file: FileRead): { config: StraypsConfig; notices: string[] } {
+  private readLayers(): { repo: Layer; global: Layer } {
+    const repoPath = this.configFilePath;
+    const globalPath = this.globalPath;
+    return {
+      repo: { path: repoPath ?? '', label: CONFIG_FILENAME, read: repoPath ? readConfigFile(repoPath) : EMPTY_READ },
+      global: {
+        path: globalPath ?? '',
+        label: globalPath ? displayPath(globalPath) : 'global settings',
+        read: globalPath ? readConfigFile(globalPath, { ownFolder: true }) : EMPTY_READ,
+      },
+    };
+  }
+
+  private merge(repo: FileRead, global: FileRead): { config: StraypsConfig; notices: string[] } {
     const notices: string[] = [];
     const sources = { ...this.sources };
 
@@ -433,21 +608,28 @@ export class ConfigManager {
       if (validOverride !== null) {
         limits[key] = validOverride;
         sources[`limits.${key}`] = 'override';
-      } else if (file.limits[key] !== undefined) {
-        limits[key] = file.limits[key]!;
-        sources[`limits.${key}`] = 'file';
+      } else if (repo.limits[key] !== undefined) {
+        limits[key] = repo.limits[key]!;
+        sources[`limits.${key}`] = 'repo';
+      } else if (global.limits[key] !== undefined) {
+        limits[key] = global.limits[key]!;
+        sources[`limits.${key}`] = 'global';
       } else {
         sources[`limits.${key}`] = 'default';
       }
     }
 
+    // A list in the repository file replaces the global one: one place says which names count
     let agents: string[];
     if (this.overrides.agents) {
       agents = [...this.overrides.agents];
       sources.agents = 'override';
-    } else if (file.agents) {
-      agents = [...file.agents];
-      sources.agents = 'file';
+    } else if (repo.agents) {
+      agents = [...repo.agents];
+      sources.agents = 'repo';
+    } else if (global.agents) {
+      agents = [...global.agents];
+      sources.agents = 'global';
     } else {
       agents = [...DEFAULT_CONFIG.agents];
       sources.agents = 'default';
@@ -455,6 +637,16 @@ export class ConfigManager {
 
     this.sources = sources;
     return { config: { agents, limits }, notices };
+  }
+}
+
+/** Something is there, followed or not (`lstat`). */
+function entryThere(filePath: string): boolean {
+  try {
+    fs.lstatSync(filePath);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -516,8 +708,20 @@ export function writeConfigValue(
   key: ConfigKey,
   value: number | string[] | undefined,
 ): WriteConfigValueResult {
-  const filePath = path.join(path.resolve(rootDir), CONFIG_FILENAME);
-  const file = readConfigText(filePath);
+  return writeConfigValueAt(path.join(path.resolve(rootDir), CONFIG_FILENAME), key, value);
+}
+
+/**
+ * Like `writeConfigValue`, for a settings file anywhere: the global one, with `ownFolder`. Its
+ * folder is then created when the value is written, never when there is nothing to change.
+ */
+export function writeConfigValueAt(
+  filePath: string,
+  key: ConfigKey,
+  value: number | string[] | undefined,
+  options: SettingsFileOptions = {},
+): WriteConfigValueResult {
+  const file = readConfigText(filePath, options);
   if (file.state === 'invalid') {
     throw new Error(`${filePath} cannot be changed: ${file.reason}. Nothing was changed.`);
   }
@@ -564,6 +768,16 @@ export function writeConfigValue(
   if (!changed) {
     return { filePath, created: false, previous, changed: false };
   }
-  writeConfigText(filePath, JSON.stringify(record, null, 2) + '\n');
+  writeConfigText(filePath, JSON.stringify(record, null, 2) + '\n', options);
   return { filePath, created: !exists, previous, changed: true };
+}
+
+/**
+ * Writes a settings file with every default (`strayps init`), never the values of another file:
+ * copied into a repository, the global ones would hide later changes to the global file. Refuses a
+ * link at that path, like every write.
+ */
+export function writeDefaultConfig(filePath: string, options: SettingsFileOptions = {}): string {
+  writeConfigText(filePath, JSON.stringify(DEFAULT_CONFIG, null, 2) + '\n', options);
+  return filePath;
 }

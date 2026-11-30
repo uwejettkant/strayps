@@ -1,6 +1,7 @@
 import os from 'node:os';
 import { formatMemory, sumMemory } from '../core/processes/memory.js';
 import type { MonitoredProcess } from '../core/processes/types.js';
+import { NO_REPOSITORY_HINT, NO_REPOSITORY_NOTICE } from '../core/repository.js';
 import type { StatusSnapshot } from '../core/session.js';
 import type { ActivityEvent } from '../core/events.js';
 
@@ -132,11 +133,14 @@ export function isStaleOrFrozen(proc: MonitoredProcess): boolean {
   return proc.status === 'FROZEN' || proc.status === 'STALE';
 }
 
-/** Where a process belongs: the watched repository, somewhere else, or nowhere (orphaned). */
-export function whereLabel(proc: MonitoredProcess): string {
+/**
+ * Where a process belongs: the watched repository, somewhere else, or nowhere (orphaned).
+ * Without a current repository "elsewhere" would say nothing true about any row: a dash then.
+ */
+export function whereLabel(proc: MonitoredProcess, hasRepository: boolean): string {
   if (proc.inWatchedRepo) return 'THIS REPO';
   if (proc.host === 'detached') return 'DETACHED';
-  return 'ELSEWHERE';
+  return hasRepository ? 'ELSEWHERE' : '—';
 }
 
 export interface ProcessTotals {
@@ -205,6 +209,7 @@ export function formatProcessTable(
   processes: MonitoredProcess[],
   palette: Palette,
   width: number = 120,
+  hasRepository: boolean = true,
 ): string[] {
   if (processes.length === 0) {
     return ['  No agent or MCP processes found.'];
@@ -221,7 +226,7 @@ export function formatProcessTable(
     const used = fixed.length + 8 + 1 + 10 + 1 + tail.length + kind.length;
     const { command, rest } = rowText(proc, Math.max(10, width - used));
     lines.push(
-      `${fixed}${(proc.paused ? palette.warn : style)(padEnd(proc.paused ? 'PAUSED' : proc.status, 8))} ${palette.dim(padEnd(whereLabel(proc), 10))} ${tail}${palette.dim(kind)}${command}${palette.dim(rest)}`,
+      `${fixed}${(proc.paused ? palette.warn : style)(padEnd(proc.paused ? 'PAUSED' : proc.status, 8))} ${palette.dim(padEnd(whereLabel(proc, hasRepository), 10))} ${tail}${palette.dim(kind)}${command}${palette.dim(rest)}`,
     );
   }
   return lines;
@@ -234,11 +239,15 @@ export function formatStatusReport(
   width: number = 120,
 ): string[] {
   const totals = processTotals(snapshot.processes, 1);
+  const repo =
+    snapshot.rootDir === null
+      ? [`  Repo:        none. ${NO_REPOSITORY_NOTICE}`, `               ${NO_REPOSITORY_HINT}`]
+      : [`  Repo:        ${sanitize(tildify(snapshot.rootDir))}`];
   const lines = [
-    `  Repo:        ${sanitize(tildify(snapshot.rootDir))}`,
+    ...repo,
     `  Processes:   ${totals.count} monitored (${totals.total}) · ${totals.staleCount} stale/frozen (${totals.stale})`,
     '',
-    ...formatProcessTable(snapshot.processes, palette, width),
+    ...formatProcessTable(snapshot.processes, palette, width, snapshot.rootDir !== null),
   ];
   return lines;
 }

@@ -15,6 +15,9 @@ const suiteTmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'strayps-
 process.env.TMPDIR = suiteTmp;
 process.env.TMP = suiteTmp;
 process.env.TEMP = suiteTmp;
+// The global settings file lives under XDG_CONFIG_HOME: no test, and no CLI it starts, may read or
+// write the one of the person running the suite
+process.env.XDG_CONFIG_HOME = path.join(suiteTmp, 'xdg-config');
 
 afterAll(() => {
   fs.rmSync(suiteTmp, { recursive: true, force: true });

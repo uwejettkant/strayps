@@ -10,15 +10,19 @@ import {
   type ConfigKey,
   ConfigManager,
   type ConfigLimits,
+  defaultGlobalConfigPath,
   legacyConfigNotice,
   parseConfigValue,
   resolveConfigKey,
-  writeConfigValue,
+  ownFolderProblem,
+  writeConfigValueAt,
+  writeDefaultConfig,
 } from './core/config.js';
 import type { ActivityEventType } from './core/events.js';
 import { ProcessMonitor } from './core/process-monitor.js';
 import { formatElapsedTime, parseElapsedTime, PS_BIN } from './core/processes/system.js';
 import type { RawProcessInfo } from './core/processes/types.js';
+import { findRepository, NO_REPOSITORY_HINT, NO_REPOSITORY_NOTICE } from './core/repository.js';
 import { MonitorSession } from './core/session.js';
 import { DEFAULT_PORT, listenDashboardServer, type RunningDashboardServer } from './server.js';
 import {
@@ -57,6 +61,37 @@ function resolveTargetDir(dir: string): string {
   }
   if (!stat.isDirectory()) {
     throw new CliError(`Not a directory: ${rootDir}`);
+  }
+  return rootDir;
+}
+
+/**
+ * Where strayps was started and the repository that directory belongs to, if any: the nearest
+ * folder with a .git at or above it, never the home directory or / (see findRepository).
+ */
+function resolveContext(dir: string): { startDir: string; rootDir: string | null } {
+  const startDir = resolveTargetDir(dir);
+  return { startDir, rootDir: findRepository(startDir) };
+}
+
+function realPathOf(dir: string): string {
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
+
+/**
+ * The repository a command that writes `.strayps.json` works on. Outside every repository there
+ * is no such file: the error names the global file instead, and how to change it.
+ */
+function requireRepository(dir: string): string {
+  const { startDir, rootDir } = resolveContext(dir);
+  if (rootDir === null) {
+    throw new CliError(
+      `No repository at ${tildify(startDir)}: no .git there or in a folder above it (the home directory and / never count). Run this in your repository, or add --global to change ${tildify(defaultGlobalConfigPath())}.`,
+    );
   }
   return rootDir;
 }
@@ -164,7 +199,7 @@ function summaryLines(
         : `${seconds}s`;
   const snapshot = session.getSnapshot();
   const lines = [
-    `${palette.accent('strayps')} stopped after ${duration} — ${sanitize(tildify(session.rootDir))}`,
+    `${palette.accent('strayps')} stopped after ${duration} — ${session.rootDir === null ? 'no current repository' : sanitize(tildify(session.rootDir))}`,
     `  ${n('process-alert')} process alerts · ${n('process-killed')} processes terminated`,
   ];
   // The last alert may still say "Paused": without this line a person may think they are still held
@@ -187,18 +222,18 @@ function summaryLines(
 }
 
 async function runWatch(dir: string, options: WatchOptions): Promise<void> {
-  const rootDir = resolveTargetDir(dir);
+  const { startDir, rootDir } = resolveContext(dir);
   const requestedPort = parsePort(options.port);
   const demo = Boolean(options.demo);
   const startedAt = Date.now();
 
-  // The demo never writes, not even the config file
+  // The demo never writes, not even a settings file
   const configManager = new ConfigManager(rootDir, undefined, { readOnly: demo });
   const cfg = configManager.getConfig();
-  // The demo looks at no file but .strayps.json, not even to see whether one is there
-  const legacyNotice = demo ? null : legacyConfigNotice(rootDir);
+  // The demo looks at no file but the settings files, not even to see whether one is there
+  const legacyNotice = demo || rootDir === null ? null : legacyConfigNotice(rootDir);
 
-  let demoProcesses = demo ? createDemoProcesses(rootDir) : [];
+  let demoProcesses = demo ? createDemoProcesses(rootDir ?? startDir) : [];
   // The demo's processes age like real ones, on the monitor's clock: with a fixed age, a held
   // process looked like a new one under the same PID after two seconds, pause forgot it, and
   // resume said "Nothing is paused"
@@ -240,7 +275,16 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
   });
 
   const session = new MonitorSession({ rootDir, configManager, processMonitor });
-  session.addEvent({ type: 'monitor-started', message: `Watching the agent and MCP processes of this machine; current repository ${tildify(rootDir)}`, severity: 'info' });
+  const subdirectory = rootDir === null ? '' : path.relative(rootDir, realPathOf(startDir));
+  session.addEvent({
+    type: 'monitor-started',
+    message:
+      rootDir === null
+        ? // The notice first: a log line is cut at the width of the terminal
+          `${NO_REPOSITORY_NOTICE} ${NO_REPOSITORY_HINT} Watching the agent and MCP processes of this machine.`
+        : `Watching the agent and MCP processes of this machine; current repository ${tildify(rootDir)}${subdirectory ? ` (started in its subdirectory ${subdirectory})` : ''}`,
+    severity: 'info',
+  });
   processMonitor.start();
   // Edits to .strayps.json apply while strayps runs
   session.watchConfigFile();
@@ -333,8 +377,9 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
       truecolor: supportsTruecolor(),
       onExit: (reason) => void shutdown(reason),
     });
-    for (const warning of configManager.getWarnings()) {
-      session.addEvent({ type: 'config-reload', message: `${CONFIG_FILENAME}: ${warning}`, severity: 'warn' });
+    // Each line names its file: .strayps.json or the global one
+    for (const line of configManager.getWarningLines()) {
+      session.addEvent({ type: 'config-reload', message: line, severity: 'warn' });
     }
     if (legacyNotice) session.addEvent({ type: 'config-reload', message: legacyNotice, severity: 'info' });
     ui.start();
@@ -348,15 +393,22 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
 
   out('');
   out(`${palette.accent(`strayps v${getVersion()}`)} — agent and MCP processes, and what they leave behind${demo ? palette.warn('  [DEMO: simulated, nothing is touched]') : ''}`);
-  out(`  Repo:        ${sanitize(rootDir)}`);
+  if (rootDir === null) {
+    out(palette.warn(`  Repo:        none. ${NO_REPOSITORY_NOTICE}`));
+    out(palette.warn(`               ${NO_REPOSITORY_HINT}`));
+  } else {
+    out(`  Repo:        ${sanitize(rootDir)}`);
+    if (subdirectory) out(palette.dim(`               started in its subdirectory ${sanitize(subdirectory)}`));
+  }
   out(`  Dashboard:   ${running ? running.url : 'off (--no-dashboard)'}`);
-  out(`  Limits:      stale after ${cfg.limits.staleSessionHours}h idle in another repository, frozen after ${cfg.limits.mcpSilenceTimeoutSec}s as an orphan`);
+  // Without a repository every session is "another" one: the limit applies to all of them
+  out(`  Limits:      stale after ${cfg.limits.staleSessionHours}h idle${rootDir === null ? '' : ' in another repository'}, frozen after ${cfg.limits.mcpSilenceTimeoutSec}s as an orphan`);
   if (requestedPort === undefined && running && running.port !== DEFAULT_PORT) {
     out(palette.warn(`  Note:        port ${DEFAULT_PORT} was taken, using ${running.port}`));
   }
-  for (const warning of configManager.getWarnings()) {
-    // Warnings quote keys and values from the file, which the watched agent can write
-    out(palette.warn(`  Config:      ${CONFIG_FILENAME}: ${sanitize(warning)}`));
+  for (const line of configManager.getWarningLines()) {
+    // Warnings quote keys and values from the files, which the watched agent can write
+    out(palette.warn(`  Config:      ${sanitize(line)}`));
   }
   if (legacyNotice) out(`  Config:      ${legacyNotice}`);
   if (wantsTui && !foreground) {
@@ -379,7 +431,7 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
 }
 
 async function runStatus(dir: string): Promise<void> {
-  const rootDir = resolveTargetDir(dir);
+  const { rootDir } = resolveContext(dir);
   const configManager = new ConfigManager(rootDir, undefined, { readOnly: true });
   const { limits, agents } = configManager.getConfig();
   const processMonitor = new ProcessMonitor({
@@ -413,18 +465,33 @@ function effectiveValue(manager: ConfigManager, key: ConfigKey): string {
 }
 
 function runConfigShow(dir: string): void {
-  const rootDir = resolveTargetDir(dir);
+  const { startDir, rootDir } = resolveContext(dir);
   const manager = new ConfigManager(rootDir, undefined, { readOnly: true });
+  const globalPath = sanitize(tildify(manager.globalConfigPath ?? defaultGlobalConfigPath()));
   const palette = createPalette(shouldUseColor(process.stdout), supportsTruecolor());
   const sources = manager.getSources();
+  const hasRepoFile = manager.hasConfigFile();
+  const hasGlobalFile = manager.hasGlobalConfigFile();
   const lines: string[] = [
     '',
-    `${palette.accent('strayps config')} — ${sanitize(tildify(rootDir))}`,
-    manager.hasConfigFile()
-      ? `  ${CONFIG_FILENAME} found; values marked (file) come from it, all others are built-in defaults.`
-      : `  No ${CONFIG_FILENAME} here; every value is a built-in default.`,
+    rootDir === null
+      ? `${palette.accent('strayps config')} — no current repository (${sanitize(tildify(startDir))} is not inside one)`
+      : `${palette.accent('strayps config')} — ${sanitize(tildify(rootDir))}`,
   ];
-  const legacy = legacyConfigNotice(rootDir);
+  if (rootDir !== null) {
+    lines.push(
+      hasRepoFile
+        ? `  ${CONFIG_FILENAME} found; values marked (repo) come from it.`
+        : `  No ${CONFIG_FILENAME} in this repository.`,
+    );
+  }
+  lines.push(
+    hasGlobalFile
+      ? `  Global settings ${globalPath} found; values marked (global) come from it${rootDir === null ? '' : ' where the repository file does not set them'}.`
+      : `  No global settings file (${globalPath}).`,
+    hasRepoFile || hasGlobalFile ? '  All other values are built-in defaults.' : '  Every value is a built-in default.',
+  );
+  const legacy = rootDir === null ? null : legacyConfigNotice(rootDir);
   if (legacy) lines.push(palette.warn(`  ${legacy}`));
   lines.push('');
   for (const key of CONFIG_KEYS) {
@@ -433,16 +500,20 @@ function runConfigShow(dir: string): void {
     lines.push(`  ${palette.strong(key)} = ${palette.accent(sanitize(effectiveValue(manager, key)))}  ${sourceLabel}`);
     lines.push(`      ${palette.dim(CONFIG_KEY_INFO[key])}`);
   }
-  const warnings = manager.getWarnings();
+  const warnings = manager.getWarningLines();
   if (warnings.length > 0) {
-    lines.push('', palette.warn(`  Problems in ${CONFIG_FILENAME}:`));
+    lines.push('', palette.warn('  Problems in the settings files:'));
     for (const warning of warnings) lines.push(palette.warn(`    - ${sanitize(warning)}`));
   }
+  const scope = rootDir === null ? ' --global' : '';
   lines.push(
     '',
-    `  Change a value:    strayps config set staleSessionHours 12`,
-    `  Back to default:   strayps config unset staleSessionHours`,
-    `  Edits to the file, by hand or with these commands, apply to a running strayps within a second.`,
+    `  Change a value:    strayps config set${scope} staleSessionHours 12`,
+    `  Back to default:   strayps config unset${scope} staleSessionHours`,
+    rootDir === null
+      ? `  Outside a repository only the global file applies; in a repository, its ${CONFIG_FILENAME} wins value by value.`
+      : `  For every repository at once: strayps config set --global staleSessionHours 12`,
+    `  Edits to the files, by hand or with these commands, apply to a running strayps within a second.`,
     '',
   );
   process.stdout.write(`${lines.join('\n')}\n`);
@@ -456,53 +527,84 @@ function requireConfigKey(input: string): ConfigKey {
   return key;
 }
 
-function writeOrFail(rootDir: string, key: ConfigKey, value: number | string[] | undefined) {
+/** The file a `config set`, `config unset` or `init` writes: the global one, or the repository's. */
+interface SettingsTarget {
+  filePath: string;
+  /** The repository, or null for the global file. */
+  rootDir: string | null;
+}
+
+function settingsTarget(dir: string, global: boolean | undefined): SettingsTarget {
+  if (global) return { filePath: defaultGlobalConfigPath(), rootDir: null };
+  const rootDir = requireRepository(dir);
+  return { filePath: path.join(rootDir, CONFIG_FILENAME), rootDir };
+}
+
+/** The settings as they are after a write, read the way watch reads them for that target. */
+function managerFor(target: SettingsTarget): ConfigManager {
+  return new ConfigManager(target.rootDir, undefined, { readOnly: true });
+}
+
+function writeOrFail(target: SettingsTarget, key: ConfigKey, value: number | string[] | undefined) {
   try {
-    return writeConfigValue(rootDir, key, value);
+    // The global file's folder is strayps's own: created when missing, refused when it is a link
+    return writeConfigValueAt(target.filePath, key, value, { ownFolder: target.rootDir === null });
   } catch (err) {
     throw new CliError(err instanceof Error ? err.message : String(err));
   }
 }
 
-function reportConfigProblems(rootDir: string): void {
-  const warnings = new ConfigManager(rootDir, undefined, { readOnly: true }).getWarnings();
+function reportConfigProblems(target: SettingsTarget): void {
+  const manager = managerFor(target);
+  const warnings = target.rootDir === null ? manager.getGlobalWarnings() : manager.getWarnings();
   for (const warning of warnings) {
     process.stdout.write(`  Note: ${sanitize(warning)}\n`);
   }
 }
 
-function runConfigSet(rawKey: string, rawValue: string, dir: string): void {
-  const rootDir = resolveTargetDir(dir);
+function runConfigSet(rawKey: string, rawValue: string, dir: string, global?: boolean): void {
+  const target = settingsTarget(dir, global);
   const key = requireConfigKey(rawKey);
   const parsed = parseConfigValue(key, rawValue);
   if (!parsed.ok) {
     throw new CliError(parsed.error);
   }
-  const result = writeOrFail(rootDir, key, parsed.value);
+  const result = writeOrFail(target, key, parsed.value);
   const was = result.previous !== undefined ? ` (was ${displayValue(result.previous)})` : '';
   process.stdout.write(
     `${result.created ? 'Created' : 'Updated'} ${sanitize(tildify(result.filePath))}: ${key} = ${displayValue(parsed.value)}${was}\n`,
   );
-  reportConfigProblems(rootDir);
+  reportConfigProblems(target);
   process.stdout.write('A running strayps picks this up within a second.\n');
 }
 
-function runConfigUnset(rawKey: string, dir: string): void {
-  const rootDir = resolveTargetDir(dir);
+function runConfigUnset(rawKey: string, dir: string, global?: boolean): void {
+  const target = settingsTarget(dir, global);
   const key = requireConfigKey(rawKey);
-  const result = writeOrFail(rootDir, key, undefined);
-  const fallback = sanitize(effectiveValue(new ConfigManager(rootDir, undefined, { readOnly: true }), key));
+  const result = writeOrFail(target, key, undefined);
+  const after = managerFor(target);
+  const fallback = sanitize(effectiveValue(after, key));
+  // In a repository, the global file can still set the value the repository file no longer does
+  const what = after.getSources()[key] === 'global' ? 'value from the global file' : 'default';
+  const fileName = target.rootDir === null ? sanitize(tildify(target.filePath)) : CONFIG_FILENAME;
+  const elsewhere = target.rootDir === null ? `, except in a repository whose ${CONFIG_FILENAME} sets it` : '';
   if (!result.changed) {
-    process.stdout.write(`${key} is not set in ${CONFIG_FILENAME}; the default (${fallback}) already applies.\n`);
+    process.stdout.write(`${key} is not set in ${fileName}; the ${what} (${fallback}) already applies${elsewhere}.\n`);
     return;
   }
-  process.stdout.write(`Removed ${key} from ${sanitize(tildify(result.filePath))}; the default (${fallback}) applies now.\n`);
-  reportConfigProblems(rootDir);
+  process.stdout.write(`Removed ${key} from ${sanitize(tildify(result.filePath))}; the ${what} (${fallback}) applies now${elsewhere}.\n`);
+  reportConfigProblems(target);
 }
 
-function runInit(dir: string, options: { force?: boolean }): void {
-  const rootDir = resolveTargetDir(dir);
-  const target = path.join(rootDir, CONFIG_FILENAME);
+function runInit(dir: string, options: { force?: boolean; global?: boolean }): void {
+  const { filePath: target, rootDir } = settingsTarget(dir, options.global);
+  const ownFolder = rootDir === null;
+  // Before anything is looked at or removed: through a linked folder, --force deleted a file of
+  // whatever the link points to (safety review, 29.11.2026)
+  const folder = ownFolder ? ownFolderProblem(target) : null;
+  if (folder) {
+    throw new CliError(`${path.dirname(target)} is not usable: ${folder}; strayps writes only into a folder of its own there. Nothing was changed.`);
+  }
   // lstat, not exists: a link to nowhere "did not exist", and --force left it in place for the
   // write to refuse with a stack trace (external audit, 21.11.2026)
   let present = true;
@@ -518,14 +620,18 @@ function runInit(dir: string, options: { force?: boolean }): void {
   try {
     // A link is removed, never what it points to; a directory is refused
     if (present) fs.rmSync(target);
-    writtenPath = new ConfigManager(rootDir).saveConfig();
+    // The defaults, never the values of the global file: copied into a repository, they would
+    // hide later changes to the global file
+    writtenPath = writeDefaultConfig(target, { ownFolder });
   } catch (err) {
     throw new CliError(`Could not write ${target}: ${err instanceof Error ? err.message : String(err)}`);
   }
   process.stdout.write(`Created ${sanitize(writtenPath)} with the default settings.\n`);
-  const legacy = legacyConfigNotice(rootDir);
+  const legacy = rootDir === null ? null : legacyConfigNotice(rootDir);
   if (legacy) process.stdout.write(`${legacy}\n`);
 }
+
+const GLOBAL_FILE_HELP = '$XDG_CONFIG_HOME/strayps/config.json, else ~/.config/strayps/config.json';
 
 export function createCliProgram(): Command {
   const program = new Command();
@@ -538,7 +644,7 @@ export function createCliProgram(): Command {
   program
     .command('watch', { isDefault: true })
     .description('Show the agent and MCP processes of this machine live, and end the ones left behind')
-    .argument('[dir]', 'Current repository (its agents are the ones pause holds)', '.')
+    .argument('[dir]', 'Where to start: the repository it is in becomes the current one (its agents are what pause holds); outside every repository, no session is protected and pause is off', '.')
     .option('-p, --port <port>', `Port for the local web dashboard (default: ${DEFAULT_PORT}, next free port if taken)`)
     .option('--no-tui', 'Plain log output instead of the full-screen terminal view')
     .option('--no-dashboard', 'Do not start the local web dashboard')
@@ -549,40 +655,45 @@ export function createCliProgram(): Command {
   program
     .command('status')
     .description('Print a one-time table of active, standby, and stale agent/MCP processes')
-    .argument('[dir]', 'Target repository directory', '.')
+    .argument('[dir]', 'Directory whose repository counts as the current one', '.')
     .action((dir: string) => runStatus(dir));
 
   program
     .command('init')
-    .description('Create a default .strayps.json configuration file in the target repository')
-    .argument('[dir]', 'Target repository directory', '.')
-    .option('-f, --force', 'Replace an existing .strayps.json')
-    .action((dir: string, options: { force?: boolean }) => runInit(dir, options));
+    .description('Create a .strayps.json with the default settings at the root of the repository (or the global file)')
+    .argument('[dir]', 'A directory in the repository', '.')
+    .option('-f, --force', 'Replace an existing file')
+    .option('--global', `Create the global settings file instead (${GLOBAL_FILE_HELP})`)
+    .action((dir: string, options: { force?: boolean; global?: boolean }) => runInit(dir, options));
 
   const config = program
     .command('config')
-    .description('Show or change the settings in .strayps.json');
+    .description("Show or change the settings: the repository's .strayps.json, or the global file");
 
   config
     .command('show', { isDefault: true })
     .description('Show every setting, its value, where it comes from and what it does')
-    .argument('[dir]', 'Target repository directory', '.')
+    .argument('[dir]', 'A directory in the repository whose settings to show', '.')
     .action((dir: string) => runConfigShow(dir));
 
   config
     .command('set')
-    .description('Set one value in .strayps.json (the file is created if missing)')
+    .description("Set one value in the repository's .strayps.json (the file is created if missing)")
     .argument('<key>', 'Setting, e.g. limits.staleSessionHours, staleSessionHours or agents')
     .argument('<value>', 'New value; agents takes program names separated by commas')
-    .option('-C, --dir <dir>', 'Target repository directory', '.')
-    .action((key: string, value: string, options: { dir: string }) => runConfigSet(key, value, options.dir));
+    .option('-C, --dir <dir>', 'A directory in the repository', '.')
+    .option('--global', `Set it in the global settings file instead (${GLOBAL_FILE_HELP})`)
+    .action((key: string, value: string, options: { dir: string; global?: boolean }) =>
+      runConfigSet(key, value, options.dir, options.global),
+    );
 
   config
     .command('unset')
-    .description('Remove one value from .strayps.json, so the built-in default applies')
+    .description('Remove one value from the file, so the global value or the built-in default applies')
     .argument('<key>', 'Setting, e.g. limits.staleSessionHours')
-    .option('-C, --dir <dir>', 'Target repository directory', '.')
-    .action((key: string, options: { dir: string }) => runConfigUnset(key, options.dir));
+    .option('-C, --dir <dir>', 'A directory in the repository', '.')
+    .option('--global', `Remove it from the global settings file instead (${GLOBAL_FILE_HELP})`)
+    .action((key: string, options: { dir: string; global?: boolean }) => runConfigUnset(key, options.dir, options.global));
 
   return program;
 }

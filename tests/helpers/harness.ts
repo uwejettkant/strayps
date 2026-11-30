@@ -16,6 +16,16 @@ export function makeTmpDir(prefix = 'strayps-test-'): string {
   return dir;
 }
 
+/**
+ * A fresh temp directory that strayps takes for a repository: it has a `.git` (strayps only checks
+ * that one is there). Started outside a repository, strayps protects no session and pause is off.
+ */
+export function makeRepoDir(prefix = 'strayps-repo-'): string {
+  const dir = makeTmpDir(prefix);
+  fs.mkdirSync(path.join(dir, '.git'));
+  return dir;
+}
+
 export function cleanupTmpDirs(): void {
   for (const dir of created.splice(0, created.length)) {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -73,6 +83,12 @@ export interface HarnessOptions {
   config?: ConfigOverrides;
   procs?: RawProcessInfo[];
   killGraceMs?: number;
+  /** No current repository: strayps started outside one (machine-wide mode). */
+  noRepository?: boolean;
+  /** PID of the strayps process in the fake table (default: one that is not in it). */
+  selfPid?: number;
+  /** The global settings file (default: one of its own, not created). */
+  globalConfigPath?: string;
 }
 
 /**
@@ -83,14 +99,17 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   const dir = options.dir ?? makeTmpDir();
   if (options.files) writeFiles(dir, options.files);
 
-  const configManager = new ConfigManager(dir, options.config);
+  const rootDir = options.noRepository ? null : dir;
+  // A global file of its own: one test's file must not leak into the next
+  const globalConfigPath = options.globalConfigPath ?? path.join(makeTmpDir('strayps-xdg-'), 'strayps', 'config.json');
+  const configManager = new ConfigManager(rootDir, options.config, { globalConfigPath });
   const kills: Harness['kills'] = [];
   const procs: RawProcessInfo[] = [...(options.procs ?? [])];
   const stubborn = new Set<number>();
 
   const monitor = new ProcessMonitor({
-    rootDir: dir,
-    selfPid: 999_999,
+    rootDir,
+    selfPid: options.selfPid ?? 999_999,
     // front-end tests need a STALE row at once; the window itself is tested in process-classification
     staleQuietSec: 0,
     killGraceMs: options.killGraceMs ?? 3000,
@@ -114,7 +133,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
       new Map(procs.filter((p) => pids.includes(p.pid) && p.rssKb !== undefined).map((p) => [p.pid, p.rssKb! * 1024])),
   });
 
-  const session = new MonitorSession({ rootDir: dir, configManager, processMonitor: monitor });
+  const session = new MonitorSession({ rootDir, configManager, processMonitor: monitor });
   return { dir, configManager, monitor, session, kills, procs, stubborn };
 }
 

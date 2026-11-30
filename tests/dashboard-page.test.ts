@@ -17,6 +17,8 @@ interface FakeElement {
   content: string;
   listeners: Record<string, Array<(event: unknown) => unknown>>;
   attributes: Record<string, string>;
+  /** Set by the script; a stand-in element starts without it (undefined), like a missing attribute. */
+  hidden?: boolean;
 }
 
 /**
@@ -262,6 +264,21 @@ describe('dashboard page', () => {
     expect(limit.innerHTML).toBe('');
   });
 
+  it('says that there is no current repository, and shows the notice only then', () => {
+    // The notice is part of the page, not generated: the script only shows or hides it
+    expect(html).toMatch(
+      /<p id="repo-note"[^>]*\shidden>\s*No current repository: no session is protected and pause is off\.\s*Start strayps in the repository you work in, or use/,
+    );
+    const { api, getElementById } = loadDashboard();
+    api.renderStatus(stateWith({ rootDir: null }));
+    expect(getElementById('repo-note').hidden).toBe(false);
+    expect(getElementById('repo-path').textContent).toBe('');
+
+    api.renderStatus(stateWith());
+    expect(getElementById('repo-note').hidden).toBe(true);
+    expect(getElementById('repo-path').textContent).toBe('/work/repo');
+  });
+
   it('renders what its event stream sends, and never runs a message as code', () => {
     const { api, context, getElementById, streams } = loadDashboard();
     expect(streams.map((s) => s.url)).toEqual(['/api/events']);
@@ -322,6 +339,30 @@ describe('dashboard page', () => {
     expect(row(6)).toContain('AGENT TREE');
     expect(markup).not.toMatch(/safe to kill|kill stale/i);
     expect(getElementById('metric-silence-limit').textContent).not.toMatch(/safe to kill|reclaimable/i);
+  });
+
+  it('says nothing about where a process runs without a current repository, but still marks what is detached', () => {
+    // ELSEWHERE means "not in the current repository"; without one it would say nothing true
+    const { api, getElementById } = loadDashboard();
+    const proc = { status: 'ACTIVE', category: 'agent', cmd: 'claude', memoryMb: 1, cpu: 1, inWatchedRepo: false };
+    const processes = [
+      { ...proc, pid: 1 },
+      { ...proc, pid: 2, host: 'detached', category: 'mcp' },
+    ];
+    api.renderStatus(stateWith({ rootDir: null, processes }));
+    const markup = getElementById('process-list').innerHTML;
+    expect(markup).not.toContain('ELSEWHERE');
+    expect(markup.match(/DETACHED/g)).toHaveLength(1);
+    // every session is judged by the same rules then, not only those in another repository
+    expect(getElementById('metric-silence-limit').textContent).toBe(
+      'frozen: orphaned and quiet for 45s · stale: older than 6h and idle for 10m',
+    );
+
+    api.renderStatus(stateWith({ processes }));
+    expect(getElementById('process-list').innerHTML.match(/ELSEWHERE/g)).toHaveLength(1);
+    expect(getElementById('metric-silence-limit').textContent).toBe(
+      'frozen: orphaned and quiet for 45s · stale: other repo, older than 6h and idle for 10m',
+    );
   });
 
   it('counts agent sessions, MCP servers and what is left behind, with their memory', () => {

@@ -95,6 +95,41 @@ describe('command parsing', () => {
   });
 });
 
+// One line that fits 80 columns: the full-screen view shows a command's answer in one line, and the
+// hint at the end was cut off at 112 (scenario pass, 29.11.2026)
+const NO_REPOSITORY_PAUSE = 'pause holds nothing without a current repository: use strayps watch <dir>.';
+const STARTED_STRAYPS_500 =
+  'PID 500 started this strayps, so strayps does not end it. Run strayps from a terminal of its own to end it.';
+
+/** strayps started outside every repository, with an agent at work somewhere. */
+async function noRepositoryHarness(): Promise<Harness> {
+  const h = createHarness({
+    noRepository: true,
+    procs: [
+      { pid: 100, name: 'claude', cmd: 'claude', cpu: 4, rssKb: 220_000, etime: '12:31' },
+      { pid: 101, ppid: 100, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', rssKb: 40_000, etime: '12:30' },
+    ],
+  });
+  h.procs[0].cwd = h.dir;
+  await h.monitor.scan();
+  return h;
+}
+
+/** strayps started by agent 500 (through a shell), next to another session. */
+async function underAgentHarness(): Promise<Harness> {
+  const h = createHarness({
+    selfPid: 520,
+    procs: [
+      { pid: 500, name: 'claude', cmd: 'claude', cwd: OTHER, rssKb: 150_000, etime: '02:00:00' },
+      { pid: 515, ppid: 500, name: 'zsh', cmd: 'zsh -c strayps', etime: '00:10' },
+      { pid: 520, ppid: 515, name: 'node', cmd: 'node /x/strayps/dist/cli.js', etime: '00:10' },
+      { pid: 600, name: 'claude', cmd: 'claude', cwd: OTHER, rssKb: 120_000, etime: '02:00:00' },
+    ],
+  });
+  await h.monitor.scan();
+  return h;
+}
+
 describe('running commands against a session', () => {
   it('asks before every destructive command and does nothing until the answer is yes', async () => {
     const h = await busyHarness();
@@ -299,6 +334,22 @@ describe('running commands against a session', () => {
     expect(h.kills).toEqual([]);
   });
 
+  it('says without asking that pause needs a current repository, and holds nothing', async () => {
+    const h = await noRepositoryHarness();
+    const pause = runCommand(h.session, parseCommand('pause'));
+    expect(pause).toEqual({ message: NO_REPOSITORY_PAUSE, level: 'warn' });
+    expect(h.kills).toEqual([]);
+  });
+
+  it('refuses without asking to end an agent that strayps runs under', async () => {
+    const h = await underAgentHarness();
+    const kill = runCommand(h.session, parseCommand('kill 500'));
+    expect(kill).toEqual({ message: STARTED_STRAYPS_500, level: 'error' });
+    // another session still asks first
+    expect(runCommand(h.session, parseCommand('kill 600')).confirm?.prompt).toContain('PID 600');
+    expect(h.kills).toEqual([]);
+  });
+
   it('says so when there is no agent to pause or nothing to resume', async () => {
     const h = createHarness();
     const pause = runCommand(h.session, parseCommand('pause'));
@@ -451,6 +502,47 @@ describe('full-screen frame', () => {
     expect(screen).toContain('10:31:02');
     // oldest event first, like a log
     expect(screen.indexOf('first entry')).toBeLessThan(screen.indexOf('second entry'));
+  });
+
+  it('says in the header and in the status report that there is no current repository, and marks no row as this repo', async () => {
+    const h = await noRepositoryHarness();
+    const frame = renderFrame(viewFor(h));
+    const screen = frame.lines.join('\n');
+    expect(frame.lines[0]).toContain('watching this machine');
+    expect(frame.lines[1]).toContain('No current repository: no session is protected and pause is off');
+    expect(screen).not.toContain('THIS REPO');
+    expect(screen).toMatch(/100\s+ACTIVE\s+—\s/);
+    // on 80 columns the notice gives way before the dashboard address does
+    const narrow = renderFrame(viewFor(h, { cols: 80 }));
+    expect(narrow.lines[1]).toContain('dashboard http://localhost:4321');
+    expect(narrow.lines[1]).toContain('No current repository');
+
+    const report = formatStatusReport(h.session.getSnapshot(), createPalette(false));
+    expect(report[0]).toBe('  Repo:        none. No current repository: no session is protected and pause is off.');
+    expect(report[1]).toBe('               Start strayps in the repository you work in, or use strayps watch <dir>.');
+    expect(report.join('\n')).not.toContain('THIS REPO');
+  });
+
+  it('says nothing about where a process runs without a current repository (—, not ELSEWHERE), but still marks what is detached', async () => {
+    // ELSEWHERE means "not in the current repository"; without one it would say nothing true
+    const h = createHarness({
+      noRepository: true,
+      procs: [
+        { pid: 100, name: 'claude', cmd: 'claude', cpu: 4, rssKb: 220_000, etime: '12:31' },
+        { pid: 200, ppid: 1, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', rssKb: 40_000, etime: '12:30' },
+      ],
+    });
+    h.procs[0].cwd = h.dir;
+    await h.monitor.scan();
+
+    const screen = renderFrame(viewFor(h)).lines.join('\n');
+    const report = formatStatusReport(h.session.getSnapshot(), createPalette(false)).join('\n');
+    for (const text of [screen, report]) {
+      expect(text).toMatch(/100\s+ACTIVE\s+—\s+\d/);
+      expect(text).toMatch(/200\s+\w+\s+DETACHED\s/);
+      expect(text).not.toContain('ELSEWHERE');
+      expect(text).not.toContain('THIS REPO');
+    }
   });
 
   it('marks memory that is only RSS with a tilde, in rows and in every sum it is part of', async () => {
@@ -774,6 +866,25 @@ describe('interactive terminal view', () => {
     ui.stop();
   });
 
+  it('says that pause needs a current repository, and refuses to end the agent strayps runs under, without a question', async () => {
+    const { tty, ui, type, h } = await startUi(await noRepositoryHarness());
+    type('pause\r');
+    expect(tty.screen).toContain(NO_REPOSITORY_PAUSE);
+    expect(NO_REPOSITORY_PAUSE.length + 1).toBeLessThanOrEqual(80);
+    expect(tty.screen).not.toContain('[y/N]');
+    type('y');
+    expect(h.kills).toEqual([]);
+    ui.stop();
+
+    const under = await startUi(await underAgentHarness());
+    under.type('kill 500\r');
+    expect(under.tty.screen).toContain('PID 500 started this strayps, so strayps does not end it.');
+    expect(under.tty.screen).not.toContain('[y/N]');
+    under.type('y');
+    expect(under.h.kills).toEqual([]);
+    under.ui.stop();
+  });
+
   it('says that pause holds, not ends, in the question and when it refuses yes', async () => {
     // The question for pause said "ENDS WHEN YOU ANSWER y" and "Nothing was ended" (external audit, 21.11.2026)
     const procs = [{ pid: 100, name: 'claude', cmd: 'claude', etime: '01:00:00' }];
@@ -927,6 +1038,24 @@ describe('plain output', () => {
     const asked = lines.findIndex((line) => line.includes('End PID 300 and the 1 process it started'));
     expect(lines.slice(asked - 2, asked)).toEqual(['  PID 300  agent  claude  /work/other-repo  125 MB', '  PID 301  mcp  mcp-server-git  39 MB']);
     expect(h.kills).toEqual([]);
+  });
+
+  it('says that pause needs a current repository, and refuses to end the agent strayps runs under, without a question', async () => {
+    const h = await noRepositoryHarness();
+    const { lines, send } = startPlain(h);
+    await send('pause\n');
+    await send('yes\n');
+    expect(lines.join('\n')).toContain(NO_REPOSITORY_PAUSE);
+    expect(lines.join('\n')).not.toContain('Type "yes"');
+    expect(h.kills).toEqual([]);
+
+    const under = await underAgentHarness();
+    const plain = startPlain(under);
+    await plain.send('kill 500\n');
+    await plain.send('yes\n');
+    expect(plain.lines.join('\n')).toContain(STARTED_STRAYPS_500);
+    expect(plain.lines.join('\n')).not.toContain('Type "yes"');
+    expect(under.kills).toEqual([]);
   });
 
   it('accepts commands line by line and stops on exit', async () => {

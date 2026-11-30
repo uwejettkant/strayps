@@ -1,6 +1,6 @@
 import os from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { StatusSnapshot } from '../src/core/session.js';
+import { MonitorSession, type StatusSnapshot } from '../src/core/session.js';
 import { cleanupTmpDirs, commitAll, createHarness, exists, initGitRepo, read, writeFiles } from './helpers/harness.js';
 
 afterEach(() => {
@@ -422,6 +422,82 @@ describe('MonitorSession', () => {
     expect('killStale' in h.session).toBe(false);
     expect(h.session.getPauseTargets().map((p) => p.pid)).toEqual([100]);
     expect(h.kills).toEqual([]);
+  });
+
+  it('never ends an agent that strayps runs under, directly or further up; what it started can still be ended one by one', async () => {
+    // pause has never held these; kill ended them on a yes, and with them the session strayps
+    // runs in, e.g. when an agent ran strayps as a tool (maintainer decision, 29.11.2026)
+    const h = createHarness({
+      selfPid: 520,
+      procs: [
+        { pid: 400, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '03:00:00' },
+        { pid: 500, ppid: 400, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '02:00:00' },
+        { pid: 501, ppid: 500, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '02:00:00' },
+        { pid: 515, ppid: 500, name: 'zsh', cmd: 'zsh -c strayps', etime: '00:10' },
+        { pid: 520, ppid: 515, name: 'node', cmd: 'node /x/strayps/dist/cli.js', etime: '00:10' },
+        { pid: 600, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '02:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+    expect(h.session.getSnapshot().processes.map((p) => p.pid).sort()).toEqual([400, 500, 501, 600]);
+
+    for (const pid of [500, 400]) {
+      expect(h.session.getKillPlan(pid)?.startedStrayps, String(pid)).toBe(true);
+      const shown = h.session.getSnapshot().processes.find((p) => p.pid === pid)!;
+      const also = h.session.getKillPlan(pid)!.alsoEnds.map((p) => ({ pid: p.pid, firstSeenAt: p.firstSeenAt }));
+      expect(h.session.killProcess(pid, { firstSeenAt: shown.firstSeenAt, also })).toEqual({
+        ok: false,
+        pid,
+        error: `PID ${pid} started this strayps, so strayps does not end it. Run strayps from a terminal of its own to end it.`,
+      });
+      // below the session: the monitor refuses it too
+      expect(h.monitor.killProcess(pid)).toBe(false);
+    }
+    expect(h.kills).toEqual([]);
+
+    // another session, and a process the agent started, can still be ended
+    expect(h.session.getKillPlan(600)?.startedStrayps).toBe(false);
+    expect(h.session.killProcess(501)).toEqual({ ok: true, pid: 501 });
+    expect(h.session.killProcess(600)).toEqual({ ok: true, pid: 600 });
+    expect(h.kills).toEqual([
+      { pid: 501, signal: 'SIGTERM' },
+      { pid: 600, signal: 'SIGTERM' },
+    ]);
+  });
+
+  it('without a current repository, pause holds nothing and says why, and the snapshot names no repository', async () => {
+    const h = createHarness({
+      noRepository: true,
+      procs: [
+        { pid: 100, name: 'claude', cmd: 'claude', cpu: 5, etime: '10:00' },
+        { pid: 101, ppid: 100, name: 'node', cmd: 'node some-mcp-server', cwd: '/', cpu: 0, etime: '10:00' },
+      ],
+    });
+    h.procs[0].cwd = h.dir;
+    await h.monitor.scan();
+
+    expect(h.session.getSnapshot().rootDir).toBeNull();
+    expect(h.session.hasRepository()).toBe(false);
+    expect(h.session.getPauseTargets()).toEqual([]);
+    expect(h.session.pause()).toEqual({ pids: [], noRepository: true });
+    expect(h.kills).toEqual([]);
+    expect(h.session.getSnapshot().events.filter((e) => e.type === 'process-paused')).toEqual([]);
+    // kill works as anywhere else, after its question in the front ends
+    expect(h.session.killProcess(101)).toEqual({ ok: true, pid: 101 });
+
+    // the session refuses on its own, whatever its monitor would offer
+    const withRepo = createHarness({ procs: [{ pid: 300, name: 'claude', cmd: 'claude', cpu: 5, etime: '10:00' }] });
+    withRepo.procs[0].cwd = withRepo.dir;
+    await withRepo.monitor.scan();
+    expect(withRepo.monitor.getPauseTargets().map((t) => t.pid)).toEqual([300]);
+    const machineWide = new MonitorSession({
+      rootDir: null,
+      configManager: withRepo.configManager,
+      processMonitor: withRepo.monitor,
+    });
+    expect(machineWide.getPauseTargets()).toEqual([]);
+    expect(machineWide.pause()).toEqual({ pids: [], noRepository: true });
+    expect(withRepo.kills).toEqual([]);
   });
 
   it('pause holds the agents of the current repository and logs it; resume continues them', async () => {

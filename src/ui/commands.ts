@@ -154,6 +154,13 @@ export function runCommand(session: MonitorSession, command: LeashCommand): Comm
         };
       }
       const proc = plan.target;
+      // Refused before the question: a yes would change nothing (the session refuses it too)
+      if (plan.startedStrayps) {
+        return {
+          message: `PID ${proc.pid} started this strayps, so strayps does not end it. Run strayps from a terminal of its own to end it.`,
+          level: 'error',
+        };
+      }
       const attached =
         proc.host && proc.host !== 'detached' ? ` It is attached to ${sanitize(proc.host)}.` : '';
       if (plan.alsoEnds.length > 0) {
@@ -212,6 +219,11 @@ export function runCommand(session: MonitorSession, command: LeashCommand): Comm
     }
 
     case 'pause': {
+      // Asked before anything else: "no agent of this repo" would suggest there is a repository.
+      // One line within 80 columns: the full-screen view cut the hint off a longer one
+      if (!session.hasRepository()) {
+        return { message: 'pause holds nothing without a current repository: use strayps watch <dir>.', level: 'warn' };
+      }
       const targets = session.getPauseTargets();
       if (targets.length === 0) {
         return { message: 'No agent of this repo is running, nothing to pause', level: 'info' };

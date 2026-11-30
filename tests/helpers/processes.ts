@@ -21,14 +21,15 @@ export function setup(
     processAge?: (pid: number) => number | undefined;
     processAges?: (pids: number[]) => Map<number, number>;
     processTree?: () => RawProcessInfo[] | undefined;
-    rootDir?: string;
+    /** null: no current repository (machine-wide mode). */
+    rootDir?: string | null;
   } = {},
 ): Setup {
   const kills: Setup['kills'] = [];
   const alive = new Set(procs.map((p) => p.pid));
   const table = [...procs];
   const monitor = new ProcessMonitor({
-    rootDir: options.rootDir ?? REPO,
+    rootDir: 'rootDir' in options ? options.rootDir : REPO,
     selfPid: options.selfPid ?? 999_999,
     killGraceMs: options.killGraceMs ?? 3000,
     processLister: async () => table.filter((p) => alive.has(p.pid)),
