@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { classifyStatus, STALE_QUIET_SEC } from './processes/classify.js';
-import { formatReadableCmd } from './processes/command-line.js';
+import { formatReadableCmd, redactSecrets } from './processes/command-line.js';
 import { homeDirectory, resolveProcessCwds } from './processes/cwd.js';
 import { MEMORY_READ_INTERVAL_MS, readFootprints } from './processes/memory.js';
 import { programNames } from './processes/program-names.js';
@@ -146,11 +146,17 @@ interface PauseExtra {
   agent: number;
 }
 
-/** What one scan knows beyond a single process, built once per scan. */
-interface ScanContext {
-  now: number;
-  /** Monotonic time when `ps` read the ages of this scan. */
+/** When this scan read the process table, on the monotonic clock. */
+interface ListTimes {
+  /** After `ps` answered: when it had read the ages at the latest. */
   listedAt: number;
+  /** Before `ps` was started: when it read the ages at the earliest. */
+  listStartedAt: number;
+}
+
+/** What one scan knows beyond a single process, built once per scan. */
+interface ScanContext extends ListTimes {
+  now: number;
   tree: ProcessTree;
   selfAncestors: Set<number>;
   candidateByPid: Map<number, Candidate>;
@@ -398,6 +404,8 @@ export class ProcessMonitor extends EventEmitter {
     // does not have yet: they must not be forgotten when the scan goes on (safety review, 22.11.2026)
     const holdsBeforeList = this.holdCount;
     const heldAfterList = (pid: number): boolean => (this.holdNumber.get(pid) ?? 0) > holdsBeforeList;
+    // ps samples the ages at some moment between these two; see `stillHeld`
+    const listStartedAt = this.monotonicNow();
     const rawList = await this.processLister();
     // Monotonic clock when ps had read the ages: Linux ps measures etime monotonically, so a wall
     // clock jump (NTP, VM sync) must never make a held process look replaced and stay stopped.
@@ -409,7 +417,7 @@ export class ProcessMonitor extends EventEmitter {
 
     const candidates = this.listedByOwnCommandLine(tree, selfAncestors);
     this.addMcpClients(tree, candidates);
-    this.addWhatAgentsStarted(tree, candidates, selfAncestors, listedAt, heldAfterList);
+    this.addWhatAgentsStarted(tree, candidates, selfAncestors, { listedAt, listStartedAt }, heldAfterList);
     const pids = candidates.list.map((c) => c.raw.pid);
 
     const cwdMap = await this.cwdResolver(pids);
@@ -432,6 +440,7 @@ export class ProcessMonitor extends EventEmitter {
     const scan: ScanContext = {
       now,
       listedAt,
+      listStartedAt,
       tree,
       selfAncestors,
       candidateByPid: candidates.byPid,
@@ -535,7 +544,7 @@ export class ProcessMonitor extends EventEmitter {
     tree: ProcessTree,
     candidates: Candidates,
     selfAncestors: Set<number>,
-    listedAt: number,
+    times: ListTimes,
     heldAfterList: (pid: number) => boolean,
   ): void {
     const agentAbove = (pid: number): boolean => {
@@ -553,7 +562,7 @@ export class ProcessMonitor extends EventEmitter {
       // A held process stays in view until it is continued or gone, wherever it is in the tree now:
       // a held browser whose MCP server was ended moved to PID 1, left the list and the set of held
       // processes, and stayed stopped for good (review, 20.11.2026)
-      if (this.stillHeld(raw, listedAt, heldAfterList(raw.pid))) {
+      if (this.stillHeld(raw, times, heldAfterList(raw.pid))) {
         const held: Candidate = { raw, category: this.tracked.get(raw.pid)?.category ?? 'child' };
         candidates.list.push(held);
         candidates.byPid.set(raw.pid, held);
@@ -651,7 +660,7 @@ export class ProcessMonitor extends EventEmitter {
           !selfAncestors.has(agentPid) &&
           !hostOnTheWay(tree, raw.pid, agentPid) &&
           !this.endingAbove(tree, raw.pid, agentPid)));
-    const paused = this.stillHeld(raw, listedAt, scan.heldAfterList(raw.pid));
+    const paused = this.stillHeld(raw, scan, scan.heldAfterList(raw.pid));
 
     const { status, reason } = classifyStatus(
       {
@@ -1074,7 +1083,7 @@ export class ProcessMonitor extends EventEmitter {
   }
 
   /** True when this PID is held and still names the process that was held. */
-  private stillHeld(raw: RawProcessInfo, listedAt: number, heldAfterList = false): boolean {
+  private stillHeld(raw: RawProcessInfo, { listedAt, listStartedAt }: ListTimes, heldAfterList = false): boolean {
     if (!this.paused.has(raw.pid)) return false;
     // held after this list was read: `raw` may be the process that had the PID before
     if (heldAfterList) return true;
@@ -1091,10 +1100,14 @@ export class ProcessMonitor extends EventEmitter {
         // SIGCONT, it stayed stopped for good (safety review H1, maintainer decision 06.12.2026).
         // One that started after the hold was never stopped by strayps and is left alone; within
         // the 2 s of etime rounding it is continued, since a stop left in place costs more than a
-        // SIGCONT to a running process
-        if (heldAt !== undefined && age + 2 >= Math.max(0, listedAt - heldAt) / 1000) {
-          this.processKiller(raw.pid, 'SIGCONT');
-          this.emit('held-pid-continued', { pid: raw.pid, name: raw.name });
+        // SIGCONT to a running process. Measured from before ps ran: ps read the age at some point
+        // after that, and a slow ps (a loaded machine, where ps also gave no ages) made the process
+        // look born after the hold and left it stopped (safety review of H1, 06.12.2026)
+        if (heldAt !== undefined && age + 2 >= Math.max(0, listStartedAt - heldAt) / 1000) {
+          // Logged only when sent; the name is argv[0] where ps gave no comm, chosen by the process
+          if (this.processKiller(raw.pid, 'SIGCONT')) {
+            this.emit('held-pid-continued', { pid: raw.pid, name: redactSecrets(raw.name) });
+          }
         }
         return false;
       }
