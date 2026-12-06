@@ -207,8 +207,10 @@ describe('strayps CLI', () => {
     expect(run.output()).not.toContain('Continued the');
   });
 
-  it('stops at once after a kill when the process is gone, with exit code 0', async () => {
-    // strayps waits out the SIGTERM grace period on exit, but only while a process is still there
+  it('stops at once after a kill in the demo, without a wait or SIGKILL, with exit code 0', async () => {
+    // strayps waits out the SIGTERM grace period on exit only while a process is still there; the
+    // demo's processes are gone at once, so this guards the exit path, not the wait (tested in
+    // process-kill and terminal-ui)
     const dir = makeRepoDir();
     const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
     await run.waitFor(READY);
