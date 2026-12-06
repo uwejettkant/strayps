@@ -174,6 +174,15 @@ export class MonitorSession extends EventEmitter {
       });
     });
 
+    // A program name only: the command line of a process nobody asked about can hold a token
+    this.listen(this.processMonitor, 'held-pid-continued', (info: { pid: number; name: string }) => {
+      this.addEvent({
+        type: 'process-resumed',
+        message: `Continued PID ${info.pid} (${info.name}): pause had stopped it, but by then the PID named another process than the one shown (its age could not be read before the hold)`,
+        severity: 'warn',
+      });
+    });
+
     this.listen(this.processMonitor, 'processes-paused', (pids: number[]) => {
       this.addEvent({
         type: 'process-paused',

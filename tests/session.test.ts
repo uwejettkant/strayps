@@ -513,6 +513,31 @@ describe('MonitorSession', () => {
     session.dispose();
   });
 
+  it('logs a process it continued because pause had stopped it under a PID that passed to it', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 100, name: 'claude', cmd: 'claude', cwd: '<repo>', cpu: 1, etime: '10:00' },
+        { pid: 105, ppid: 100, name: 'bash', cmd: 'bash -c make', cwd: '<repo>', etime: '10:00' },
+      ],
+    });
+    for (const p of h.procs) p.cwd = h.dir;
+    await h.monitor.scan();
+    const shown = h.session.getPauseTargets();
+    // 105 ended and another program got its PID before the answer; ps gave no age to check it
+    Object.assign(h.procs[1], { ppid: 1, name: 'cupsd', cmd: '/usr/sbin/cupsd --token=s3cr3t', etime: '00:01' });
+    expect(h.session.pause(shown).pids).toEqual([100, 105]);
+    await h.monitor.scan();
+    expect(h.kills.filter((k) => k.pid === 105).map((k) => k.signal)).toEqual(['SIGSTOP', 'SIGCONT']);
+    expect(h.session.getSnapshot().events[0]).toMatchObject({
+      type: 'process-resumed',
+      severity: 'warn',
+      message:
+        'Continued PID 105 (cupsd): pause had stopped it, but by then the PID named another process than the one shown (its age could not be read before the hold)',
+    });
+    h.session.resume();
+    h.session.dispose();
+  });
+
   it('logs that it sent no SIGKILL when the table could not be read at the end of the grace period', async () => {
     vi.useFakeTimers();
     const h = createHarness({ procs: [{ pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' }] });

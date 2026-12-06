@@ -190,6 +190,11 @@ export class ProcessMonitor extends EventEmitter {
   private paused: Set<number> = new Set();
   /** For each held PID: its age and the monotonic time when it was measured, to tell a reused PID. */
   private heldSince: Map<number, { elapsedSec: number; at: number }> = new Map();
+  /**
+   * Held PIDs whose age `ps` did not give right before SIGSTOP, with the monotonic time of the hold:
+   * the PID may have named another process by then (safety review H1, 06.12.2026).
+   */
+  private heldUnchecked: Map<number, number> = new Map();
   /** Counts every SIGSTOP; per held PID the count at its hold, to tell holds newer than a scan's list. */
   private holdCount = 0;
   private holdNumber: Map<number, number> = new Map();
@@ -1076,9 +1081,21 @@ export class ProcessMonitor extends EventEmitter {
     const since = this.heldSince.get(raw.pid);
     if (since && raw.etime !== undefined) {
       const expected = since.elapsedSec + Math.max(0, listedAt - since.at) / 1000;
-      if (parseElapsedTime(raw.etime).elapsedSec + 2 < expected) {
-        // The held process is gone and the PID names another one, which was never held
+      const age = parseElapsedTime(raw.etime).elapsedSec;
+      if (age + 2 < expected) {
+        // The held process is gone and the PID names another one
+        const heldAt = this.heldUnchecked.get(raw.pid);
         this.forgetHold(raw.pid);
+        // Held without an age check, the SIGSTOP went to whatever had the PID then. A process that
+        // already ran at the hold had the PID then, so it is the one stopped: forgotten without a
+        // SIGCONT, it stayed stopped for good (safety review H1, maintainer decision 06.12.2026).
+        // One that started after the hold was never stopped by strayps and is left alone; within
+        // the 2 s of etime rounding it is continued, since a stop left in place costs more than a
+        // SIGCONT to a running process
+        if (heldAt !== undefined && age + 2 >= Math.max(0, listedAt - heldAt) / 1000) {
+          this.processKiller(raw.pid, 'SIGCONT');
+          this.emit('held-pid-continued', { pid: raw.pid, name: raw.name });
+        }
         return false;
       }
     }
@@ -1139,7 +1156,7 @@ export class ProcessMonitor extends EventEmitter {
         gone.push(target.pid);
         continue;
       }
-      if (this.hold(target.pid, target.elapsedSec, at)) {
+      if (this.hold(target.pid, target.elapsedSec, at, ages.has(target.pid))) {
         held.push(target.pid);
         if (target.category === 'agent') heldAgents.add(target.pid);
       } else {
@@ -1191,8 +1208,9 @@ export class ProcessMonitor extends EventEmitter {
    * SIGSTOP for one process, remembered with its age at `at` (monotonic clock) to tell a reused PID
    * later. Never strayps, the processes that started it, or a process inside its SIGTERM grace period:
    * every SIGSTOP goes through here, so these refusals hold whatever offered the process.
+   * `ageChecked`: `ps` read the PID's age right before, and it fit `elapsedSec`.
    */
-  private hold(pid: number, elapsedSec: number | undefined, at: number): boolean {
+  private hold(pid: number, elapsedSec: number | undefined, at: number, ageChecked: boolean): boolean {
     // Without a current repository pause holds nothing: there is no session it could be meant for
     if (this.rootDir === null) return false;
     if (pid === this.selfPid || this.lastSelfAncestors.has(pid) || this.terminating.has(pid)) return false;
@@ -1202,6 +1220,8 @@ export class ProcessMonitor extends EventEmitter {
     this.holdNumber.set(pid, this.holdCount);
     if (elapsedSec !== undefined) this.heldSince.set(pid, { elapsedSec, at });
     else this.heldSince.delete(pid);
+    if (ageChecked) this.heldUnchecked.delete(pid);
+    else this.heldUnchecked.set(pid, this.monotonicNow());
     const listed = this.tracked.get(pid);
     if (listed) listed.paused = true;
     // Whatever ends strayps from now on (a crash, process.exit, an uncaught exception, the normal
@@ -1218,6 +1238,7 @@ export class ProcessMonitor extends EventEmitter {
   private forgetHold(pid: number): void {
     this.paused.delete(pid);
     this.heldSince.delete(pid);
+    this.heldUnchecked.delete(pid);
     this.holdNumber.delete(pid);
   }
 
@@ -1266,7 +1287,7 @@ export class ProcessMonitor extends EventEmitter {
       for (const raw of found) {
         const elapsedSec = raw.etime !== undefined ? parseElapsedTime(raw.etime).elapsedSec : undefined;
         if (this.youngerThanExpected(ages.get(raw.pid), elapsedSec, at)) continue;
-        if (this.hold(raw.pid, elapsedSec, at)) {
+        if (this.hold(raw.pid, elapsedSec, at, ages.has(raw.pid))) {
           alsoHeld.push(raw.pid);
           heldNow = true;
         } else {
