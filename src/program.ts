@@ -1,27 +1,19 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { Command } from 'commander';
 import {
-  CONFIG_FILENAME,
-  CONFIG_KEY_INFO,
-  CONFIG_KEYS,
-  type ConfigKey,
-  ConfigManager,
-  type ConfigLimits,
-  defaultGlobalConfigPath,
-  legacyConfigNotice,
-  parseConfigValue,
-  resolveConfigKey,
-  ownFolderProblem,
-  writeConfigValueAt,
-  writeDefaultConfig,
-} from './core/config.js';
+  type ConfigCommandDeps,
+  runConfigSet,
+  runConfigShow,
+  runConfigUnset,
+  runInit,
+} from './cli/config-commands.js';
+import { createDemoMonitorOptions } from './cli/demo.js';
+import { ConfigManager, defaultGlobalConfigPath, legacyConfigNotice } from './core/config.js';
 import type { ActivityEventType } from './core/events.js';
 import { ProcessMonitor } from './core/process-monitor.js';
-import { formatElapsedTime, parseElapsedTime, PS_BIN } from './core/processes/system.js';
-import type { RawProcessInfo } from './core/processes/types.js';
+import { PS_BIN } from './core/processes/system.js';
 import { findRepository, NO_REPOSITORY_HINT, NO_REPOSITORY_NOTICE } from './core/repository.js';
 import { MonitorSession, type StatusSnapshot } from './core/session.js';
 import { DEFAULT_PORT, listenDashboardServer, type RunningDashboardServer } from './server.js';
@@ -97,6 +89,14 @@ function requireRepository(dir: string): string {
   return rootDir;
 }
 
+const configCommandDeps: ConfigCommandDeps = {
+  resolveContext,
+  requireRepository,
+  fail: (message) => {
+    throw new CliError(message);
+  },
+};
+
 function parsePort(raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
   if (!/^\d+$/.test(raw.trim()) || Number(raw) > 65535) {
@@ -123,64 +123,6 @@ function isForegroundProcess(): boolean {
   } catch {
     return true;
   }
-}
-
-/** Believable sample processes for `--demo`: one of each classification. */
-function createDemoProcesses(rootDir: string): RawProcessInfo[] {
-  const otherRepo = path.join(os.homedir(), 'projects', 'old-shop');
-  return [
-    {
-      pid: 48110,
-      name: 'claude',
-      cmd: 'claude --model claude-sonnet-5-5',
-      cwd: rootDir,
-      cpu: 6.4,
-      rssKb: 231_400,
-      etime: '12:31',
-    },
-    {
-      pid: 48244,
-      ppid: 48110,
-      name: 'node',
-      cmd: 'node ./node_modules/.bin/mcp-server-git --stdio',
-      cwd: rootDir,
-      cpu: 14.2,
-      rssKb: 62_100,
-      etime: '12:29',
-    },
-    {
-      pid: 48210,
-      ppid: 48110,
-      name: 'node',
-      cmd: 'npx @modelcontextprotocol/server-filesystem .',
-      cwd: rootDir,
-      cpu: 0,
-      rssKb: 48_300,
-      etime: '12:29',
-    },
-    {
-      pid: 31877,
-      name: 'claude',
-      cmd: 'claude --model claude-sonnet-5-5',
-      cwd: otherRepo,
-      cpu: 0,
-      // its CPU time does not move: after ten minutes of the demo it is called stale
-      cpuTimeSec: 95.2,
-      rssKb: 128_500,
-      etime: '11-19:42:10',
-    },
-    {
-      pid: 31902,
-      ppid: 1,
-      // its process group lost its leader: an orphan, not an app started by launchd
-      pgid: 31890,
-      name: 'node',
-      cmd: 'node /Users/demo/.npm/_npx/15c8/node_modules/.bin/dataforseo-mcp-server',
-      cpu: 0,
-      rssKb: 18_200,
-      etime: '11-19:42:01',
-    },
-  ];
 }
 
 function summaryLines(
@@ -234,45 +176,13 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
   // The demo looks at no file but the settings files, not even to see whether one is there
   const legacyNotice = demo || rootDir === null ? null : legacyConfigNotice(rootDir);
 
-  let demoProcesses = demo ? createDemoProcesses(rootDir ?? startDir) : [];
-  // The demo's processes age like real ones, on the monitor's clock: with a fixed age, a held
-  // process looked like a new one under the same PID after two seconds, pause forgot it, and
-  // resume said "Nothing is paused"
-  const demoStartedAt = performance.now();
-  const agedDemoProcesses = (): RawProcessInfo[] => {
-    const sec = Math.floor((performance.now() - demoStartedAt) / 1000);
-    return demoProcesses.map((p) =>
-      p.etime === undefined ? p : { ...p, etime: formatElapsedTime(parseElapsedTime(p.etime).elapsedSec + sec) },
-    );
-  };
   const processMonitor = new ProcessMonitor({
     rootDir,
     mcpSilenceTimeoutSec: cfg.limits.mcpSilenceTimeoutSec,
     staleSessionHours: cfg.limits.staleSessionHours,
     agentNames: cfg.agents,
     pollIntervalMs: 2000,
-    ...(demo
-      ? {
-          processLister: async () => agedDemoProcesses(),
-          processKiller: (pid: number, signal?: NodeJS.Signals) => {
-            // pause and resume only hold and continue; the demo process stays in the list
-            if (signal === 'SIGSTOP' || signal === 'SIGCONT') {
-              return demoProcesses.some((p) => p.pid === pid);
-            }
-            const before = demoProcesses.length;
-            demoProcesses = demoProcesses.filter((p) => p.pid !== pid);
-            return demoProcesses.length < before;
-          },
-          processAlive: () => false,
-          // The demo's own numbers as the footprint: footprint must never inspect a made-up PID
-          memoryReader: async (pids: number[]) =>
-            new Map(
-              demoProcesses
-                .filter((p) => pids.includes(p.pid) && p.rssKb !== undefined)
-                .map((p) => [p.pid, p.rssKb! * 1024]),
-            ),
-        }
-      : {}),
+    ...(demo ? createDemoMonitorOptions(rootDir ?? startDir) : {}),
   });
 
   const session = new MonitorSession({ rootDir, configManager, processMonitor });
@@ -500,185 +410,6 @@ export function stopWaiting(monitor: Pick<ProcessMonitor, 'getTerminatingPids'>,
   }
 }
 
-/** A value for the terminal; it may come from `.strayps.json`, so it is untrusted text. */
-function displayValue(value: unknown): string {
-  return sanitize(Array.isArray(value) ? value.join(', ') : String(value));
-}
-
-function effectiveValue(manager: ConfigManager, key: ConfigKey): string {
-  const config = manager.getConfig();
-  const list = (values: string[]) => (values.length > 0 ? values.join(', ') : 'none');
-  if (key === 'agents') return list(config.agents);
-  return String(config.limits[key.slice('limits.'.length) as keyof ConfigLimits]);
-}
-
-function runConfigShow(dir: string): void {
-  const { startDir, rootDir } = resolveContext(dir);
-  const manager = new ConfigManager(rootDir, undefined, { readOnly: true });
-  const globalPath = sanitize(tildify(manager.globalConfigPath ?? defaultGlobalConfigPath()));
-  const palette = createPalette(shouldUseColor(process.stdout), supportsTruecolor());
-  const sources = manager.getSources();
-  const hasRepoFile = manager.hasConfigFile();
-  const hasGlobalFile = manager.hasGlobalConfigFile();
-  const lines: string[] = [
-    '',
-    rootDir === null
-      ? `${palette.accent('strayps config')} — no current repository (${sanitize(tildify(startDir))} is not inside one)`
-      : `${palette.accent('strayps config')} — ${sanitize(tildify(rootDir))}`,
-  ];
-  if (rootDir !== null) {
-    lines.push(
-      hasRepoFile
-        ? `  ${CONFIG_FILENAME} found; values marked (repo) come from it.`
-        : `  No ${CONFIG_FILENAME} in this repository.`,
-    );
-  }
-  lines.push(
-    hasGlobalFile
-      ? `  Global settings ${globalPath} found; values marked (global) come from it${rootDir === null ? '' : ' where the repository file does not set them'}.`
-      : `  No global settings file (${globalPath}).`,
-    hasRepoFile || hasGlobalFile ? '  All other values are built-in defaults.' : '  Every value is a built-in default.',
-  );
-  const legacy = rootDir === null ? null : legacyConfigNotice(rootDir);
-  if (legacy) lines.push(palette.warn(`  ${legacy}`));
-  lines.push('');
-  for (const key of CONFIG_KEYS) {
-    const source = sources[key];
-    const sourceLabel = source === 'default' ? palette.dim('(default)') : palette.ok(`(${source})`);
-    lines.push(`  ${palette.strong(key)} = ${palette.accent(sanitize(effectiveValue(manager, key)))}  ${sourceLabel}`);
-    lines.push(`      ${palette.dim(CONFIG_KEY_INFO[key])}`);
-  }
-  const warnings = manager.getWarningLines();
-  if (warnings.length > 0) {
-    lines.push('', palette.warn('  Problems in the settings files:'));
-    for (const warning of warnings) lines.push(palette.warn(`    - ${sanitize(warning)}`));
-  }
-  const scope = rootDir === null ? ' --global' : '';
-  lines.push(
-    '',
-    `  Change a value:    strayps config set${scope} staleSessionHours 12`,
-    `  Back to default:   strayps config unset${scope} staleSessionHours`,
-    rootDir === null
-      ? `  Outside a repository only the global file applies; in a repository, its ${CONFIG_FILENAME} wins value by value.`
-      : `  For every repository at once: strayps config set --global staleSessionHours 12`,
-    `  Edits to the files, by hand or with these commands, apply to a running strayps within a second.`,
-    '',
-  );
-  process.stdout.write(`${lines.join('\n')}\n`);
-}
-
-function requireConfigKey(input: string): ConfigKey {
-  const key = resolveConfigKey(input);
-  if (!key) {
-    throw new CliError(`Unknown setting "${input}". Known settings: ${CONFIG_KEYS.join(', ')}`);
-  }
-  return key;
-}
-
-/** The file a `config set`, `config unset` or `init` writes: the global one, or the repository's. */
-interface SettingsTarget {
-  filePath: string;
-  /** The repository, or null for the global file. */
-  rootDir: string | null;
-}
-
-function settingsTarget(dir: string, global: boolean | undefined): SettingsTarget {
-  if (global) return { filePath: defaultGlobalConfigPath(), rootDir: null };
-  const rootDir = requireRepository(dir);
-  return { filePath: path.join(rootDir, CONFIG_FILENAME), rootDir };
-}
-
-/** The settings as they are after a write, read the way watch reads them for that target. */
-function managerFor(target: SettingsTarget): ConfigManager {
-  return new ConfigManager(target.rootDir, undefined, { readOnly: true });
-}
-
-function writeOrFail(target: SettingsTarget, key: ConfigKey, value: number | string[] | undefined) {
-  try {
-    // The global file's folder is strayps's own: created when missing, refused when it is a link
-    return writeConfigValueAt(target.filePath, key, value, { ownFolder: target.rootDir === null });
-  } catch (err) {
-    throw new CliError(err instanceof Error ? err.message : String(err));
-  }
-}
-
-function reportConfigProblems(target: SettingsTarget): void {
-  const manager = managerFor(target);
-  const warnings = target.rootDir === null ? manager.getGlobalWarnings() : manager.getWarnings();
-  for (const warning of warnings) {
-    process.stdout.write(`  Note: ${sanitize(warning)}\n`);
-  }
-}
-
-function runConfigSet(rawKey: string, rawValue: string, dir: string, global?: boolean): void {
-  const target = settingsTarget(dir, global);
-  const key = requireConfigKey(rawKey);
-  const parsed = parseConfigValue(key, rawValue);
-  if (!parsed.ok) {
-    throw new CliError(parsed.error);
-  }
-  const result = writeOrFail(target, key, parsed.value);
-  const was = result.previous !== undefined ? ` (was ${displayValue(result.previous)})` : '';
-  process.stdout.write(
-    `${result.created ? 'Created' : 'Updated'} ${sanitize(tildify(result.filePath))}: ${key} = ${displayValue(parsed.value)}${was}\n`,
-  );
-  reportConfigProblems(target);
-  process.stdout.write('A running strayps picks this up within a second.\n');
-}
-
-function runConfigUnset(rawKey: string, dir: string, global?: boolean): void {
-  const target = settingsTarget(dir, global);
-  const key = requireConfigKey(rawKey);
-  const result = writeOrFail(target, key, undefined);
-  const after = managerFor(target);
-  const fallback = sanitize(effectiveValue(after, key));
-  // In a repository, the global file can still set the value the repository file no longer does
-  const what = after.getSources()[key] === 'global' ? 'value from the global file' : 'default';
-  const fileName = target.rootDir === null ? sanitize(tildify(target.filePath)) : CONFIG_FILENAME;
-  const elsewhere = target.rootDir === null ? `, except in a repository whose ${CONFIG_FILENAME} sets it` : '';
-  if (!result.changed) {
-    process.stdout.write(`${key} is not set in ${fileName}; the ${what} (${fallback}) already applies${elsewhere}.\n`);
-    return;
-  }
-  process.stdout.write(`Removed ${key} from ${sanitize(tildify(result.filePath))}; the ${what} (${fallback}) applies now${elsewhere}.\n`);
-  reportConfigProblems(target);
-}
-
-function runInit(dir: string, options: { force?: boolean; global?: boolean }): void {
-  const { filePath: target, rootDir } = settingsTarget(dir, options.global);
-  const ownFolder = rootDir === null;
-  // Before anything is looked at or removed: through a linked folder, --force deleted a file of
-  // whatever the link points to (safety review, 29.11.2026)
-  const folder = ownFolder ? ownFolderProblem(target) : null;
-  if (folder) {
-    throw new CliError(`${path.dirname(target)} is not usable: ${folder}; strayps writes only into a folder of its own there. Nothing was changed.`);
-  }
-  // lstat, not exists: a link to nowhere "did not exist", and --force left it in place for the
-  // write to refuse with a stack trace (external audit, 21.11.2026)
-  let present = true;
-  try {
-    fs.lstatSync(target);
-  } catch {
-    present = false;
-  }
-  if (present && !options.force) {
-    throw new CliError(`${target} already exists. Edit it, or pass --force to replace it with the defaults.`);
-  }
-  let writtenPath: string;
-  try {
-    // A link is removed, never what it points to; a directory is refused
-    if (present) fs.rmSync(target);
-    // The defaults, never the values of the global file: copied into a repository, they would
-    // hide later changes to the global file
-    writtenPath = writeDefaultConfig(target, { ownFolder });
-  } catch (err) {
-    throw new CliError(`Could not write ${target}: ${err instanceof Error ? err.message : String(err)}`);
-  }
-  process.stdout.write(`Created ${sanitize(writtenPath)} with the default settings.\n`);
-  const legacy = rootDir === null ? null : legacyConfigNotice(rootDir);
-  if (legacy) process.stdout.write(`${legacy}\n`);
-}
-
 const GLOBAL_FILE_HELP = '$XDG_CONFIG_HOME/strayps/config.json, else ~/.config/strayps/config.json';
 
 export function createCliProgram(): Command {
@@ -712,7 +443,7 @@ export function createCliProgram(): Command {
     .argument('[dir]', 'A directory in the repository', '.')
     .option('-f, --force', 'Replace an existing file')
     .option('--global', `Create the global settings file instead (${GLOBAL_FILE_HELP})`)
-    .action((dir: string, options: { force?: boolean; global?: boolean }) => runInit(dir, options));
+    .action((dir: string, options: { force?: boolean; global?: boolean }) => runInit(dir, options, configCommandDeps));
 
   const config = program
     .command('config')
@@ -722,7 +453,7 @@ export function createCliProgram(): Command {
     .command('show', { isDefault: true })
     .description('Show every setting, its value, where it comes from and what it does')
     .argument('[dir]', 'A directory in the repository whose settings to show', '.')
-    .action((dir: string) => runConfigShow(dir));
+    .action((dir: string) => runConfigShow(dir, configCommandDeps));
 
   config
     .command('set')
@@ -732,7 +463,7 @@ export function createCliProgram(): Command {
     .option('-C, --dir <dir>', 'A directory in the repository', '.')
     .option('--global', `Set it in the global settings file instead (${GLOBAL_FILE_HELP})`)
     .action((key: string, value: string, options: { dir: string; global?: boolean }) =>
-      runConfigSet(key, value, options.dir, options.global),
+      runConfigSet(key, value, options.dir, options.global, configCommandDeps),
     );
 
   config
@@ -741,7 +472,9 @@ export function createCliProgram(): Command {
     .argument('<key>', 'Setting, e.g. limits.staleSessionHours')
     .option('-C, --dir <dir>', 'A directory in the repository', '.')
     .option('--global', `Remove it from the global settings file instead (${GLOBAL_FILE_HELP})`)
-    .action((key: string, options: { dir: string; global?: boolean }) => runConfigUnset(key, options.dir, options.global));
+    .action((key: string, options: { dir: string; global?: boolean }) =>
+      runConfigUnset(key, options.dir, options.global, configCommandDeps),
+    );
 
   return program;
 }
