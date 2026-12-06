@@ -74,6 +74,8 @@ export type KillResult =
       notFound?: number[];
       /** Confirmed processes of the session whose signal could not be delivered. */
       failed?: number[];
+      /** `failed` includes processes refused because ps stopped answering: try again after a scan. */
+      listOutdated?: true;
     }
   | { ok: false; pid: number; error: string };
 
@@ -95,7 +97,15 @@ export interface KillPlan {
    * refuses it, and the front ends say so instead of asking.
    */
   startedStrayps: boolean;
+  /**
+   * ps could not read the process table (in the last scan, or since): the list may be out of date
+   * and `killProcess` refuses everything, so the front ends say so instead of asking.
+   */
+  listOutdated: boolean;
 }
+
+/** Why nothing is ended while ps cannot read the table; one line of at most 79 characters. */
+export const LIST_OUTDATED_ERROR = 'The process table cannot be read now: nothing is ended until a scan succeeds.';
 
 const MAX_SNAPSHOT_EVENTS = 80;
 const MAX_SESSION_EVENTS = 200;
@@ -151,6 +161,24 @@ export class MonitorSession extends EventEmitter {
         message: info.escalated
           ? `PID ${info.pid}${what} did not exit after SIGTERM — sent SIGKILL`
           : `Sent ${info.signal} to PID ${info.pid}${what}`,
+        severity: 'warn',
+      });
+    });
+
+    this.listen(this.processMonitor, 'escalation-skipped', (info: ProcessKilledEvent) => {
+      const what = info.process ? ` (${info.process.cmd})` : '';
+      this.addEvent({
+        type: 'process-alert',
+        message: `PID ${info.pid}${what} did not exit after SIGTERM; no SIGKILL, because the process table could not be read to check its PID`,
+        severity: 'warn',
+      });
+    });
+
+    // A program name only: the command line of a process nobody asked about can hold a token
+    this.listen(this.processMonitor, 'held-pid-continued', (info: { pid: number; name: string }) => {
+      this.addEvent({
+        type: 'process-resumed',
+        message: `Continued PID ${info.pid} (${info.name}): pause had stopped it, but by then the PID named another process than the one shown (its age could not be read before the hold)`,
         severity: 'warn',
       });
     });
@@ -314,7 +342,8 @@ export class MonitorSession extends EventEmitter {
     const target = processes.find((p) => p.pid === pid);
     if (!target) return null;
     const startedStrayps = this.processMonitor.startedStrayps(pid);
-    if (target.category !== 'agent') return { target, alsoEnds: [], startedStrayps };
+    const listOutdated = this.processMonitor.lastScanFailed();
+    if (target.category !== 'agent') return { target, alsoEnds: [], startedStrayps, listOutdated };
     const byPid = new Map(processes.map((p) => [p.pid, p]));
     const home = homeDirectory();
     const sharedDirectory = (agent: MonitoredProcess): boolean =>
@@ -355,6 +384,7 @@ export class MonitorSession extends EventEmitter {
       target,
       alsoEnds: [...members.filter((p) => p.category === 'agent'), ...members.filter((p) => p.category !== 'agent')],
       startedStrayps,
+      listOutdated,
     };
   }
 
@@ -394,11 +424,16 @@ export class MonitorSession extends EventEmitter {
         error: `PID ${pid} started this strayps, so strayps does not end it. Run strayps from a terminal of its own to end it.`,
       };
     }
+    // The monitor refuses it too; refused here first, so that the answer says why
+    if (this.processMonitor.lastScanFailed()) {
+      return { ok: false, pid, error: LIST_OUTDATED_ERROR };
+    }
     const plan = confirmedSession ? this.getKillPlan(pid) : null;
     const killed = this.processMonitor.killProcess(pid);
 
     if (!plan) {
       this.scheduleUpdate();
+      if (!killed && this.processMonitor.lastScanFailed()) return { ok: false, pid, error: LIST_OUTDATED_ERROR };
       return killed
         ? { ok: true, pid }
         : { ok: false, pid, error: 'Nothing was sent: the process is gone, its PID belongs to another process now, or the signal was not permitted' };
@@ -425,10 +460,16 @@ export class MonitorSession extends EventEmitter {
       });
     }
     this.scheduleUpdate();
+    // ps stopped answering while the PIDs were checked: say why rather than "nothing was sent"
+    if (!killed && alsoEnded.length === 0 && this.processMonitor.lastScanFailed()) {
+      return { ok: false, pid, error: LIST_OUTDATED_ERROR };
+    }
     if (!killed && alsoEnded.length === 0) {
       return { ok: false, pid, error: 'Nothing was sent: the process is gone, its PID belongs to another process now, or the signal was not permitted' };
     }
-    return { ok: true, pid, targetSignalled: killed, alsoEnded, leftRunning, notFound, failed };
+    // ps stopped answering half-way: the rest was refused, not lost, and can be ended later
+    const listOutdated = failed.length > 0 && this.processMonitor.lastScanFailed() ? { listOutdated: true as const } : {};
+    return { ok: true, pid, targetSignalled: killed, alsoEnded, leftRunning, notFound, failed, ...listOutdated };
   }
 
   /**

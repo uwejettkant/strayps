@@ -23,7 +23,7 @@ import { ProcessMonitor } from './core/process-monitor.js';
 import { formatElapsedTime, parseElapsedTime, PS_BIN } from './core/processes/system.js';
 import type { RawProcessInfo } from './core/processes/types.js';
 import { findRepository, NO_REPOSITORY_HINT, NO_REPOSITORY_NOTICE } from './core/repository.js';
-import { MonitorSession } from './core/session.js';
+import { MonitorSession, type StatusSnapshot } from './core/session.js';
 import { DEFAULT_PORT, listenDashboardServer, type RunningDashboardServer } from './server.js';
 import {
   createPalette,
@@ -33,6 +33,7 @@ import {
   type Palette,
   sanitize,
   shouldUseColor,
+  statusScanFailure,
   supportsTruecolor,
   tildify,
 } from './ui/format.js';
@@ -324,8 +325,13 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
 
   const shutdown = async (reason: string, exitCode: number = 0): Promise<void> => {
     if (shuttingDown) {
-      // A second request while cleaning up: stop waiting
+      // A second request while cleaning up: stop waiting, and send no SIGKILL on the way out. A
+      // process left running can still be ended; one killed before it cleaned up cannot be undone
+      // (audit 2.B, maintainer decision 30.11.2026)
       ui?.stop();
+      // Synchronously: waiting for a write callback, a full pipe kept strayps from ending at all
+      // (safety review, 30.11.2026)
+      stopWaiting(processMonitor, (line) => fs.writeSync(1, `${line}\n`));
       process.exit(exitCode === 0 ? 130 : exitCode);
     }
     shuttingDown = true;
@@ -335,8 +341,16 @@ async function runWatch(dir: string, options: WatchOptions): Promise<void> {
       process.stdout.write(`\nShutting down strayps (${reason})...\n`);
     }
     const held = processMonitor.getPausedPids();
+    // Continues what is held first: a process ending on SIGTERM may need its held children to exit
     processMonitor.stop();
     const continued = held.filter((pid) => !processMonitor.getPausedPids().includes(pid));
+    // SIGKILL never comes before the grace period is over, not even on exit (audit 2.B, 30.11.2026).
+    // Before the summary, so that an escalation is among its last alerts.
+    // Its first check runs at once and drops what has exited: only what still runs is named
+    const settled = processMonitor.settleTerminations();
+    const waiting = terminationWaitLine(processMonitor.getTerminatingPids(), processMonitor.getKillGraceMs());
+    if (waiting) process.stdout.write(`${waiting}\n`);
+    await settled;
     const within = <T>(work: Promise<T>, ms: number) =>
       Promise.race([work, new Promise<void>((resolve) => setTimeout(resolve, ms).unref())]);
     if (running) {
@@ -442,13 +456,48 @@ async function runStatus(dir: string): Promise<void> {
   const session = new MonitorSession({ rootDir, configManager, processMonitor });
   await processMonitor.scan();
 
-  const palette = createPalette(shouldUseColor(process.stdout), supportsTruecolor());
   const snapshot = session.getSnapshot();
-  const width = outputWidth(process.stdout);
-  const report = formatStatusReport(snapshot, palette, width);
-
-  process.stdout.write(`\n${palette.accent('strayps status')}\n${report.join('\n')}\n\n`);
   session.dispose();
+  const palette = createPalette(shouldUseColor(process.stdout), supportsTruecolor());
+  process.stdout.write(statusOutput(snapshot, palette, outputWidth(process.stdout)));
+}
+
+/**
+ * What `strayps status` prints for one scan. A scan that failed is an error, never a machine
+ * without agents: status said "No agent or MCP processes found." with exit code 0 (audit 2.A,
+ * 30.11.2026).
+ */
+export function statusOutput(snapshot: StatusSnapshot, palette: Palette, width: number): string {
+  const failure = statusScanFailure(snapshot);
+  if (failure) throw new CliError(failure);
+  return `\n${palette.accent('strayps status')}\n${formatStatusReport(snapshot, palette, width).join('\n')}\n\n`;
+}
+
+/**
+ * On exit: the line saying which processes strayps still waits for after SIGTERM, and how to stop
+ * waiting; null when none is still running. A background job cannot get Ctrl+C, so both ways are
+ * named.
+ */
+export function terminationWaitLine(pids: readonly number[], graceMs: number): string | null {
+  if (pids.length === 0) return null;
+  const them = pids.length === 1 ? 'it' : 'them';
+  return `Waiting up to ${Math.ceil(graceMs / 1000)}s for PID ${pids.join(', ')} to exit after SIGTERM (SIGKILL if it does not); stop again (Ctrl+C or kill -TERM) to leave ${them} running.`;
+}
+
+/**
+ * A second request to stop while strayps waits out a grace period: it names what may still run
+ * and sends nothing. A process left running can still be ended; one killed before it cleaned up
+ * cannot be undone (audit 2.B, maintainer decision 30.11.2026). A line that cannot be written
+ * (stdout closed or full) is dropped: ending matters more.
+ */
+export function stopWaiting(monitor: Pick<ProcessMonitor, 'getTerminatingPids'>, writeLine: (line: string) => void): void {
+  const left = monitor.getTerminatingPids();
+  if (left.length === 0) return;
+  try {
+    writeLine(`Stopped waiting: SIGTERM was sent to PID ${left.join(', ')}, which may still be running.`);
+  } catch {
+    // see above
+  }
 }
 
 /** A value for the terminal; it may come from `.strayps.json`, so it is untrusted text. */

@@ -1,6 +1,8 @@
 import os from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ProcessMonitor } from '../src/core/process-monitor.js';
 import { MonitorSession, type StatusSnapshot } from '../src/core/session.js';
+import { parseCommand, runCommand } from '../src/ui/commands.js';
 import { cleanupTmpDirs, commitAll, createHarness, exists, initGitRepo, read, writeFiles } from './helpers/harness.js';
 
 afterEach(() => {
@@ -413,6 +415,143 @@ describe('MonitorSession', () => {
       type: 'process-alert',
       severity: 'warn',
       message: 'PID 402, 403 belong to the session of PID 400 but were not in the confirmation, so they keep running',
+    });
+  });
+
+  it('refuses to end anything while the last scan failed, and says why; ends again once a scan succeeds', async () => {
+    // A PID reused since the last good scan cannot be told apart while ps cannot run (safety
+    // review, maintainer decision 30.11.2026)
+    const h = createHarness({
+      procs: [
+        { pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' },
+        { pid: 301, ppid: 300, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '01:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+    const also = h.session.getKillPlan(300)!.alsoEnds.map((p) => ({ pid: p.pid, firstSeenAt: p.firstSeenAt }));
+    h.setTableReadable(false);
+    await h.monitor.scan();
+    expect(h.session.getKillPlan(300)?.listOutdated).toBe(true);
+    const error = 'The process table cannot be read now: nothing is ended until a scan succeeds.';
+    expect(h.session.killProcess(300, { also })).toEqual({ ok: false, pid: 300, error });
+    expect(h.session.killProcess(301)).toEqual({ ok: false, pid: 301, error });
+    expect(h.kills).toEqual([]);
+
+    h.setTableReadable(true);
+    await h.monitor.scan();
+    expect(h.session.getKillPlan(300)?.listOutdated).toBe(false);
+    expect(h.session.killProcess(301)).toEqual({ ok: true, pid: 301 });
+  });
+
+  it('says why nothing was sent when ps cannot check the PID at the moment of the kill', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' },
+        { pid: 400, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' },
+        { pid: 401, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '01:00:00' },
+      ],
+    });
+    const monitor = new ProcessMonitor({
+      rootDir: h.dir,
+      selfPid: 999_999,
+      processLister: async () => h.procs.map((p) => ({ ...p })),
+      processKiller: (pid, signal) => {
+        h.kills.push({ pid, signal });
+        return true;
+      },
+      processAlive: () => true,
+      processAge: () => {
+        throw Object.assign(new Error('spawnSync /bin/ps EAGAIN'), { code: 'EAGAIN' });
+      },
+    });
+    const session = new MonitorSession({ rootDir: h.dir, configManager: h.configManager, processMonitor: monitor });
+    await monitor.scan();
+    const error = 'The process table cannot be read now: nothing is ended until a scan succeeds.';
+    // an agent with the session it started, as confirmed
+    const also = session.getKillPlan(400)!.alsoEnds.map((p) => ({ pid: p.pid, firstSeenAt: p.firstSeenAt }));
+    expect(also.map((c) => c.pid)).toEqual([401]);
+    expect(session.killProcess(400, { also })).toEqual({ ok: false, pid: 400, error });
+    // one process; refused before ps is asked again, until a scan succeeds
+    expect(session.killProcess(300)).toEqual({ ok: false, pid: 300, error });
+    expect(h.kills).toEqual([]);
+    session.dispose();
+  });
+
+  it('says which processes of a confirmed session it left running when ps stopped answering half-way', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 400, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' },
+        { pid: 401, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '01:00:00' },
+      ],
+    });
+    let reads = 0;
+    const monitor = new ProcessMonitor({
+      rootDir: h.dir,
+      selfPid: 999_999,
+      processLister: async () => h.procs.map((p) => ({ ...p })),
+      processKiller: (pid, signal) => {
+        h.kills.push({ pid, signal });
+        return true;
+      },
+      processAlive: () => true,
+      // the agent's age is read, then ps stops answering
+      processAge: () => {
+        if (reads++ > 0) throw Object.assign(new Error('spawnSync /bin/ps EAGAIN'), { code: 'EAGAIN' });
+        return 3600;
+      },
+    });
+    const session = new MonitorSession({ rootDir: h.dir, configManager: h.configManager, processMonitor: monitor });
+    await monitor.scan();
+    const also = session.getKillPlan(400)!.alsoEnds.map((p) => ({ pid: p.pid, firstSeenAt: p.firstSeenAt }));
+    expect(runCommand(session, parseCommand('kill 400')).confirm?.run()).toEqual({
+      message:
+        'Sent SIGTERM to PID 400 and the 0 processes it started; PID 401: nothing sent, the process table cannot be read now (end it again once a scan succeeds)',
+      level: 'warn',
+    });
+    expect(also.map((c) => c.pid)).toEqual([401]);
+    expect(h.kills).toEqual([{ pid: 400, signal: 'SIGTERM' }]);
+    session.dispose();
+  });
+
+  it('logs a process it continued because pause had stopped it under a PID that passed to it', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 100, name: 'claude', cmd: 'claude', cwd: '<repo>', cpu: 1, etime: '10:00' },
+        { pid: 105, ppid: 100, name: 'bash', cmd: 'bash -c make', cwd: '<repo>', etime: '10:00' },
+      ],
+    });
+    for (const p of h.procs) p.cwd = h.dir;
+    await h.monitor.scan();
+    const shown = h.session.getPauseTargets();
+    // 105 ended and another program got its PID before the answer; ps gave no age to check it
+    Object.assign(h.procs[1], { ppid: 1, name: 'cupsd', cmd: '/usr/sbin/cupsd --token=s3cr3t', etime: '00:01' });
+    expect(h.session.pause(shown).pids).toEqual([100, 105]);
+    await h.monitor.scan();
+    expect(h.kills.filter((k) => k.pid === 105).map((k) => k.signal)).toEqual(['SIGSTOP', 'SIGCONT']);
+    expect(h.session.getSnapshot().events[0]).toMatchObject({
+      type: 'process-resumed',
+      severity: 'warn',
+      message:
+        'Continued PID 105 (cupsd): pause had stopped it, but by then the PID named another process than the one shown (its age could not be read before the hold)',
+    });
+    h.session.resume();
+    h.session.dispose();
+  });
+
+  it('logs that it sent no SIGKILL when the table could not be read at the end of the grace period', async () => {
+    vi.useFakeTimers();
+    const h = createHarness({ procs: [{ pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' }] });
+    h.stubborn.add(300);
+    await h.monitor.scan();
+    expect(h.session.killProcess(300)).toEqual({ ok: true, pid: 300 });
+    h.setTableReadable(false);
+    await h.monitor.scan();
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(h.kills.map((k) => k.signal)).toEqual(['SIGTERM']);
+    expect(h.session.getSnapshot().events[0]).toMatchObject({
+      type: 'process-alert',
+      severity: 'warn',
+      message: 'PID 300 (claude) did not exit after SIGTERM; no SIGKILL, because the process table could not be read to check its PID',
     });
   });
 

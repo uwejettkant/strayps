@@ -45,21 +45,32 @@ describe('pause without a current repository', () => {
  */
 function clocked(
   procs: RawProcessInfo[],
-  options: { processAges?: (pids: number[]) => Map<number, number>; onLook?: (clock: { now: number }) => void } = {},
+  options: {
+    processAges?: (pids: number[]) => Map<number, number>;
+    onLook?: (clock: { now: number }) => void;
+    /** how long each read of the process table takes on the monotonic clock, after ps sampled it */
+    listMs?: number;
+  } = {},
 ) {
   const clock = { now: 50_000 };
   const kills: Array<{ pid: number; signal: NodeJS.Signals | undefined }> = [];
   const alive = new Set(procs.map((p) => p.pid));
   const refused = new Set<number>();
+  const contRefused = new Set<number>();
   const table = [...procs];
   const living = () => table.filter((p) => alive.has(p.pid)).map((p) => ({ ...p }));
   const monitor = new ProcessMonitor({
     rootDir: REPO,
     selfPid: 999_999,
-    processLister: async () => living(),
+    processLister: async () => {
+      const rows = living();
+      clock.now += options.listMs ?? 0;
+      return rows;
+    },
     processKiller: (pid, signal) => {
       kills.push({ pid, signal });
       if (signal === 'SIGSTOP' && refused.has(pid)) return false;
+      if (signal === 'SIGCONT' && contRefused.has(pid)) return false;
       return alive.has(pid);
     },
     processAlive: (pid) => alive.has(pid),
@@ -70,7 +81,7 @@ function clocked(
     },
     monotonicNow: () => clock.now,
   });
-  return { monitor, kills, procs: table, alive, clock, refused };
+  return { monitor, kills, procs: table, alive, clock, refused, contRefused };
 }
 
 describe('ProcessMonitor pause and exit', () => {
@@ -247,6 +258,177 @@ describe('ProcessMonitor pause and exit', () => {
     expect(monitor.getPausedPids()).toEqual([100]);
   });
 
+  describe('a hold made without reading the age (safety review H1, maintainer decision 06.12.2026)', () => {
+    // While ps gives no age, pause still holds what the last scan listed: the PID may name another
+    // process by then. The next scan sees a younger process under it and forgets the hold; without
+    // a SIGCONT that process stayed stopped for good
+    const shownThenReused = (ages?: Map<number, number>) =>
+      clocked(
+        [agent(100, REPO, { cpu: 1 }), { pid: 105, ppid: 100, name: 'bash', cmd: 'bash -c make', cwd: REPO, etime: '10:00' }],
+        { processAges: () => ages ?? new Map() },
+      );
+
+    it('continues the process it stopped when the PID had passed to it before the hold', async () => {
+      const { monitor, kills, procs, clock } = shownThenReused();
+      await monitor.scan(1_000_000);
+      const shown = monitor.getPauseTargets();
+      // 105 ended while the question was open; cupsd got its PID 5 s before the answer, and pause,
+      // without an age, stops cupsd. What counts is the time of the hold, not of the scan
+      clock.now += 5_000;
+      Object.assign(procs[1], { ppid: 1, pgid: 1, name: 'cupsd', cmd: '/usr/sbin/cupsd', etime: '00:00' });
+      clock.now += 5_000;
+      expect(monitor.pauseTargets(shown).pids).toEqual([100, 105]);
+      const continued = vi.fn();
+      monitor.on('held-pid-continued', continued);
+
+      clock.now += 2_000;
+      procs[0].etime = '10:12';
+      procs[1].etime = '00:07';
+      await monitor.scan(1_012_000);
+      expect(kills.filter((k) => k.pid === 105).map((k) => k.signal)).toEqual(['SIGSTOP', 'SIGCONT']);
+      expect(continued.mock.calls).toEqual([[{ pid: 105, name: 'cupsd' }]]);
+      expect(monitor.getPausedPids()).toEqual([100]);
+      monitor.resumePaused();
+    });
+
+    it('continues it at the edge of etime rounding: started up to 2 s after the hold', async () => {
+      const { monitor, kills, procs, clock } = shownThenReused();
+      await monitor.scan(1_000_000);
+      monitor.pauseTargets(monitor.getPauseTargets());
+      // 4 s after the hold the PID names a process ps reads 2 s old: it may have run at the hold
+      clock.now += 4_000;
+      procs[0].etime = '10:04';
+      Object.assign(procs[1], { ppid: 1, pgid: 1, name: 'cupsd', cmd: '/usr/sbin/cupsd', etime: '00:02' });
+      await monitor.scan(1_004_000);
+      expect(kills.filter((k) => k.pid === 105).map((k) => k.signal)).toEqual(['SIGSTOP', 'SIGCONT']);
+      monitor.resumePaused();
+    });
+
+    it('leaves alone a process that got the PID only after the hold: strayps never stopped it', async () => {
+      const { monitor, kills, procs, clock } = shownThenReused();
+      await monitor.scan(1_000_000);
+      monitor.pauseTargets(monitor.getPauseTargets());
+      const reused = vi.fn();
+      monitor.on('held-pid-continued', reused);
+      // the held bash ended; 4 s after the hold a process 1 s old has the PID
+      clock.now += 4_000;
+      procs[0].etime = '10:04';
+      Object.assign(procs[1], { ppid: 1, pgid: 1, name: 'cupsd', cmd: '/usr/sbin/cupsd', etime: '00:01' });
+      await monitor.scan(1_004_000);
+      expect(kills.filter((k) => k.pid === 105).map((k) => k.signal)).toEqual(['SIGSTOP']);
+      expect(reused.mock.calls).toEqual([]);
+      expect(monitor.getPausedPids()).toEqual([100]);
+      monitor.resumePaused();
+    });
+
+    it('continues it too when it was held by the look at the last scan that follows the agents', async () => {
+      let lookFails = false;
+      const { monitor, kills, procs, clock, alive } = clocked([agent(100, REPO, { cpu: 1 })], {
+        onLook: () => {
+          if (lookFails) throw new Error('ps: EAGAIN');
+        },
+        // ps reads the agent's age, and has none for 106
+        processAges: () => new Map([[100, 602]]),
+      });
+      await monitor.scan(1_000_000);
+      const shown = monitor.getPauseTargets();
+      // after the question the agent started 106, which the next scan saw
+      procs.push({ pid: 106, ppid: 100, name: 'bash', cmd: 'bash -c test', cwd: REPO, etime: '00:30' });
+      alive.add(106);
+      clock.now += 2_000;
+      procs[0].etime = '10:02';
+      await monitor.scan(1_002_000);
+      // then 106 ended and cupsd got its PID; ps answers neither the look nor the ages
+      Object.assign(procs[1], { ppid: 1, pgid: 1, name: 'cupsd', cmd: '/usr/sbin/cupsd', etime: '00:01' });
+      lookFails = true;
+      expect(monitor.pauseTargets(shown)).toMatchObject({ pids: [100, 106], alsoHeld: [106] });
+
+      lookFails = false;
+      clock.now += 2_000;
+      procs[0].etime = '10:04';
+      procs[1].etime = '00:03';
+      await monitor.scan(1_004_000);
+      expect(kills.filter((k) => k.pid === 106).map((k) => k.signal)).toEqual(['SIGSTOP', 'SIGCONT']);
+      expect(monitor.getPausedPids()).toEqual([100]);
+      monitor.resumePaused();
+    });
+
+    it('judges by the time ps started reading, so a slow ps cannot leave the process it stopped stopped', async () => {
+      // each read of the table takes 2.5 s after ps sampled the ages (a loaded machine, where ps
+      // also gave no ages): measured from when the list arrived, cupsd looked born after the hold
+      const { monitor, kills, procs, clock } = clocked(
+        [agent(100, REPO, { cpu: 1 }), { pid: 105, ppid: 100, name: 'bash', cmd: 'bash -c make', cwd: REPO, etime: '10:00' }],
+        { processAges: () => new Map(), listMs: 2_500 },
+      );
+      await monitor.scan(1_000_000);
+      const shown = monitor.getPauseTargets();
+      // cupsd got the PID as the list arrived; 0.5 s later pause stops it
+      Object.assign(procs[1], { ppid: 1, pgid: 1, name: 'cupsd', cmd: '/usr/sbin/cupsd', etime: '00:00' });
+      clock.now += 500;
+      expect(monitor.pauseTargets(shown).pids).toEqual([100, 105]);
+      // ps samples 3 s after the hold: cupsd is 3.5 s old and reads 00:03
+      clock.now += 3_000;
+      procs[0].etime = '10:06';
+      procs[1].etime = '00:03';
+      await monitor.scan(1_006_000);
+      expect(kills.filter((k) => k.pid === 105).map((k) => k.signal)).toEqual(['SIGSTOP', 'SIGCONT']);
+      expect(monitor.getPausedPids()).toEqual([100]);
+      monitor.resumePaused();
+    });
+
+    it('takes a PID ps left out of its answer for one held without an age, also when it gave the others', async () => {
+      // ps exits 1 when one PID of its list is gone and still prints the others
+      const { monitor, kills, procs, clock } = shownThenReused(new Map([[100, 600]]));
+      await monitor.scan(1_000_000);
+      const shown = monitor.getPauseTargets();
+      // argv[0] is chosen by the process itself, and can hold a token
+      Object.assign(procs[1], { ppid: 1, pgid: 1, name: 'ghp_abcdefghijklmnopqrstuvwxyz0123456789', cmd: 'x', etime: '00:01' });
+      expect(monitor.pauseTargets(shown).pids).toEqual([100, 105]);
+      const continued = vi.fn();
+      monitor.on('held-pid-continued', continued);
+      clock.now += 2_000;
+      procs[0].etime = '10:02';
+      procs[1].etime = '00:03';
+      await monitor.scan(1_002_000);
+      expect(kills.filter((k) => k.pid === 105).map((k) => k.signal)).toEqual(['SIGSTOP', 'SIGCONT']);
+      expect(continued.mock.calls).toEqual([[{ pid: 105, name: '[redacted]' }]]);
+      monitor.resumePaused();
+    });
+
+    it('logs nothing as continued when the SIGCONT found no process', async () => {
+      const { monitor, kills, procs, clock, contRefused } = shownThenReused();
+      await monitor.scan(1_000_000);
+      const shown = monitor.getPauseTargets();
+      Object.assign(procs[1], { ppid: 1, pgid: 1, name: 'cupsd', cmd: '/usr/sbin/cupsd', etime: '00:01' });
+      monitor.pauseTargets(shown);
+      const continued = vi.fn();
+      monitor.on('held-pid-continued', continued);
+      // cupsd exits between the read of the table and the SIGCONT
+      contRefused.add(105);
+      clock.now += 2_000;
+      procs[0].etime = '10:02';
+      procs[1].etime = '00:03';
+      await monitor.scan(1_002_000);
+      expect(kills.filter((k) => k.pid === 105).map((k) => k.signal)).toEqual(['SIGSTOP', 'SIGCONT']);
+      expect(continued.mock.calls).toEqual([]);
+      expect(monitor.getPausedPids()).toEqual([100]);
+      monitor.resumePaused();
+    });
+
+    it('sends no SIGCONT for a hold whose age was read: the process it stopped was the one shown', async () => {
+      const { monitor, kills, procs, clock } = shownThenReused(new Map([[100, 600], [105, 600]]));
+      await monitor.scan(1_000_000);
+      monitor.pauseTargets(monitor.getPauseTargets());
+      clock.now += 4_000;
+      procs[0].etime = '10:04';
+      Object.assign(procs[1], { ppid: 1, pgid: 1, name: 'cupsd', cmd: '/usr/sbin/cupsd', etime: '00:05' });
+      await monitor.scan(1_004_000);
+      expect(kills.filter((k) => k.pid === 105).map((k) => k.signal)).toEqual(['SIGSTOP']);
+      expect(monitor.getPausedPids()).toEqual([100]);
+      monitor.resumePaused();
+    });
+  });
+
   it('removes its exit hook again once everything held is continued', async () => {
     const { monitor } = setup([agent(100, REPO, { cpu: 1 })]);
     await monitor.scan(1_000);
@@ -324,6 +506,64 @@ describe('ProcessMonitor pause and exit', () => {
     expect(monitor.getPausedPids()).toEqual([100]);
     expect(monitor.getProcesses().find((p) => p.pid === 101)?.paused).toBe(false);
     monitor.resumePaused();
+  });
+
+  it('keeps what it holds through a scan that reads an empty table, and lists and continues it once the table is back', async () => {
+    // An empty table is no proof that a process is gone: every hold was forgotten, and resume and
+    // the exit continued nothing, so the agents stayed stopped (audit 2.A, 30.11.2026)
+    const { monitor, kills, procs } = setup([
+      agent(100, REPO, { cpu: 1 }),
+      mcp(101, 100, { cwd: '/' }),
+      // a tool call: held, never listed
+      { pid: 102, ppid: 100, name: 'zsh', cmd: 'zsh -c npm test', etime: '00:02' },
+    ]);
+    await monitor.scan(1_000);
+    expect(monitor.pauseTargets().pids.sort((a, b) => a - b)).toEqual([100, 101, 102]);
+
+    const full = [...procs];
+    procs.length = 0;
+    await monitor.scan(3_000);
+    expect(monitor.getPausedPids().sort((a, b) => a - b)).toEqual([100, 101, 102]);
+
+    procs.push(...full);
+    const list = await monitor.scan(5_000);
+    expect(list.filter((p) => p.paused).map((p) => p.pid).sort((a, b) => a - b)).toEqual([100, 101, 102]);
+    expect(monitor.resumePaused().sort((a, b) => a - b)).toEqual([100, 101, 102]);
+    expect(kills.filter((k) => k.signal === 'SIGCONT').map((k) => k.pid).sort((a, b) => a - b)).toEqual([100, 101, 102]);
+  });
+
+  it('keeps the list and what it holds when the table cannot be read, and continues everything when it stops', async () => {
+    const procs = [agent(100, REPO, { cpu: 1 }), mcp(101, 100, { cwd: '/' })];
+    let unreadable = false;
+    const kills: Array<{ pid: number; signal: NodeJS.Signals | undefined }> = [];
+    const monitor = new ProcessMonitor({
+      rootDir: REPO,
+      selfPid: 999_999,
+      processLister: async () => {
+        if (unreadable) throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+        return procs;
+      },
+      processKiller: (pid, signal) => {
+        kills.push({ pid, signal });
+        return true;
+      },
+      processAlive: () => true,
+      processTree: () => procs,
+    });
+    const errors: unknown[] = [];
+    monitor.on('scan-error', (err) => errors.push(err));
+    await monitor.scan(1_000);
+    expect(monitor.pauseTargets().pids.sort((a, b) => a - b)).toEqual([100, 101]);
+
+    unreadable = true;
+    // the scan answers with the list it had, it does not fail
+    await expect(monitor.scan(3_000)).resolves.toHaveLength(2);
+    expect(errors).toHaveLength(1);
+    expect(monitor.getProcesses().map((p) => p.pid).sort((a, b) => a - b)).toEqual([100, 101]);
+    expect(monitor.getPausedPids().sort((a, b) => a - b)).toEqual([100, 101]);
+
+    monitor.stop();
+    expect(kills.filter((k) => k.signal === 'SIGCONT').map((k) => k.pid).sort((a, b) => a - b)).toEqual([100, 101]);
   });
 
   it('forgets a hold once the held process is gone', async () => {

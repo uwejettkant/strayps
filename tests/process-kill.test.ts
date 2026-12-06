@@ -285,17 +285,214 @@ describe('ProcessMonitor termination', () => {
     expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
   });
 
-  it('settles pending terminations when the monitor stops', async () => {
+  it('ends nothing while the last scan could not read the table, and again once one could', async () => {
+    // The list stays after a failed scan (audit 2.A), but ps cannot check a PID then: one reused
+    // since the last good scan got SIGTERM (safety review, maintainer decision 30.11.2026)
+    const { monitor, kills, setReadable } = setup([agent(100, REPO), agent(200, OTHER)]);
+    await monitor.scan(1_000);
+    setReadable(false);
+    await monitor.scan(3_000);
+    expect(monitor.lastScanFailed()).toBe(true);
+    expect(monitor.killProcess(100)).toBe(false);
+    expect(monitor.killProcess(200, 'SIGKILL')).toBe(false);
+    expect(kills).toEqual([]);
+
+    setReadable(true);
+    await monitor.scan(5_000);
+    expect(monitor.lastScanFailed()).toBe(false);
+    expect(monitor.killProcess(100)).toBe(true);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+  });
+
+  it('sends no SIGKILL at the end of the grace period while the table cannot be read, and says so', async () => {
+    vi.useFakeTimers();
+    const { monitor, kills, setReadable } = setup([agent(100, REPO)]);
+    await monitor.scan(1_000);
+    const skipped = vi.fn();
+    monitor.on('escalation-skipped', skipped);
+    monitor.killProcess(100);
+    setReadable(false);
+    await monitor.scan(3_000);
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+    expect(skipped).toHaveBeenCalledTimes(1);
+    expect(skipped).toHaveBeenCalledWith(expect.objectContaining({ pid: 100 }));
+    expect(monitor.getTerminatingPids()).toEqual([]);
+  });
+
+  it('sends no SIGTERM when ps cannot read the age right now, even after a good scan, and refuses until the next one', async () => {
+    // The last scan read the table, then ps stopped answering (process limit reached): the age
+    // check passed unread and SIGTERM went to whatever has the PID now (safety review, 30.11.2026)
+    let psWorks = true;
+    const { monitor, kills } = setup([agent(100, REPO), agent(200, OTHER)], {
+      processAge: () => {
+        if (!psWorks) throw Object.assign(new Error('spawnSync /bin/ps EAGAIN'), { code: 'EAGAIN' });
+        return 600;
+      },
+    });
+    await monitor.scan(1_000);
+    psWorks = false;
+    expect(monitor.killProcess(100)).toBe(false);
+    expect(monitor.lastScanFailed()).toBe(true);
+    psWorks = true;
+    // the list is still the one ps could not check: refused until a scan succeeds
+    expect(monitor.killProcess(200)).toBe(false);
+    expect(kills).toEqual([]);
+
+    await monitor.scan(3_000);
+    expect(monitor.killProcess(100)).toBe(true);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+  });
+
+  it('sends no SIGKILL when ps cannot read the age at the end of the grace period, though the last scan succeeded', async () => {
+    vi.useFakeTimers();
+    let psWorks = true;
+    const { monitor, kills } = setup([agent(100, REPO)], {
+      processAge: () => {
+        if (!psWorks) throw Object.assign(new Error('spawnSync /bin/ps EAGAIN'), { code: 'EAGAIN' });
+        return 600;
+      },
+    });
+    await monitor.scan(1_000);
+    const skipped = vi.fn();
+    monitor.on('escalation-skipped', skipped);
+    expect(monitor.killProcess(100)).toBe(true);
+    psWorks = false;
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+    expect(skipped).toHaveBeenCalledTimes(1);
+    expect(monitor.lastScanFailed()).toBe(true);
+  });
+
+  it('sends nothing to a PID that ps reports gone, and leaves kill unlocked', async () => {
+    // "gone" counted as "unknown" and the check passed: a PID reused since got the signal
+    // (safety review, 30.11.2026)
+    let age: number | 'gone' = 'gone';
+    const { monitor, kills } = setup([agent(100, REPO), agent(200, OTHER)], { processAge: () => age });
+    await monitor.scan(1_000);
+    expect(monitor.killProcess(100)).toBe(false);
+    expect(monitor.lastScanFailed()).toBe(false);
+    age = 600;
+    expect(monitor.killProcess(200)).toBe(true);
+    expect(kills).toEqual([{ pid: 200, signal: 'SIGTERM' }]);
+  });
+
+  it('sends no SIGKILL when ps reports the PID gone at the end of the grace period', async () => {
+    vi.useFakeTimers();
+    let age: number | 'gone' = 600;
+    const { monitor, kills } = setup([agent(100, REPO)], { processAge: () => age });
+    await monitor.scan(1_000);
+    const skipped = vi.fn();
+    monitor.on('escalation-skipped', skipped);
+    expect(monitor.killProcess(100)).toBe(true);
+    // processAlive still says yes: the process exited right after, or the PID went on
+    age = 'gone';
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+    expect(skipped).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing but SIGTERM when it stops inside the grace period', async () => {
+    // stop() sent SIGKILL at once: "kill, yes, exit" ended a process milliseconds after SIGTERM,
+    // before it could clean up (audit 2.B, 30.11.2026)
     vi.useFakeTimers();
     const { monitor, kills } = setup([agent(100, REPO)]);
     await monitor.scan(1_000);
-
     monitor.killProcess(100);
     monitor.stop();
-    expect(kills.map((k) => k.signal)).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+    expect(monitor.getTerminatingPids()).toEqual([100]);
+  });
 
-    await vi.advanceTimersByTimeAsync(5000);
+  it('waits out the rest of the grace period after it stops, then sends SIGKILL once and settles', async () => {
+    vi.useFakeTimers();
+    const { monitor, kills } = setup([agent(100, REPO)]);
+    await monitor.scan(1_000);
+    monitor.killProcess(100);
+    monitor.stop();
+    let settled = false;
+    void monitor.settleTerminations().then(() => (settled = true));
+
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(kills.map((k) => k.signal)).toEqual(['SIGTERM']);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(kills.map((k) => k.signal)).toEqual(['SIGTERM', 'SIGKILL']);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(settled).toBe(true);
+    expect(monitor.getTerminatingPids()).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(10_000);
     expect(kills).toHaveLength(2);
+  });
+
+  it('settles without SIGKILL as soon as the process exits within the grace period', async () => {
+    vi.useFakeTimers();
+    const { monitor, kills, alive } = setup([agent(100, REPO)]);
+    await monitor.scan(1_000);
+    monitor.killProcess(100);
+    monitor.stop();
+    let settled = false;
+    void monitor.settleTerminations().then(() => (settled = true));
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(settled).toBe(false);
+    alive.delete(100);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(settled).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+  });
+
+  it('drops a process that has already exited as soon as it is asked to settle, before any timer', async () => {
+    // the shutdown names what it waits for right after asking: never a process that is gone
+    const { monitor, alive } = setup([agent(100, REPO), agent(200, REPO)]);
+    await monitor.scan(1_000);
+    monitor.killProcess(100);
+    monitor.killProcess(200);
+    alive.delete(100);
+    monitor.stop();
+    const settled = monitor.settleTerminations();
+    expect(monitor.getTerminatingPids()).toEqual([200]);
+    alive.delete(200);
+    await settled;
+    expect(monitor.getTerminatingPids()).toEqual([]);
+  });
+
+  it('settles at once when nothing is being ended, or the grace period is 0', async () => {
+    vi.useFakeTimers();
+    const settledAtOnce = async (monitor: ProcessMonitor) => {
+      let settled = false;
+      void monitor.settleTerminations().then(() => (settled = true));
+      await vi.advanceTimersByTimeAsync(0);
+      return settled;
+    };
+    const idle = setup([agent(100, REPO)]);
+    await idle.monitor.scan(1_000);
+    idle.monitor.stop();
+    expect(await settledAtOnce(idle.monitor)).toBe(true);
+
+    const noGrace = setup([agent(100, REPO)], { killGraceMs: 0 });
+    await noGrace.monitor.scan(1_000);
+    noGrace.monitor.killProcess(100);
+    noGrace.monitor.stop();
+    expect(await settledAtOnce(noGrace.monitor)).toBe(true);
+    expect(noGrace.kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+  });
+
+  it('sends no SIGKILL after it stops when the PID belongs to a new process by the end of the grace period', async () => {
+    vi.useFakeTimers();
+    let age = 3600;
+    const { monitor, kills } = setup([agent(100, REPO)], { processAge: () => age });
+    await monitor.scan(1_000);
+    monitor.killProcess(100);
+    monitor.stop();
+    let settled = false;
+    void monitor.settleTerminations().then(() => (settled = true));
+    age = 1;
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(settled).toBe(true);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
   });
 
   it('pauses only the agents of the watched repository and what they started, and resumes them', async () => {

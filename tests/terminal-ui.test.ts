@@ -13,10 +13,15 @@ import {
   outputWidth,
   sanitize,
   shouldUseColor,
+  statusScanFailure,
   tildify,
   truncate,
   truncateStart,
 } from '../src/ui/format.js';
+import { ConfigManager } from '../src/core/config.js';
+import { ProcessMonitor } from '../src/core/process-monitor.js';
+import { MonitorSession } from '../src/core/session.js';
+import { CliError, statusOutput, stopWaiting, terminationWaitLine } from '../src/program.js';
 import { PlainReporter } from '../src/ui/plain.js';
 import { type FrameView, renderFrame, TerminalUI } from '../src/ui/terminal.js';
 import { cleanupTmpDirs, createHarness, type Harness, stripAnsi } from './helpers/harness.js';
@@ -100,6 +105,8 @@ describe('command parsing', () => {
 const NO_REPOSITORY_PAUSE = 'pause holds nothing without a current repository: use strayps watch <dir>.';
 const STARTED_STRAYPS_500 =
   'PID 500 started this strayps, so strayps does not end it. Run strayps from a terminal of its own to end it.';
+
+const LIST_OUTDATED = 'The process table cannot be read now: nothing is ended until a scan succeeds.';
 
 /** strayps started outside every repository, with an agent at work somewhere. */
 async function noRepositoryHarness(): Promise<Harness> {
@@ -897,6 +904,27 @@ describe('interactive terminal view', () => {
     under.ui.stop();
   });
 
+  it('refuses kill without a question while the last scan failed, and still offers pause', async () => {
+    const tui = await startUi(await busyHarness());
+    tui.h.setTableReadable(false);
+    await tui.h.monitor.scan();
+    tui.type('kill 300\r');
+    expect(tui.tty.screen).toContain(LIST_OUTDATED);
+    expect(LIST_OUTDATED.length + 1).toBeLessThanOrEqual(80);
+    expect(tui.tty.screen).not.toContain('[y/N]');
+    tui.type('y');
+    expect(tui.h.kills).toEqual([]);
+    tui.ui.stop();
+
+    const h = await busyHarness();
+    h.setTableReadable(false);
+    await h.monitor.scan();
+    expect(runCommand(h.session, parseCommand('kill 300'))).toEqual({ message: LIST_OUTDATED, level: 'error' });
+    // the emergency brake stays: pause still asks (maintainer decision 30.11.2026)
+    expect(runCommand(h.session, parseCommand('pause')).confirm?.prompt).toContain('Pause');
+    expect(h.kills).toEqual([]);
+  });
+
   it('says that pause holds, not ends, in the question and when it refuses yes', async () => {
     // The question for pause said "ENDS WHEN YOU ANSWER y" and "Nothing was ended" (external audit, 21.11.2026)
     const procs = [{ pid: 100, name: 'claude', cmd: 'claude', etime: '01:00:00' }];
@@ -1070,6 +1098,18 @@ describe('plain output', () => {
     expect(under.kills).toEqual([]);
   });
 
+  it('refuses kill without a question while the last scan failed', async () => {
+    const h = await busyHarness();
+    h.setTableReadable(false);
+    await h.monitor.scan();
+    const plain = startPlain(h);
+    await plain.send('kill 300\n');
+    await plain.send('yes\n');
+    expect(plain.lines.join('\n')).toContain(LIST_OUTDATED);
+    expect(plain.lines.join('\n')).not.toContain('Type "yes"');
+    expect(h.kills).toEqual([]);
+  });
+
   it('accepts commands line by line and stops on exit', async () => {
     const h = await busyHarness();
     const { lines, onExit, send } = startPlain(h);
@@ -1123,5 +1163,84 @@ describe('plain output', () => {
     h.session.addEvent({ type: 'process-alert', message: 'still here', severity: 'warn' });
     expect(onExit).not.toHaveBeenCalled();
     expect(lines.length).toBe(before + 1);
+  });
+});
+
+describe('strayps status', () => {
+  const statusOf = async (lister: () => Promise<[]>) => {
+    const configManager = new ConfigManager(null, undefined, { readOnly: true, globalConfigPath: null });
+    const processMonitor = new ProcessMonitor({ rootDir: null, selfPid: 999_999, processLister: lister, processKiller: () => false });
+    const session = new MonitorSession({ rootDir: null, configManager, processMonitor });
+    await processMonitor.scan();
+    const snapshot = session.getSnapshot();
+    session.dispose();
+    return snapshot;
+  };
+
+  it('fails when the process table cannot be read, instead of reporting a machine without agents', async () => {
+    // It printed "No agent or MCP processes found." and exited with 0 (audit 2.A, 30.11.2026)
+    const snapshot = await statusOf(async () => {
+      throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+    });
+    expect(statusScanFailure(snapshot)).toBe('Process scan failed: process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+  });
+
+  it('ends with an error instead of printing a table when the scan failed', async () => {
+    const failed = await statusOf(async () => {
+      throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+    });
+    expect(() => statusOutput(failed, createPalette(false), 120)).toThrow(CliError);
+    expect(() => statusOutput(failed, createPalette(false), 120)).toThrow('Process scan failed: process table could not be read');
+    const read = await statusOf(async () => []);
+    expect(statusOutput(read, createPalette(false), 120)).toContain('No agent or MCP processes found.');
+  });
+
+  it('reports an empty table it could read as no processes found', async () => {
+    const snapshot = await statusOf(async () => []);
+    expect(statusScanFailure(snapshot)).toBeUndefined();
+    expect(formatStatusReport(snapshot, createPalette(false)).join('\n')).toContain('No agent or MCP processes found.');
+  });
+});
+
+describe('leaving strayps while a process is being ended', () => {
+  it('names what it waits for on exit and how to stop waiting, in a terminal and in a background job', () => {
+    expect(terminationWaitLine([], 3000)).toBeNull();
+    expect(terminationWaitLine([300], 3000)).toBe(
+      'Waiting up to 3s for PID 300 to exit after SIGTERM (SIGKILL if it does not); stop again (Ctrl+C or kill -TERM) to leave it running.',
+    );
+    expect(terminationWaitLine([300, 301], 2500)).toContain('Waiting up to 3s for PID 300, 301 ');
+    expect(terminationWaitLine([300, 301], 2500)).toContain('to leave them running.');
+  });
+
+  it('stops waiting on a second stop without sending SIGKILL, and names what may still run', async () => {
+    vi.useFakeTimers();
+    const h = createHarness({ procs: [{ pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' }] });
+    // it ignores SIGTERM
+    h.stubborn.add(300);
+    await h.monitor.scan();
+    expect(h.session.killProcess(300)).toEqual({ ok: true, pid: 300 });
+    h.monitor.stop();
+    void h.monitor.settleTerminations();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const lines: string[] = [];
+    stopWaiting(h.monitor, (line) => lines.push(line));
+    expect(lines).toEqual(['Stopped waiting: SIGTERM was sent to PID 300, which may still be running.']);
+    expect(h.kills).toEqual([{ pid: 300, signal: 'SIGTERM' }]);
+
+    // stdout full or closed: the line is dropped, the stop goes on
+    expect(() =>
+      stopWaiting(h.monitor, () => {
+        throw Object.assign(new Error('write EAGAIN'), { code: 'EAGAIN' });
+      }),
+    ).not.toThrow();
+    expect(h.kills).toEqual([{ pid: 300, signal: 'SIGTERM' }]);
+  });
+
+  it('says nothing on a second stop when nothing is being ended', async () => {
+    const h = await busyHarness();
+    const lines: string[] = [];
+    stopWaiting(h.monitor, (line) => lines.push(line));
+    expect(lines).toEqual([]);
   });
 });

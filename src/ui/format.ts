@@ -235,6 +235,14 @@ export function formatProcessTable(
   return lines;
 }
 
+/**
+ * The message of a scan that failed, for `strayps status`: a table that could not be read is no
+ * machine without agents, and status said so with exit code 0 (audit 2.A, 30.11.2026).
+ */
+export function statusScanFailure(snapshot: StatusSnapshot): string | undefined {
+  return snapshot.events.find((event) => event.type === 'scan-error')?.message;
+}
+
 /** A compact multi-line status report (metrics + processes) for non-interactive output. */
 export function formatStatusReport(
   snapshot: StatusSnapshot,

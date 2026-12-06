@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { classifyStatus, STALE_QUIET_SEC } from './processes/classify.js';
-import { formatReadableCmd } from './processes/command-line.js';
+import { formatReadableCmd, redactSecrets } from './processes/command-line.js';
 import { homeDirectory, resolveProcessCwds } from './processes/cwd.js';
 import { MEMORY_READ_INTERVAL_MS, readFootprints } from './processes/memory.js';
 import { programNames } from './processes/program-names.js';
@@ -64,11 +64,13 @@ export interface ProcessMonitorOptions {
    */
   processAlive?: (pid: number) => boolean;
   /**
-   * Seconds since the process with this PID started, or undefined if unknown. Before SIGKILL the
-   * monitor checks that the PID still names the process it sent SIGTERM to. Defaults to `ps` with
-   * the built-in killer, and to "unknown" when a custom `processKiller` is supplied.
+   * Seconds since the process with this PID started, undefined if unknown, or 'gone' when no such
+   * process runs. Before SIGTERM and SIGKILL the monitor checks that the PID still names the process
+   * it listed; nothing is sent to one that is gone. Throws when the age cannot be read right now (ps
+   * gave no answer): nothing is sent then either. Defaults to `ps` with the built-in killer, and to
+   * "unknown" when a custom `processKiller` is supplied.
    */
-  processAge?: (pid: number) => number | undefined;
+  processAge?: (pid: number) => number | undefined | 'gone';
   /**
    * Seconds since each of these processes started, read right before pause holds them; a PID
    * missing from the result is unknown. Defaults to one `ps` call with the built-in killer, and to
@@ -144,11 +146,17 @@ interface PauseExtra {
   agent: number;
 }
 
-/** What one scan knows beyond a single process, built once per scan. */
-interface ScanContext {
-  now: number;
-  /** Monotonic time when `ps` read the ages of this scan. */
+/** When this scan read the process table, on the monotonic clock. */
+interface ListTimes {
+  /** After `ps` answered: when it had read the ages at the latest. */
   listedAt: number;
+  /** Before `ps` was started: when it read the ages at the earliest. */
+  listStartedAt: number;
+}
+
+/** What one scan knows beyond a single process, built once per scan. */
+interface ScanContext extends ListTimes {
+  now: number;
   tree: ProcessTree;
   selfAncestors: Set<number>;
   candidateByPid: Map<number, Candidate>;
@@ -176,7 +184,7 @@ export class ProcessMonitor extends EventEmitter {
   private processLister: () => Promise<RawProcessInfo[]>;
   private processKiller: (pid: number, signal?: NodeJS.Signals) => boolean;
   private processAlive: (pid: number) => boolean;
-  private processAge: (pid: number) => number | undefined;
+  private processAge: (pid: number) => number | undefined | 'gone';
   private processAges: (pids: number[]) => Map<number, number>;
   private processTree: () => RawProcessInfo[] | undefined;
   private cwdResolver: (pids: number[]) => Promise<Map<number, string>>;
@@ -188,6 +196,11 @@ export class ProcessMonitor extends EventEmitter {
   private paused: Set<number> = new Set();
   /** For each held PID: its age and the monotonic time when it was measured, to tell a reused PID. */
   private heldSince: Map<number, { elapsedSec: number; at: number }> = new Map();
+  /**
+   * Held PIDs whose age `ps` did not give right before SIGSTOP, with the monotonic time of the hold:
+   * the PID may have named another process by then (safety review H1, 06.12.2026).
+   */
+  private heldUnchecked: Map<number, number> = new Map();
   /** Counts every SIGSTOP; per held PID the count at its hold, to tell holds newer than a scan's list. */
   private holdCount = 0;
   private holdNumber: Map<number, number> = new Map();
@@ -214,6 +227,13 @@ export class ProcessMonitor extends EventEmitter {
   /** Footprint in bytes per PID from the last read, for processes still listed. */
   private footprints: Map<number, number> = new Map();
   private lastMemoryReadAt = -Infinity;
+  /**
+   * The last scan could not read the process table, or ps gave no answer since when an age was read
+   * for kill. The list stays (a held process must not be forgotten, audit 2.A), but nothing is ended
+   * from it until a scan succeeds: ps cannot check then whether a PID still names the listed process
+   * (safety review, maintainer decision 30.11.2026).
+   */
+  private scanFailed = false;
   /** PIDs that received SIGTERM and are inside their grace period. */
   private terminating: Map<number, { timer: NodeJS.Timeout; process: MonitoredProcess; sentAt: number }> = new Map();
 
@@ -265,19 +285,54 @@ export class ProcessMonitor extends EventEmitter {
   }
 
   /**
-   * Stops polling. Processes still inside their SIGTERM grace period are checked one last time,
-   * so that quitting right after a kill does not leave a process behind that ignores SIGTERM.
+   * Stops polling and continues what is held. Processes inside their SIGTERM grace period are left
+   * to it: SIGKILL at once ended a process milliseconds after SIGTERM when a person typed "exit"
+   * right after a kill (audit 2.B, 30.11.2026). `settleTerminations` waits out the rest.
    */
   public stop(): void {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
-    // Never leave an agent held when strayps goes away
+    // Never leave an agent held when strayps goes away. Before the wait for what is being ended:
+    // a process cleaning up on SIGTERM may need the children pause held until now.
     this.resumePaused();
-    for (const pid of Array.from(this.terminating.keys())) {
-      this.escalateKill(pid);
-    }
+  }
+
+  /**
+   * Resolves once no SIGTERM grace period is open: each process has exited, or its grace timer ran
+   * `escalateKill` (with every check there), so it takes `killGraceMs` at most. The first check runs
+   * at once. The checks run on a timer that keeps Node running while strayps shuts down: the grace
+   * timers do not, and without it they would never fire.
+   */
+  public settleTerminations(pollMs = 50): Promise<void> {
+    return new Promise((resolve) => {
+      const check = (): void => {
+        for (const [pid, pending] of Array.from(this.terminating)) {
+          if (this.processAlive(pid)) continue;
+          clearTimeout(pending.timer);
+          this.terminating.delete(pid);
+        }
+        if (this.terminating.size === 0) resolve();
+        else setTimeout(check, pollMs);
+      };
+      check();
+    });
+  }
+
+  /** True while ps cannot be relied on (see `scanFailed`): `killProcess` refuses then. */
+  public lastScanFailed(): boolean {
+    return this.scanFailed;
+  }
+
+  /** PIDs that got SIGTERM and are inside their grace period. */
+  public getTerminatingPids(): number[] {
+    return Array.from(this.terminating.keys());
+  }
+
+  /** How long a process gets after SIGTERM before SIGKILL, in milliseconds. */
+  public getKillGraceMs(): number {
+    return this.killGraceMs;
   }
 
   public setSilenceTimeoutSec(seconds: number): void {
@@ -329,6 +384,7 @@ export class ProcessMonitor extends EventEmitter {
     }
     this.scanInFlight = this.performScan(now)
       .catch((err: unknown) => {
+        this.scanFailed = true;
         this.emit('scan-error', err);
         return this.getProcesses();
       })
@@ -348,6 +404,8 @@ export class ProcessMonitor extends EventEmitter {
     // does not have yet: they must not be forgotten when the scan goes on (safety review, 22.11.2026)
     const holdsBeforeList = this.holdCount;
     const heldAfterList = (pid: number): boolean => (this.holdNumber.get(pid) ?? 0) > holdsBeforeList;
+    // ps samples the ages at some moment between these two; see `stillHeld`
+    const listStartedAt = this.monotonicNow();
     const rawList = await this.processLister();
     // Monotonic clock when ps had read the ages: Linux ps measures etime monotonically, so a wall
     // clock jump (NTP, VM sync) must never make a held process look replaced and stay stopped.
@@ -359,7 +417,7 @@ export class ProcessMonitor extends EventEmitter {
 
     const candidates = this.listedByOwnCommandLine(tree, selfAncestors);
     this.addMcpClients(tree, candidates);
-    this.addWhatAgentsStarted(tree, candidates, selfAncestors, listedAt, heldAfterList);
+    this.addWhatAgentsStarted(tree, candidates, selfAncestors, { listedAt, listStartedAt }, heldAfterList);
     const pids = candidates.list.map((c) => c.raw.pid);
 
     const cwdMap = await this.cwdResolver(pids);
@@ -382,6 +440,7 @@ export class ProcessMonitor extends EventEmitter {
     const scan: ScanContext = {
       now,
       listedAt,
+      listStartedAt,
       tree,
       selfAncestors,
       candidateByPid: candidates.byPid,
@@ -425,6 +484,7 @@ export class ProcessMonitor extends EventEmitter {
     // With the list it belongs to: set while a scan waits, it paired a new tree with the old list
     this.lastScan = { at: listedAt, tree };
 
+    this.scanFailed = false;
     const processes = this.getProcesses();
     this.emit('scan-complete', processes);
     return processes;
@@ -484,7 +544,7 @@ export class ProcessMonitor extends EventEmitter {
     tree: ProcessTree,
     candidates: Candidates,
     selfAncestors: Set<number>,
-    listedAt: number,
+    times: ListTimes,
     heldAfterList: (pid: number) => boolean,
   ): void {
     const agentAbove = (pid: number): boolean => {
@@ -502,7 +562,7 @@ export class ProcessMonitor extends EventEmitter {
       // A held process stays in view until it is continued or gone, wherever it is in the tree now:
       // a held browser whose MCP server was ended moved to PID 1, left the list and the set of held
       // processes, and stayed stopped for good (review, 20.11.2026)
-      if (this.stillHeld(raw, listedAt, heldAfterList(raw.pid))) {
+      if (this.stillHeld(raw, times, heldAfterList(raw.pid))) {
         const held: Candidate = { raw, category: this.tracked.get(raw.pid)?.category ?? 'child' };
         candidates.list.push(held);
         candidates.byPid.set(raw.pid, held);
@@ -600,7 +660,7 @@ export class ProcessMonitor extends EventEmitter {
           !selfAncestors.has(agentPid) &&
           !hostOnTheWay(tree, raw.pid, agentPid) &&
           !this.endingAbove(tree, raw.pid, agentPid)));
-    const paused = this.stillHeld(raw, listedAt, scan.heldAfterList(raw.pid));
+    const paused = this.stillHeld(raw, scan, scan.heldAfterList(raw.pid));
 
     const { status, reason } = classifyStatus(
       {
@@ -734,12 +794,19 @@ export class ProcessMonitor extends EventEmitter {
     }
   }
 
-  /** Drops the history of what this scan no longer lists, and the holds of what is gone. */
+  /**
+   * Drops the history of what this scan no longer lists, and the holds of what is gone. A hold is
+   * forgotten only when its process is gone (or `stillHeld` found its PID on a younger process),
+   * never because a table does not list it: a table read wrong forgot every hold, and the agents
+   * stayed stopped for good (audit 2.A, 30.11.2026). A process still alive is listed as held again
+   * by the next table that has it (`addWhatAgentsStarted`).
+   */
   private forgetWhatIsGone(seenPids: Set<number>, tree: ProcessTree, heldAfterList: (pid: number) => boolean): void {
+    const gone = (pid: number): boolean => !heldAfterList(pid) && !this.processAlive(pid);
     for (const pid of Array.from(this.tracked.keys())) {
       if (!seenPids.has(pid)) {
         this.tracked.delete(pid);
-        if (!heldAfterList(pid)) this.forgetHold(pid);
+        if (gone(pid)) this.forgetHold(pid);
         this.alertedPids.delete(pid);
         this.cpuSamples.delete(pid);
         this.children.delete(pid);
@@ -748,7 +815,7 @@ export class ProcessMonitor extends EventEmitter {
 
     // Held PIDs that never made it into the list and are gone now
     for (const pid of Array.from(this.paused)) {
-      if (!tree.has(pid) && !heldAfterList(pid)) this.forgetHold(pid);
+      if (!tree.has(pid) && gone(pid)) this.forgetHold(pid);
     }
   }
 
@@ -872,12 +939,16 @@ export class ProcessMonitor extends EventEmitter {
     // Never strayps, nor an agent it runs under: ending that ends the session strayps runs in
     // (maintainer decision, 29.11.2026; pause has refused it since 22.11.2026)
     if (pid === this.selfPid || this.lastSelfAncestors.has(pid)) return false;
+    if (this.scanFailed) return false;
     const proc = this.tracked.get(pid);
     if (!proc) return false;
     // The list is up to one scan old: the process may have exited and its PID gone to a new one,
     // which is younger than the listed process was. Pause has checked this since fe40c47; kill did
     // not (external audit, 21.11.2026)
-    if (this.isYoungerThanListed(pid, proc.elapsedSec)) return false;
+    const age = this.readAge(pid);
+    // gone: a PID handed on since would get the signal (safety review, 30.11.2026)
+    if (age === null || age === 'gone') return false;
+    if (age !== undefined && age + 2 < proc.elapsedSec) return false;
 
     const sent = this.processKiller(pid, signal);
     if (!sent) return false;
@@ -905,10 +976,18 @@ export class ProcessMonitor extends EventEmitter {
     return true;
   }
 
-  /** True when `ps` reads the PID as younger than the listed process was at its scan (2 s slack: etime has whole seconds). */
-  private isYoungerThanListed(pid: number, listedAgeSec: number): boolean {
-    const age = this.processAge(pid);
-    return age !== undefined && age + 2 < listedAgeSec;
+  /**
+   * The age `ps` reads for a PID (undefined: unknown), or null when ps gave no answer. Then the
+   * table cannot be read either: the list counts as out of date, as after a failed scan, until a
+   * scan succeeds (safety review, 30.11.2026).
+   */
+  private readAge(pid: number): number | undefined | 'gone' | null {
+    try {
+      return this.processAge(pid);
+    } catch {
+      this.scanFailed = true;
+      return null;
+    }
   }
 
   private escalateKill(pid: number): void {
@@ -917,9 +996,17 @@ export class ProcessMonitor extends EventEmitter {
     clearTimeout(pending.timer);
     this.terminating.delete(pid);
     if (!this.processAlive(pid)) return;
+    // ps cannot read the table, so the checks below cannot read the age either and would let
+    // SIGKILL through to whatever has the PID now. Left running is the mistake that can be undone.
+    const age = this.scanFailed ? null : this.readAge(pid);
+    if (age === null) {
+      this.emit('escalation-skipped', { pid, process: pending.process, signal: 'SIGKILL' } satisfies ProcessKilledEvent);
+      return;
+    }
+    // exited on SIGTERM after all; a PID reused just now would get SIGKILL (safety review, 30.11.2026)
+    if (age === 'gone') return;
     // The process may have exited on SIGTERM and the system handed its PID to a new one within the
     // grace period: a process younger than our SIGTERM is not the one that was confirmed
-    const age = this.processAge(pid);
     if (age !== undefined && age + 1 < Math.max(0, this.monotonicNow() - pending.sentAt) / 1000) return;
     // or, gone and replaced before SIGTERM, a process younger than the one that was listed
     if (age !== undefined && age + 2 < pending.process.elapsedSec) return;
@@ -996,16 +1083,32 @@ export class ProcessMonitor extends EventEmitter {
   }
 
   /** True when this PID is held and still names the process that was held. */
-  private stillHeld(raw: RawProcessInfo, listedAt: number, heldAfterList = false): boolean {
+  private stillHeld(raw: RawProcessInfo, { listedAt, listStartedAt }: ListTimes, heldAfterList = false): boolean {
     if (!this.paused.has(raw.pid)) return false;
     // held after this list was read: `raw` may be the process that had the PID before
     if (heldAfterList) return true;
     const since = this.heldSince.get(raw.pid);
     if (since && raw.etime !== undefined) {
       const expected = since.elapsedSec + Math.max(0, listedAt - since.at) / 1000;
-      if (parseElapsedTime(raw.etime).elapsedSec + 2 < expected) {
-        // The held process is gone and the PID names another one, which was never held
+      const age = parseElapsedTime(raw.etime).elapsedSec;
+      if (age + 2 < expected) {
+        // The held process is gone and the PID names another one
+        const heldAt = this.heldUnchecked.get(raw.pid);
         this.forgetHold(raw.pid);
+        // Held without an age check, the SIGSTOP went to whatever had the PID then. A process that
+        // already ran at the hold had the PID then, so it is the one stopped: forgotten without a
+        // SIGCONT, it stayed stopped for good (safety review H1, maintainer decision 06.12.2026).
+        // One that started after the hold was never stopped by strayps and is left alone; within
+        // the 2 s of etime rounding it is continued, since a stop left in place costs more than a
+        // SIGCONT to a running process. Measured from before ps ran: ps read the age at some point
+        // after that, and a slow ps (a loaded machine, where ps also gave no ages) made the process
+        // look born after the hold and left it stopped (safety review of H1, 06.12.2026)
+        if (heldAt !== undefined && age + 2 >= Math.max(0, listStartedAt - heldAt) / 1000) {
+          // Logged only when sent; the name is argv[0] where ps gave no comm, chosen by the process
+          if (this.processKiller(raw.pid, 'SIGCONT')) {
+            this.emit('held-pid-continued', { pid: raw.pid, name: redactSecrets(raw.name) });
+          }
+        }
         return false;
       }
     }
@@ -1066,7 +1169,7 @@ export class ProcessMonitor extends EventEmitter {
         gone.push(target.pid);
         continue;
       }
-      if (this.hold(target.pid, target.elapsedSec, at)) {
+      if (this.hold(target.pid, target.elapsedSec, at, ages.has(target.pid))) {
         held.push(target.pid);
         if (target.category === 'agent') heldAgents.add(target.pid);
       } else {
@@ -1118,8 +1221,9 @@ export class ProcessMonitor extends EventEmitter {
    * SIGSTOP for one process, remembered with its age at `at` (monotonic clock) to tell a reused PID
    * later. Never strayps, the processes that started it, or a process inside its SIGTERM grace period:
    * every SIGSTOP goes through here, so these refusals hold whatever offered the process.
+   * `ageChecked`: `ps` read the PID's age right before, and it fit `elapsedSec`.
    */
-  private hold(pid: number, elapsedSec: number | undefined, at: number): boolean {
+  private hold(pid: number, elapsedSec: number | undefined, at: number, ageChecked: boolean): boolean {
     // Without a current repository pause holds nothing: there is no session it could be meant for
     if (this.rootDir === null) return false;
     if (pid === this.selfPid || this.lastSelfAncestors.has(pid) || this.terminating.has(pid)) return false;
@@ -1129,6 +1233,8 @@ export class ProcessMonitor extends EventEmitter {
     this.holdNumber.set(pid, this.holdCount);
     if (elapsedSec !== undefined) this.heldSince.set(pid, { elapsedSec, at });
     else this.heldSince.delete(pid);
+    if (ageChecked) this.heldUnchecked.delete(pid);
+    else this.heldUnchecked.set(pid, this.monotonicNow());
     const listed = this.tracked.get(pid);
     if (listed) listed.paused = true;
     // Whatever ends strayps from now on (a crash, process.exit, an uncaught exception, the normal
@@ -1145,6 +1251,7 @@ export class ProcessMonitor extends EventEmitter {
   private forgetHold(pid: number): void {
     this.paused.delete(pid);
     this.heldSince.delete(pid);
+    this.heldUnchecked.delete(pid);
     this.holdNumber.delete(pid);
   }
 
@@ -1193,7 +1300,7 @@ export class ProcessMonitor extends EventEmitter {
       for (const raw of found) {
         const elapsedSec = raw.etime !== undefined ? parseElapsedTime(raw.etime).elapsedSec : undefined;
         if (this.youngerThanExpected(ages.get(raw.pid), elapsedSec, at)) continue;
-        if (this.hold(raw.pid, elapsedSec, at)) {
+        if (this.hold(raw.pid, elapsedSec, at, ages.has(raw.pid))) {
           alsoHeld.push(raw.pid);
           heldNow = true;
         } else {

@@ -9,7 +9,10 @@ import {
   parsePsOutput,
   PS_COMM_ARGS,
   PS_MAIN_ARGS,
+  psFoundNothing,
+  readProcessTable,
 } from '../src/core/processes/system.js';
+import type { RawProcessInfo } from '../src/core/processes/types.js';
 
 describe('footprint output', () => {
   it('takes phys_footprint per requested PID from the JSON, whatever the processes are called', () => {
@@ -175,5 +178,63 @@ describe('working directory resolution', () => {
 
   it('returns an empty map for an empty PID list', async () => {
     expect((await resolveProcessCwds([])).size).toBe(0);
+  });
+});
+
+describe('reading the process table', () => {
+  const SELF = 4242;
+  const table = (...pids: number[]): RawProcessInfo[] => pids.map((pid) => ({ pid, name: 'x', cmd: 'x', cpu: 0, memory: 0 }));
+  const source = (name: string, result: RawProcessInfo[] | Error) => ({
+    name,
+    read: async () => {
+      if (result instanceof Error) throw result;
+      return result;
+    },
+  });
+  // execFile puts the whole command line into its message; the reason must not repeat it
+  const failed = (code: string | number) =>
+    Object.assign(new Error('Command failed: /bin/ps -A -ww -o pid,args\nps: fork: Resource temporarily unavailable'), { code });
+
+  it('takes the table of the second source when the first cannot be read', async () => {
+    const rows = await readProcessTable([source('ps', failed('EAGAIN')), source('ps-list', table(1, SELF))], SELF);
+    expect(rows.map((r) => r.pid)).toEqual([1, SELF]);
+  });
+
+  it('rejects with the reason of each source when neither can be read, never with an empty table', async () => {
+    // An empty table was taken for an empty machine: every hold was forgotten, and resume and the
+    // exit had nothing left to continue (audit 2.A, 30.11.2026)
+    const read = readProcessTable([source('ps', failed('EAGAIN')), source('ps-list', failed(1))], SELF);
+    await expect(read).rejects.toThrow('process table could not be read (ps: EAGAIN; ps-list: exit code 1)');
+    await expect(read).rejects.not.toThrow('/bin/ps');
+  });
+
+  it('counts a table without strayps itself as not read, and falls back', async () => {
+    const rows = await readProcessTable([source('ps', table(1, 2)), source('ps-list', table(1, SELF))], SELF);
+    expect(rows.map((r) => r.pid)).toEqual([1, SELF]);
+  });
+
+  it('rejects when no source lists strayps itself', async () => {
+    await expect(readProcessTable([source('ps', []), source('ps-list', table(1))], SELF)).rejects.toThrow(
+      'process table could not be read (ps: strayps itself is not in it; ps-list: strayps itself is not in it)',
+    );
+  });
+});
+
+describe('telling "ps found no such process" from "ps could not answer"', () => {
+  it('takes only a ps that ran, exited with 1 and said nothing on stderr for "no such process"', () => {
+    // Shapes of execFileSync errors, as measured on macOS (30.11.2026)
+    expect(psFoundNothing({ status: 1, signal: null, stderr: '' })).toBe(true);
+    // ps ran but failed inside (a sysctl, /proc with the file table full): it says so on stderr,
+    // with the same exit code 1 (safety review, 30.11.2026)
+    expect(psFoundNothing({ status: 1, signal: null, stderr: 'ps: sysctl: Cannot allocate memory\n' })).toBe(false);
+    expect(psFoundNothing({ status: 1, signal: null, stderr: 'ps: process id too large: 999999\n' })).toBe(false);
+    expect(psFoundNothing({ status: 2, signal: null, stderr: '' })).toBe(false);
+    // stderr not captured: nothing to tell the two apart by
+    expect(psFoundNothing({ status: 1, signal: null })).toBe(false);
+    // could not start (process limit, missing binary), or killed by the timeout: no answer at all
+    expect(psFoundNothing({ code: 'EAGAIN', status: null, signal: null })).toBe(false);
+    expect(psFoundNothing({ code: 'ENOENT', status: null, signal: null })).toBe(false);
+    expect(psFoundNothing({ code: 'ETIMEDOUT', status: null, signal: 'SIGTERM' })).toBe(false);
+    expect(psFoundNothing(new Error('anything else'))).toBe(false);
   });
 });

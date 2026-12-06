@@ -1,6 +1,6 @@
 import { formatMemory, sumMemory } from '../core/processes/memory.js';
 import type { MonitoredProcess, PauseTarget } from '../core/processes/types.js';
-import type { MonitorSession } from '../core/session.js';
+import { LIST_OUTDATED_ERROR, type MonitorSession } from '../core/session.js';
 import { sanitize } from './format.js';
 
 export type LeashCommand =
@@ -155,6 +155,9 @@ export function runCommand(session: MonitorSession, command: LeashCommand): Comm
       }
       const proc = plan.target;
       // Refused before the question: a yes would change nothing (the session refuses it too)
+      if (plan.listOutdated) {
+        return { message: LIST_OUTDATED_ERROR, level: 'error' };
+      }
       if (plan.startedStrayps) {
         return {
           message: `PID ${proc.pid} started this strayps, so strayps does not end it. Run strayps from a terminal of its own to end it.`,
@@ -194,7 +197,13 @@ export function runCommand(session: MonitorSession, command: LeashCommand): Comm
               const gone = result.notFound ?? [];
               if (gone.length > 0) parts.push(`PID ${gone.join(', ')} had exited or no longer ${gone.length === 1 ? 'belongs' : 'belong'} to the session, nothing sent`);
               const failed = result.failed ?? [];
-              if (failed.length > 0) parts.push(`PID ${failed.join(', ')}: nothing sent (gone, another process now, or not permitted)`);
+              if (failed.length > 0) {
+                parts.push(
+                  result.listOutdated
+                    ? `PID ${failed.join(', ')}: nothing sent, the process table cannot be read now (end ${failed.length === 1 ? 'it' : 'them'} again once a scan succeeds)`
+                    : `PID ${failed.join(', ')}: nothing sent (gone, another process now, or not permitted)`,
+                );
+              }
               return { message: parts.join('; '), level: left.length > 0 || failed.length > 0 ? 'warn' : 'info' };
             },
           },

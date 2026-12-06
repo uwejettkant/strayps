@@ -207,6 +207,25 @@ describe('strayps CLI', () => {
     expect(run.output()).not.toContain('Continued the');
   });
 
+  it('stops at once after a kill in the demo, without a wait or SIGKILL, with exit code 0', async () => {
+    // strayps waits out the SIGTERM grace period on exit only while a process is still there; the
+    // demo's processes are gone at once, so this guards the exit path, not the wait (tested in
+    // process-kill and terminal-ui)
+    const dir = makeRepoDir();
+    const run = runCli(['watch', dir, '--demo', '--no-dashboard']);
+    await run.waitFor(READY);
+    run.child.stdin.write('kill 31877\n');
+    await run.waitFor('Type "yes"');
+    run.child.stdin.write('yes\n');
+    await run.waitFor('Sent SIGTERM to PID 31877');
+    const asked = Date.now();
+    run.child.stdin.write('exit\n');
+    expect(await exitWithin(run, 2_500)).toEqual({ code: 0, signal: null });
+    expect(Date.now() - asked).toBeLessThan(2_500);
+    expect(run.output()).not.toContain('SIGKILL');
+    expect(run.output()).not.toContain('Waiting');
+  });
+
   it('keeps holding the demo processes across scans, so resume continues them later', async () => {
     // The demo's processes had a fixed age: two seconds after pause they looked like new processes
     // under the same PIDs, pause forgot them, and resume said "Nothing is paused"
@@ -826,5 +845,50 @@ describe('strayps as a library', () => {
     ]);
     expect(result, output).toEqual({ code: 0, signal: null });
     expect(output).toBe(`imported function ${packageVersion}`);
+  });
+
+  it('keeps Node running while it waits out a grace period after stop, so the SIGKILL still comes', async () => {
+    // The grace timers do not keep Node alive: without a timer that does, a shutdown that waits
+    // for them ends with nothing sent and no summary. Fake process table, a killer that only
+    // records: no real process is reached.
+    const cwd = makeTmpDir();
+    const entry = pathToFileURL(path.join(repoRoot, 'src/index.ts')).href;
+    const loader = pathToFileURL(path.join(repoRoot, 'node_modules/tsx/dist/loader.mjs')).href;
+    const script = `
+      const lib = await import(${JSON.stringify(entry)});
+      const { ProcessMonitor } = lib.ProcessMonitor ? lib : lib.default;
+      const sent = [];
+      const monitor = new ProcessMonitor({
+        rootDir: null,
+        selfPid: 999999,
+        killGraceMs: 300,
+        processLister: async () => [{ pid: 4242, name: 'claude', cmd: 'claude', cwd: '/work/x', cpu: 0, etime: '10:00' }],
+        processKiller: (pid, signal) => { sent.push(signal); return true; },
+        processAlive: () => true,
+      });
+      await monitor.scan();
+      monitor.killProcess(4242);
+      monitor.stop();
+      await monitor.settleTerminations();
+      process.stdout.write('settled ' + sent.join(','));
+    `;
+    const child = spawn(process.execPath, ['--import', loader, '--input-type=module', '-e', script], {
+      cwd,
+      env: { ...process.env, NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }) as unknown as ChildProcessWithoutNullStreams;
+    children.push(child);
+    let output = '';
+    child.stdout.on('data', (chunk: Buffer) => (output += chunk.toString()));
+    child.stderr.on('data', (chunk: Buffer) => (output += chunk.toString()));
+    const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.on('exit', (code, signal) => resolve({ code, signal }));
+    });
+    const result = await Promise.race([
+      exit,
+      new Promise<'still running'>((resolve) => setTimeout(() => resolve('still running'), 8_000).unref()),
+    ]);
+    expect(output).toBe('settled SIGTERM,SIGKILL');
+    expect(result).toEqual({ code: 0, signal: null });
   });
 });
