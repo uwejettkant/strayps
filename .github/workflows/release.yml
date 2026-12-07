@@ -1,0 +1,105 @@
+name: Release to npm
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run all checks and npm publish --dry-run without publishing"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: npm-publish
+      url: https://www.npmjs.com/package/strayps
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # Node 24 bundles npm >= 11.5.1, required for native OIDC Trusted Publishing.
+          # Do not set registry-url here: setup-node writes a blank NODE_AUTH_TOKEN entry
+          # into .npmrc, which prevents npm from using OIDC Trusted Publishing.
+          node-version: "24"
+          cache: npm
+
+      - name: Verify npm version and release tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          npm_ver="$(npm --version)"
+          echo "Using npm ${npm_ver}"
+          node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            if (!ok) {
+              console.error(`npm >= 11.5.1 required for OIDC Trusted Publishing, found ${process.argv[1]}`);
+              process.exit(1);
+            }
+          ' "${npm_ver}"
+
+          pkg_ver="$(node -p 'require("./package.json").version')"
+          if [[ ! "${pkg_ver}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "package.json version '${pkg_ver}' is not a stable semver X.Y.Z" >&2
+            exit 1
+          fi
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ "${REF_NAME}" != "v${pkg_ver}" ]]; then
+              echo "Tag '${REF_NAME}' does not match package.json version 'v${pkg_ver}'" >&2
+              exit 1
+            fi
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" && "${DRY_RUN}" != "true" ]]; then
+            if [[ "${REF_NAME}" != "main" && "${REF_NAME}" != "v${pkg_ver}" ]]; then
+              echo "Refusing non-dry-run dispatch from '${REF_NAME}' (must be 'main' or 'v${pkg_ver}')" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev
+
+      - name: Run quality gate
+        run: npm run check
+
+      - name: Verify packed tarball and consumer imports
+        run: scripts/scenarios/package-check.sh
+
+      - name: Publish to npm
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${DRY_RUN}" == "true" ]]; then
+            npm publish --dry-run --access public
+          else
+            npm publish --provenance --access public
+          fi
