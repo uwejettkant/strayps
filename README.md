@@ -6,7 +6,7 @@
 
 **See every AI coding agent and MCP server running on your machine, find the ones left behind, and end them one session at a time. Local only: no account, no telemetry.**
 
-![package size](https://img.shields.io/badge/package-98.6%20kB-5BE49B?style=flat-square&labelColor=0D120F)
+![package size](https://img.shields.io/badge/package-105.3%20kB-5BE49B?style=flat-square&labelColor=0D120F)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-5BE49B?style=flat-square&logo=typescript&labelColor=0D120F)](./tsconfig.json)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20%20LTS-5BE49B?style=flat-square&logo=node.js&labelColor=0D120F)](./package.json)
 [![Local](https://img.shields.io/badge/privacy-local%20only%20%C2%B7%20no%20account%20%C2%B7%20no%20telemetry-5BE49B?style=flat-square&labelColor=0D120F)](#security-model)
@@ -241,32 +241,37 @@ await processMonitor.settleTerminations();
 
 ```text
 strayps/
-├── assets/                  # SVG banner
+├── assets/                    # SVG banner
 ├── scripts/
-│   └── scenarios/           # Sandbox repo, pseudo-terminal driver, package check
+│   └── scenarios/             # Sandbox repo, pseudo-terminal driver, package check
 ├── src/
-│   ├── cli.ts               # Binary entry point
-│   ├── index.ts             # Library entry point (importing it starts nothing)
-│   ├── program.ts           # Commands, argument validation, wiring, shutdown
-│   ├── server.ts            # Read-only Hono server: request guards, status, SSE stream
+│   ├── cli.ts                 # Binary entry point
+│   ├── index.ts               # Library entry point (importing it starts nothing)
+│   ├── program.ts             # CLI entry, watch/status wiring, shutdown orchestration
+│   ├── server.ts              # Read-only Hono server: request guards, status, SSE stream
+│   ├── cli/
+│   │   ├── config-commands.ts # init and config show/set/unset command handlers
+│   │   └── demo.ts            # Simulated processes and handlers for --demo
 │   ├── core/
-│   │   ├── session.ts       # One snapshot and one set of actions for every front end
-│   │   ├── events.ts        # What can appear in the activity log
-│   │   ├── process-monitor.ts # Process state: scans, graceful termination, pause
-│   │   ├── processes/       # Process tree, agent recognition, status rules, ps, lsof, footprint
-│   │   ├── repository.ts    # Which repository strayps was started in, if any
-│   │   └── config.ts        # .strayps.json and the global file: defaults, validation, live reload
+│   │   ├── session.ts         # One snapshot and one set of actions for every front end
+│   │   ├── events.ts          # What can appear in the activity log
+│   │   ├── process-monitor.ts # Process scan coordinator and public EventEmitter API
+│   │   ├── processes/         # Tree, recognition, classification, activity, termination, pause, redaction, ps/lsof/footprint
+│   │   ├── repository.ts      # Which repository strayps was started in, if any
+│   │   ├── config.ts          # Schema, defaults, ConfigManager, live reload
+│   │   └── config-file.ts     # Safe settings file I/O (symlink/hardlink guards, read/write helpers)
 │   └── ui/
-│       ├── terminal.ts      # Full-screen terminal view with command line
-│       ├── plain.ts         # Line output for pipes, logs and background jobs
-│       ├── commands.ts      # Command language shared by both terminal front ends
-│       ├── format.ts        # Sanitizing, truncation, colors, tables
+│       ├── frame.ts           # Pure stateless full-screen layout and renderFrame
+│       ├── terminal.ts        # Interactive TTY controller (raw mode, alternate screen)
+│       ├── plain.ts           # Line output for pipes, logs and background jobs
+│       ├── commands.ts        # Command language shared by both terminal front ends
+│       ├── format.ts          # Sanitizing, truncation, colors, tables
 │       ├── styles/
-│       │   └── dashboard.css # Tailwind input for npm run build:css
+│       │   └── dashboard.css  # Tailwind input for npm run build:css
 │       └── public/
-│           ├── index.html   # The dashboard page (no framework)
-│           └── dashboard.css # Its styles, generated from the classes in index.html
-└── tests/                   # Vitest: unit, API, dashboard script, CLI end-to-end
+│           ├── index.html     # The dashboard page (no framework)
+│           └── dashboard.css  # Its styles, generated from the classes in index.html
+└── tests/                     # Vitest: unit, secret redaction, API, dashboard script, CLI end-to-end
 ```
 
 ## Contributing & Local Development
@@ -276,7 +281,7 @@ git clone https://github.com/uwejettkant/strayps.git
 cd strayps
 npm install
 
-npm run check     # Typecheck, 446 automated tests (Vitest), build — the gate before every commit
+npm run check     # Typecheck, 448 automated tests (Vitest), build — the gate before every commit
 npm test          # Tests only
 npm run build     # Bundle library, binary and .d.ts types via tsup
 npm run demo      # Simulated session, ends and pauses nothing real
