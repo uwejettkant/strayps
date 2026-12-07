@@ -6,14 +6,15 @@
 
 **See every AI coding agent and MCP server running on your machine, find the ones left behind, and end them one session at a time. Local only: no account, no telemetry.**
 
-![package size](https://img.shields.io/badge/package-114.2%20kB-5BE49B?style=flat-square&labelColor=0D120F)
-[![TypeScript](https://img.shields.io/badge/TypeScript-strict-5BE49B?style=flat-square&logo=typescript&labelColor=0D120F)](./tsconfig.json)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20%20LTS-5BE49B?style=flat-square&logo=node.js&labelColor=0D120F)](./package.json)
+[![npm](https://img.shields.io/npm/v/strayps?style=flat-square&color=5BE49B&labelColor=0D120F&logo=npm)](https://www.npmjs.com/package/strayps)
+![package size](https://img.shields.io/badge/package-114.3%20kB-5BE49B?style=flat-square&labelColor=0D120F)
+[![TypeScript](https://img.shields.io/badge/TypeScript-strict-5BE49B?style=flat-square&logo=typescript&labelColor=0D120F)](https://github.com/uwejettkant/strayps/blob/main/tsconfig.json)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20%20LTS-5BE49B?style=flat-square&logo=node.js&labelColor=0D120F)](https://github.com/uwejettkant/strayps/blob/main/package.json)
 [![Local](https://img.shields.io/badge/privacy-local%20only%20%C2%B7%20no%20account%20%C2%B7%20no%20telemetry-5BE49B?style=flat-square&labelColor=0D120F)](#security-model)
-[![License: MIT](https://img.shields.io/badge/license-MIT-5BE49B?style=flat-square&labelColor=0D120F)](./LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-5BE49B?style=flat-square&labelColor=0D120F)](https://github.com/uwejettkant/strayps/blob/main/LICENSE)
 
 ```bash
-strayps
+npx strayps
 ```
 
 </div>
@@ -32,22 +33,21 @@ What it does not do: it does not watch your files (use git, or the checkpoints o
 
 ## Quickstart
 
-strayps is a global tool: install it once, then start it from any terminal. It is not on npm yet. Until it is, install it from a clone; building it needs Node 22.12 or newer, as development does:
+strayps runs on macOS and Linux with Node 20 or newer. No account, no API keys, no config file. Try a simulation without installing it, or run it directly with `npx`:
 
 ```bash
-git clone https://github.com/uwejettkant/strayps.git
-cd strayps && npm install && npm run build
-npm link        # puts strayps on your PATH; npm unlink -g strayps removes it again
+npx strayps --demo   # try a simulation first: ends and pauses nothing real
+npx strayps          # live view in this terminal, read-only dashboard on http://localhost:4321
 ```
 
-Once it is published, `npm install -g strayps` will do the same.
-
-No account, no API keys, no config file:
+strayps is a global tool: install it once, then start it from any terminal:
 
 ```bash
-strayps            # live view in this terminal, read-only dashboard on http://localhost:4321
-strayps status     # print the process table once, read-only
-strayps --demo     # try a simulation first: ends and pauses nothing real
+npm install -g strayps
+
+strayps              # live view in this terminal, read-only dashboard on http://localhost:4321
+strayps status       # print the process table once, read-only
+strayps --demo       # try a simulation first: ends and pauses nothing real
 ```
 
 Stop it by typing `exit` (or `q`, or Ctrl+C).
@@ -61,13 +61,13 @@ Stop it by typing `exit` (or `q`, or Ctrl+C).
 
 strayps finds the repository by the nearest folder at or above the start directory that has a `.git` (a folder, or the file of a worktree or submodule). Your home directory and `/` never count, even with a `.git` in them.
 
-**With a Node version manager** (nvm, fnm, volta, asdf …), `npm link` and `npm install -g` install strayps for the Node version that is active at that moment. In a project whose `.nvmrc` switches to another version, `strayps` is then missing. To have it everywhere, link the built binary into a folder on your `PATH` that does not depend on the version manager, for example `~/.local/bin`:
+**With a Node version manager** (nvm, fnm, volta, asdf …), `npm install -g` installs strayps for the Node version that is active at that moment. In a project whose `.nvmrc` switches to another version, `strayps` is then missing. Either run `npx strayps`, or link the installed binary into a folder on your `PATH` that does not depend on the version manager, for example `~/.local/bin`:
 
 ```bash
-mkdir -p ~/.local/bin && ln -sf "$PWD/dist/cli.js" ~/.local/bin/strayps
+mkdir -p ~/.local/bin && ln -sf "$(npm root -g)/strayps/dist/cli.js" ~/.local/bin/strayps
 ```
 
-Run it in the clone, after `npm run build`. `~/.local/bin` has to be on your `PATH`, and the binary needs Node 20 or newer on the `PATH` wherever you start it.
+`~/.local/bin` has to be on your `PATH`, and the binary needs Node 20 or newer on the `PATH` wherever you start it.
 
 ---
 
@@ -232,7 +232,7 @@ await processMonitor.settleTerminations();
 - Only processes from the monitored list can be terminated, and only from the terminal: one process, or one agent with the processes it started, exactly as the confirmation listed them. `kill` never ends a process strayps runs under (the agent that started it, or one above it), nor the `ps`, `lsof` and `footprint` processes strayps starts itself for its scans, whatever process ID they have: it sends them neither SIGTERM nor SIGKILL. `pause` holds nothing without a current repository, and in one only the agents of the repository strayps was started in and the processes they started, as the confirmation listed them, each checked to still be the same process (its start time, and its age read again right before it is held, where `ps` can read it), plus what those agents started while the question was open, never a process recognized as an agent, and not, while `kill` is ending a process, that process or what runs below it up to an agent (what was held before stays held); strayps continues them when it exits: by `exit`, Ctrl+C, SIGTERM, SIGHUP, SIGQUIT, or a crash in its own code. Ended by a signal it does not handle (`kill -9`, or a rarely used one such as SIGUSR2 or SIGALRM), or by a fatal error of Node itself (out of memory), it cannot run anything, and the held processes stay stopped: `kill -CONT <pid>` continues them. SIGKILL after `kill` never comes before the 3 seconds are over: stopped in between, strayps waits for the rest; stopped a second time while it waits, it ends at once, sends no SIGKILL and names the processes that may still be running. After a crash of strayps or a signal it does not handle, no SIGKILL follows at all, so a process that ignores SIGTERM keeps running. When a scan cannot read the process table (for example once your user's process limit is reached, or when `ps` does not answer within 5 seconds), or `ps` cannot read a process's age right before a signal, the list from the last good scan stays and pause still works, but `kill` ends nothing until a scan succeeds again, and a grace period that runs out meanwhile sends no SIGKILL at all (the log says so; a process that ignores SIGTERM keeps running and can be ended again later): without `ps`, strayps cannot check that a PID still names the process in the list. When `lsof` gives no answer for the working directories (it did not end within 1.5 seconds, or one from an earlier scan still runs), a process listed before keeps the directory read last, so what counts as this repository, what `pause` holds and what is called stale stay as they were; a process seen first in the meantime has no directory read, which is not the same as none: it is not called stale for lacking one, and when it is a program an agent started, other than an MCP server, it does not end with that agent. The log says so once, and again only after `lsof` has answered in between.
 - The only file strayps reads in a repository is `.strayps.json`, and only when it is a plain file (never through a symbolic or hard link). It writes that file only on `init`, `config set` and `config unset`. Of an old `.agentguard.json` it only checks whether it is there, without opening it. To find the repository, it checks whether a `.git` is there in the start directory and the folders above it, up to your home directory or `/`, without opening it or following a link. It also reads the global settings file (`~/.config/strayps/config.json`, or under `$XDG_CONFIG_HOME`) by the same rules, and only when its `strayps` folder is a real folder, not a link to somewhere else. It writes that file only on `init --global`, `config set --global` and `config unset --global`, creating the `strayps` folder for you alone. To read memory on macOS it runs `/usr/bin/footprint`, which writes its result into a private temporary directory that strayps removes right after; `ps`, `lsof` and `footprint` are run by their full paths where standard system paths exist (`/bin/ps`, `/usr/sbin/lsof`, `/usr/bin/footprint` on macOS; `/usr/bin/ps` or `/bin/ps` on Linux, with PATH fallback only on non-standard systems), so a program of the same name in a repository's `node_modules/.bin` is never run instead.
 - Command lines, directories and log messages are treated as untrusted text in the dashboard and in the terminal. Values that look like secrets in command lines are shown as `[redacted]`: flags and variables named like a token, key, password, passphrase, cookie, JWT or session (`--token`, `--api-key=…`, `API_KEY=…`, `--db-pass`, `--session`, also as the value of another flag: `--env=API_KEY=…`), the password of `user:password` after `--user` and `--proxy-user`, headers (`Authorization:`, `x-api-key:`, `Cookie:`), query parameters and connection strings (`?token=…`, `;Password=…;`), JSON keys (`{"api_key":"…"}`), whatever stands before the `@` of a URL, keys in the path of a URL (20 or more letters and digits mixed, as in `mcp-remote https://…/s/KEY/sse`, a webhook URL or a UUID; commit hashes and IDs in a URL are hidden with them, names made of words and numbers are not), the password flags of a few programs (`mysql -p…` and the MySQL and MariaDB tools that take it, `docker login -p`, `sshpass -p`, `redis-cli -a`, `sqlcmd -P`, `htpasswd -b`, and curl's `-u`, `-U`, `-E`, `--cert` and `-b`; from the program word to the end of the command line, so the same flag of a later command in that line is hidden too, as in `curl …; ssh -b [redacted]`), and well-known token formats (GitHub, OpenAI and Anthropic `sk-…`, Slack, Google, AWS, npm, GitLab, Hugging Face, JWT).
-- Found a vulnerability? Please report it privately, see [`SECURITY.md`](./SECURITY.md).
+- Found a vulnerability? Please report it privately, see [`SECURITY.md`](https://github.com/uwejettkant/strayps/blob/main/SECURITY.md).
 - Known limits: any local process, another user account included, can read the dashboard: it shows command lines (with secrets redacted) and directories. Secrets are recognized by their name, their place or their format; anything else in a command line is shown, such as a name and its value as two bare words (`aws configure set aws_secret_access_key …`), a value that starts with a dash and looks like a flag (`--token -abc`), a key in a URL that is split by `%`-encoding or has no digit, a password flag behind a program strayps does not know or bundled with other flags and its value in one word (`curl -suadmin:…`), and the later words of a quoted `NAME="a b"` in an `sh -c` line, where the quote may open the whole command. `ps` joins the arguments with spaces, so a secret with spaces in it that was passed as one argument is redacted only up to its first space. The agents you watch can edit `.strayps.json` and the global settings file; a running strayps applies the edit and logs it as a warning. The dashboard loads nothing from another host: its styles are generated when the package is built and served by strayps itself. It needs a current browser (Chrome 111, Safari 16.4, Firefox 128 or newer).
 
 ---
@@ -288,8 +288,8 @@ npm run demo      # Simulated session, ends and pauses nothing real
 npm run dev       # Run strayps on this repository from the sources
 ```
 
-Development needs Node 22.12 or newer. Rules for coding agents working on this repository are in [`AGENTS.md`](./AGENTS.md). Bugs and feature requests go into GitHub issues; security problems are reported privately, see [`SECURITY.md`](./SECURITY.md).
+Development and building from source need Node 22.12 or newer (running the published package needs Node 20 or newer). Rules for coding agents working on this repository are in [`AGENTS.md`](https://github.com/uwejettkant/strayps/blob/main/AGENTS.md). Bugs and feature requests go into GitHub issues; security problems are reported privately, see [`SECURITY.md`](https://github.com/uwejettkant/strayps/blob/main/SECURITY.md).
 
 ## License
 
-Released under the [MIT License](./LICENSE). Copyright © 2026 [Uwe Jettkant](https://uwe-jettkant.de).
+Released under the [MIT License](https://github.com/uwejettkant/strayps/blob/main/LICENSE). Copyright © 2026 [Uwe Jettkant](https://uwe-jettkant.de).
