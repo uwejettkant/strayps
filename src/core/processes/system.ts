@@ -165,6 +165,12 @@ export function formatElapsedTime(sec: number): string {
 export const PS_MAIN_ARGS = ['-A', '-ww', '-o', 'pid,ppid,pgid,rss,pcpu,pmem,etime,time,args'] as const;
 export const PS_COMM_ARGS = ['-A', '-ww', '-o', 'pid,comm'] as const;
 
+// Match only the fixed leading columns and slice the rest: `\s+` followed by `.+`/`.*` backtracked
+// quadratically on space-padded lines containing `\r`/`\u2028` and silently dropped those rows
+// (CodeQL js/polynomial-redos alerts #1 & #2).
+const PS_COMM_PREFIX = /^(\d+)[ \t]+/;
+const PS_MAIN_PREFIX = /^(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+([\d.]+)[ \t]+([\d.]+)[ \t]+(\S+)[ \t]+(\S+)[ \t]+/;
+
 /**
  * Turns the output of `ps -A -ww -o pid,ppid,pgid,rss,pcpu,pmem,etime,time,args` and of
  * `ps -A -ww -o pid,comm` into process records. `comm` comes from its own call, where it is the
@@ -174,17 +180,17 @@ export const PS_COMM_ARGS = ['-A', '-ww', '-o', 'pid,comm'] as const;
 export function parsePsOutput(main: string, comm: string): RawProcessInfo[] {
   const commByPid = new Map<number, string>();
   for (const line of comm.split('\n').slice(1)) {
-    const match = line.trim().match(/^(\d+)\s+(.+)$/);
-    if (match) commByPid.set(Number(match[1]), match[2]);
+    const trimmed = line.trim();
+    const match = PS_COMM_PREFIX.exec(trimmed);
+    if (match) commByPid.set(Number(match[1]), trimmed.slice(match[0].length));
   }
   const results: RawProcessInfo[] = [];
   for (const line of main.trim().split('\n').slice(1)) {
-    const match = line
-      .trim()
-      .match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+)\s+([\d.]+)\s+(\S+)\s+(\S+)\s+(.*)$/);
+    const trimmed = line.trim();
+    const match = PS_MAIN_PREFIX.exec(trimmed);
     if (!match) continue;
     const pid = Number(match[1]);
-    const cmd = match[9];
+    const cmd = trimmed.slice(match[0].length);
     results.push({
       pid,
       ppid: Number(match[2]),

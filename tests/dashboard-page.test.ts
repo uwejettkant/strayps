@@ -119,9 +119,9 @@ function stateWith(overrides: Record<string, unknown> = {}) {
 describe('dashboard page', () => {
   it('contains no inline event handlers and no script without the nonce', () => {
     expect(html).not.toMatch(/\son[a-z]+\s*=/i);
-    const scripts = html.match(/<script\b[^>]*>/g) ?? [];
+    const scripts = html.match(/<script\b[^>]*>/gi) ?? [];
     expect(scripts).toEqual(['<script nonce="__STRAYPS_NONCE__">']);
-    expect(html.match(/<style\b[^>]*>/g)).toEqual(['<style nonce="__STRAYPS_NONCE__">']);
+    expect(html.match(/<style\b[^>]*>/gi)).toEqual(['<style nonce="__STRAYPS_NONCE__">']);
     expect(html).not.toMatch(/\sstyle\s*=/i);
     // the version is filled in by the server from package.json, never written into the page
     expect(html).toContain('v__STRAYPS_VERSION__');

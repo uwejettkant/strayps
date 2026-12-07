@@ -93,6 +93,30 @@ describe('ps output', () => {
     expect(PS_MAIN_ARGS[PS_MAIN_ARGS.length - 1]).toMatch(/,args$/);
     expect(PS_COMM_ARGS[PS_COMM_ARGS.length - 1]).toMatch(/,comm$/);
   });
+
+  it('parses ps lines in linear time without dropping rows whose args or comm hold many spaces and line separators', () => {
+    // CodeQL alerts #1 & #2 (js/polynomial-redos): `\s+` followed by `.+`/`.*` backtracked
+    // quadratically and dropped the row whenever args or comm contained `\r` or `\u2028`
+    const padding = '  '.repeat(10_000);
+    const main = [
+      '  PID  PPID  PGID    RSS  %CPU %MEM     ELAPSED      TIME ARGS',
+      `   42     1    42   1024   0.0  0.0       00:10   0:00.10 ${padding}node\u2028mcp-server`,
+      `   43     1    43   1024   0.0  0.0       00:10   0:00.10 ${padding}claude\r--flag`,
+      // PID with nothing after it in comm or malformed main row is still skipped
+      '   44     1    44   1024   0,0  0.0       00:10   0:00.10 node bad-locale',
+    ].join('\n');
+    const comm = ['  PID COMM', `   42 ${padding}node\u2028app`, '   43   '].join('\n');
+
+    const started = performance.now();
+    const rows = parsePsOutput(main, comm);
+    const elapsedMs = performance.now() - started;
+
+    expect(elapsedMs).toBeLessThan(200);
+    expect(rows).toEqual([
+      expect.objectContaining({ pid: 42, name: 'node\u2028app', cmd: 'node\u2028mcp-server' }),
+      expect.objectContaining({ pid: 43, name: 'claude', cmd: 'claude\r--flag' }),
+    ]);
+  });
 });
 
 describe('CPU time from ps', () => {
