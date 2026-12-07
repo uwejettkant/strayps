@@ -4,6 +4,14 @@ All notable changes to `strayps` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-07
+
+First release built and staged through GitHub Actions via npm Trusted Publishing (OIDC) with cryptographic build provenance.
+
+### Changed
+
+- **Release pipeline:** Automated tag-triggered release workflow (`.github/workflows/release.yml`) using OIDC Trusted Publishing, `npm stage publish --provenance`, and environment approval gates (no long-lived npm tokens).
+
 ## [0.1.0] - 2026-12-07
 
 First public release on npm (`strayps@0.1.0`). Replaces the pre-release prototype tagged `v0.1-full-guard` (`agent-leash`; file watching and rollback were removed).
