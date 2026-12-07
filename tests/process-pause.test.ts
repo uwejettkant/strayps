@@ -566,7 +566,7 @@ describe('ProcessMonitor pause and exit', () => {
       rootDir: REPO,
       selfPid: 999_999,
       processLister: async () => {
-        if (unreadable) throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+        if (unreadable) throw new Error('process table could not be read (ps: EAGAIN)');
         return procs;
       },
       processKiller: (pid, signal) => {
@@ -695,8 +695,8 @@ describe('ProcessMonitor pause and exit', () => {
   });
 
   it('does not take a process of unknown age for the one it showed once the ages can be read again', async () => {
-    // Without ps the fallback lister reads no ages; a PID it showed then may name another process
-    // by the time ps works again, and only "started since" is true of it
+    // A processLister of its own may read no ages; a PID it showed then may name another process
+    // by the time ages can be read again, and only "started since" is true of it
     const { monitor, procs } = setup([
       agent(100, REPO, { cpu: 1 }),
       { pid: 105, ppid: 100, name: 'bash', cmd: 'bash -c make', cwd: REPO },

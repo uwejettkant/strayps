@@ -132,7 +132,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     staleQuietSec: 0,
     killGraceMs: options.killGraceMs ?? 3000,
     processLister: async () => {
-      if (!readable) throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+      if (!readable) throw new Error('process table could not be read (ps: EAGAIN)');
       return procs.map((p) => ({ ...p }));
     },
     processKiller: (pid, signal) => {

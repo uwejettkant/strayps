@@ -12,7 +12,6 @@ import { makeTmpDir } from './harness.js';
  * - `answers-exit-1`: prints it and exits with 1, as `lsof` does when one of its PIDs is gone.
  * - `answers-then-hangs`: prints it, then sleeps, as `lsof` stuck at a process after the first ones.
  * - `hangs`: sleeps, as `ps` does reading the command line of a process stuck in the kernel.
- * - `hangs-briefly`: sleeps for 1 s, then ends without output.
  * - `ignores-sigterm`: sleeps and ignores SIGTERM, as a stopped process does until it runs again.
  * - `leaves-pipe-open`: sleeps, and a process it started keeps its output open for 3 s after it ends.
  * - `floods`: prints 1.1 MB.
@@ -22,7 +21,6 @@ export type FakePsMode =
   | 'answers-exit-1'
   | 'answers-then-hangs'
   | 'hangs'
-  | 'hangs-briefly'
   | 'ignores-sigterm'
   | 'leaves-pipe-open'
   | 'floods';
@@ -58,7 +56,6 @@ export function makeFakePs(): FakePs {
       'echo $$ >> "$dir/pids"',
       'case "$mode" in',
       '  hangs|ignores-sigterm) exec sleep 5 ;;',
-      '  hangs-briefly) exec sleep 1 ;;',
       '  leaves-pipe-open) sleep 3 & exec sleep 5 ;;',
       '  floods) exec head -c 1100000 /dev/zero ;;',
       'esac',

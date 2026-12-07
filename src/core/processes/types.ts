@@ -22,7 +22,7 @@ export type AgentDetection = 'name' | 'setting' | 'mcp-client';
 export interface RawProcessInfo {
   pid: number;
   ppid?: number;
-  /** Process group. Unknown when the fallback lister is used. */
+  /** Process group. Unknown with a `processLister` of its own that does not read it. */
   pgid?: number;
   name: string;
   cmd?: string;
@@ -30,7 +30,7 @@ export interface RawProcessInfo {
   memory?: number;
   rssKb?: number;
   etime?: string;
-  /** CPU time used since the process started. Unknown when the fallback lister is used. */
+  /** CPU time used since the process started. Unknown with a `processLister` of its own that does not read it. */
   cpuTimeSec?: number;
   cwd?: string;
 }

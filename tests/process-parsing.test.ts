@@ -314,26 +314,26 @@ describe('reading the process table', () => {
     Object.assign(new Error('Command failed: /bin/ps -A -ww -o pid,args\nps: fork: Resource temporarily unavailable'), { code });
 
   it('takes the table of the second source when the first cannot be read', async () => {
-    const rows = await readProcessTable([source('ps', failed('EAGAIN')), source('ps-list', table(1, SELF))], SELF);
+    const rows = await readProcessTable([source('ps', failed('EAGAIN')), source('other', table(1, SELF))], SELF);
     expect(rows.map((r) => r.pid)).toEqual([1, SELF]);
   });
 
   it('rejects with the reason of each source when neither can be read, never with an empty table', async () => {
     // An empty table was taken for an empty machine: every hold was forgotten, and resume and the
     // exit had nothing left to continue (audit 2.A, 30.11.2026)
-    const read = readProcessTable([source('ps', failed('EAGAIN')), source('ps-list', failed(1))], SELF);
-    await expect(read).rejects.toThrow('process table could not be read (ps: EAGAIN; ps-list: exit code 1)');
+    const read = readProcessTable([source('ps', failed('EAGAIN')), source('other', failed(1))], SELF);
+    await expect(read).rejects.toThrow('process table could not be read (ps: EAGAIN; other: exit code 1)');
     await expect(read).rejects.not.toThrow('/bin/ps');
   });
 
   it('counts a table without strayps itself as not read, and falls back', async () => {
-    const rows = await readProcessTable([source('ps', table(1, 2)), source('ps-list', table(1, SELF))], SELF);
+    const rows = await readProcessTable([source('ps', table(1, 2)), source('other', table(1, SELF))], SELF);
     expect(rows.map((r) => r.pid)).toEqual([1, SELF]);
   });
 
   it('rejects when no source lists strayps itself', async () => {
-    await expect(readProcessTable([source('ps', []), source('ps-list', table(1))], SELF)).rejects.toThrow(
-      'process table could not be read (ps: strayps itself is not in it; ps-list: strayps itself is not in it)',
+    await expect(readProcessTable([source('ps', []), source('other', table(1))], SELF)).rejects.toThrow(
+      'process table could not be read (ps: strayps itself is not in it; other: strayps itself is not in it)',
     );
   });
 });
@@ -467,41 +467,12 @@ describe('the helper programs of a scan', () => {
     expect(stdout).toHaveLength(1_100_000);
   });
 
-  it('falls back to ps-list only where ps has no fixed path: ps-list runs ps from PATH', () => {
-    // Under npx and npm scripts a repository's node_modules/.bin comes first in PATH, and a program
-    // called ps there would be read as the process table (review, 20.11.2026; audit 5.10, 30.11.2026)
-    expect(processTableSources('/bin/ps').map((source) => source.name)).toEqual(['ps']);
-    expect(processTableSources('/usr/bin/ps').map((source) => source.name)).toEqual(['ps']);
-    expect(processTableSources('ps').map((source) => source.name)).toEqual(['ps', 'ps-list']);
-  });
-
-  it('stops waiting for ps-list too, where it is the fallback, and calls it again only once that call has ended', async () => {
-    // its own ps calls cannot be ended from here: started again for every scan, they piled up
-    // (safety review, 07.12.2026)
-    const ps = makeFakePs();
-    ps.setMode('hangs-briefly');
-    const pathBefore = process.env.PATH;
-    process.env.PATH = `${path.dirname(ps.bin)}:${pathBefore ?? ''}`;
-    try {
-      const [, psList] = processTableSources('ps', 500);
-      const started = performance.now();
-      await expect(psList.read()).rejects.toThrow('timed out after 0.5 s');
-      expect(performance.now() - started).toBeLessThan(2500);
-      const calls = ps.pids().length;
-      expect(calls).toBeGreaterThan(0);
-
-      await expect(psList.read()).rejects.toThrow(
-        'still running from an earlier scan after its timeout; not started again until it ends',
-      );
-      expect(ps.pids()).toHaveLength(calls);
-
-      // its ps calls end after 1 s; from then on ps-list is called again
-      ps.setMode('answers');
-      await vi.waitFor(() => expect(psList.read()).resolves.toEqual([]), { timeout: 4000, interval: 100 });
-      expect(ps.pids().length).toBeGreaterThan(0);
-    } finally {
-      if (pathBefore === undefined) delete process.env.PATH;
-      else process.env.PATH = pathBefore;
+  it('reads the process table with ps alone, wherever ps is: there is no other way that runs a ps from PATH', () => {
+    // ps-list, the fallback where ps had no fixed path, ran its own ps from PATH, where under npx and
+    // npm scripts a repository's node_modules/.bin comes first, and that ps could not be ended at the
+    // timeout (review, 20.11.2026; safety review, maintainer decision 07.12.2026)
+    for (const bin of ['/bin/ps', '/usr/bin/ps', 'ps']) {
+      expect(processTableSources(bin).map((source) => source.name)).toEqual(['ps']);
     }
   });
 });

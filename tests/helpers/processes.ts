@@ -41,7 +41,7 @@ export function setup(
     selfPid: options.selfPid ?? 999_999,
     killGraceMs: options.killGraceMs ?? 3000,
     processLister: async () => {
-      if (!readable) throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+      if (!readable) throw new Error('process table could not be read (ps: EAGAIN)');
       return table.filter((p) => alive.has(p.pid));
     },
     processKiller: (pid, signal) => {

@@ -338,7 +338,7 @@ describe('ProcessMonitor classification (production rules)', () => {
     const t0 = Date.now();
     const { monitor } = setup([
       { pid: 80, ppid: 1, pgid: 80, name: 'mcp-inspector', cmd: '/Applications/MCP Inspector.app/Contents/MacOS/mcp-inspector', cpu: 0, etime: '05:00:00' },
-      // without a process group (fallback lister) there is no evidence that the parent is gone
+      // without a process group (a lister that reads none) there is no evidence that the parent is gone
       mcp(81, 1, { etime: '05:00:00' }),
     ]);
     for (const t of [t0, t0 + 46_000, t0 + 3_600_000]) {

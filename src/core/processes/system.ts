@@ -4,7 +4,6 @@
 
 import { type ChildProcess, type ExecFileSyncOptionsWithStringEncoding, execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import path from 'node:path';
 import type { RawProcessInfo } from './types.js';
 
 /**
@@ -393,60 +392,18 @@ async function readWithPs(psBin: string, timeoutMs: number): Promise<RawProcessI
   return rows;
 }
 
-/** A ps-list call the scan gave up on while it still runs. */
-let psListGivenUp: Promise<unknown> | undefined;
-
 /**
- * ps-list's own `ps` calls cannot be ended from here: at the timeout the scan stops waiting for
- * them, and ps-list is not called again before that call has ended. Started again for every scan,
- * stuck calls piled up (safety review, 07.12.2026).
- */
-async function readWithPsList(timeoutMs: number): Promise<RawProcessInfo[]> {
-  if (psListGivenUp) throw new Error(EARLIER_CALL_RUNS);
-  const psListMod = await import('ps-list');
-  const call = psListMod.default();
-  let timer: NodeJS.Timeout | undefined;
-  const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      psListGivenUp = call;
-      const forget = (): void => {
-        if (psListGivenUp === call) psListGivenUp = undefined;
-      };
-      call.then(forget, forget);
-      reject(new Error(`timed out after ${timeoutMs / 1000} s`));
-    }, timeoutMs);
-  });
-  try {
-    const list = await Promise.race([call, expired]);
-    return list.map((proc) => ({
-      pid: proc.pid,
-      ppid: proc.ppid,
-      name: proc.name,
-      cmd: proc.cmd ?? proc.name,
-      cpu: typeof proc.cpu === 'number' ? proc.cpu : 0,
-      memory: typeof proc.memory === 'number' ? proc.memory : 0,
-    }));
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/**
- * The ways to read the process table, in order: `ps` at its fixed path, with a timeout. ps-list runs
- * `ps` from PATH, where under npx and npm scripts a repository's `node_modules/.bin` comes first
- * (review, 20.11.2026): it is a fallback only where `ps` has no fixed path either (NixOS), so never
- * on macOS (audit 5.10, 30.11.2026).
+ * The ways to read the process table: `ps` alone, at its fixed path where it has one (`PS_BIN`),
+ * with a timeout. ps-list, once the fallback where `ps` had no fixed path, ran its own `ps` from
+ * PATH, where under npx and npm scripts a repository's `node_modules/.bin` comes first, and that
+ * `ps` could not be ended at the timeout (review, 20.11.2026; safety review, maintainer decision
+ * 07.12.2026). A list still, so `readProcessTable` is tested with more than one way.
  */
 export function processTableSources(psBin: string = PS_BIN, timeoutMs: number = PS_TIMEOUT_MS): ProcessTableSource[] {
-  const sources: ProcessTableSource[] = [{ name: 'ps', read: () => readWithPs(psBin, timeoutMs) }];
-  if (!path.isAbsolute(psBin)) sources.push({ name: 'ps-list', read: () => readWithPsList(timeoutMs) });
-  return sources;
+  return [{ name: 'ps', read: () => readWithPs(psBin, timeoutMs) }];
 }
 
-/**
- * Default OS process lister: POSIX `ps` (with RSS in KB and elapsed uptime), ps-list only where
- * `ps` has no fixed path.
- */
+/** Default OS process lister: POSIX `ps` (with RSS in KB and elapsed uptime). */
 export function defaultProcessLister(): Promise<RawProcessInfo[]> {
   return readProcessTable(processTableSources(), process.pid);
 }
