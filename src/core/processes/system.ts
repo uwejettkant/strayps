@@ -4,10 +4,8 @@
 
 import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import { promisify } from 'node:util';
+import path from 'node:path';
 import type { RawProcessInfo } from './types.js';
-
-const execFileAsync = promisify(execFile);
 
 /**
  * Resolves a system utility by full path when available so a program of the same name in a
@@ -263,11 +261,76 @@ function failureReason(err: unknown): string {
   return first.length > 80 ? `${first.slice(0, 79)}…` : first || 'failed';
 }
 
-async function readWithPs(): Promise<RawProcessInfo[]> {
-  const options = { maxBuffer: 16 * 1024 * 1024, env: psEnvironment() };
+/**
+ * How long one `ps` call of a scan may take before the table counts as not read. Reading the whole
+ * table takes well under a second, also with thousands of processes; a `ps` that takes longer is
+ * stuck (on Linux, reading the command line of a process stuck in the kernel).
+ */
+export const PS_TIMEOUT_MS = 5000;
+
+/** After the SIGTERM of a timeout: how long a helper program gets before SIGKILL. */
+export const HELPER_KILL_GRACE_MS = 1000;
+
+export interface HelperOptions {
+  /** After this long the helper gets SIGTERM, and the call rejects with "timed out". */
+  timeoutMs: number;
+  /** After that SIGTERM: SIGKILL, and the call rejects whether the helper has ended or not. */
+  killGraceMs?: number;
+  env?: NodeJS.ProcessEnv;
+  /** Bytes of output at most (default 1 MiB, as execFile has it). */
+  maxBuffer?: number;
+}
+
+/**
+ * Runs a helper program of a scan (`ps`, `lsof`, `footprint`) and gives its output. It never waits
+ * longer than `timeoutMs` and the grace period: at the timeout the helper gets SIGTERM, after the
+ * grace period SIGKILL, and the call rejects then also when the helper has not ended (stuck in the
+ * kernel) or a process it started keeps its output open. A `ps` without a timeout froze the scan
+ * silently, and the list it kept never counted as outdated (audit 5.10, 30.11.2026). On a failure
+ * the error carries what the helper printed (`stdout`, `stderr`), as the promise form of execFile
+ * does: lsof prints the PIDs it could read before it fails.
+ */
+export function runHelper(
+  file: string,
+  args: readonly string[],
+  options: HelperOptions,
+): Promise<{ stdout: string; stderr: string }> {
+  // execFile's own default; passed as undefined, it would lift the limit
+  const { timeoutMs, killGraceMs = HELPER_KILL_GRACE_MS, env, maxBuffer = 1024 * 1024 } = options;
+  const timedOut = (): Error => new Error(`timed out after ${timeoutMs / 1000} s`);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let expired = false;
+    let grace: NodeJS.Timeout | undefined;
+    const child = execFile(file, [...args], { encoding: 'utf8', env, maxBuffer }, (err, stdout, stderr) => {
+      clearTimeout(timer);
+      clearTimeout(grace);
+      if (settled) return;
+      settled = true;
+      if (err) reject(Object.assign(expired ? timedOut() : err, { stdout, stderr }));
+      else resolve({ stdout, stderr });
+    });
+    // `kill` goes to the handle of this child, and does nothing once Node has reaped it: never to a
+    // process that got its PID since
+    const timer = setTimeout(() => {
+      expired = true;
+      child.kill('SIGTERM');
+      grace = setTimeout(() => {
+        // a stopped helper acts on SIGTERM only once it runs again
+        child.kill('SIGKILL');
+        if (settled) return;
+        settled = true;
+        reject(timedOut());
+      }, killGraceMs);
+    }, timeoutMs);
+  });
+}
+
+async function readWithPs(psBin: string, timeoutMs: number): Promise<RawProcessInfo[]> {
+  const options = { timeoutMs, maxBuffer: 16 * 1024 * 1024, env: psEnvironment() };
   const [main, comm] = await Promise.all([
-    execFileAsync(PS_BIN, [...PS_MAIN_ARGS], options),
-    execFileAsync(PS_BIN, [...PS_COMM_ARGS], options),
+    runHelper(psBin, PS_MAIN_ARGS, options),
+    runHelper(psBin, PS_COMM_ARGS, options),
   ]);
   const rows = parsePsOutput(main.stdout, comm.stdout);
   if (process.platform === 'linux') {
@@ -276,31 +339,47 @@ async function readWithPs(): Promise<RawProcessInfo[]> {
   return rows;
 }
 
-async function readWithPsList(): Promise<RawProcessInfo[]> {
+/** ps-list's own `ps` calls cannot be ended from here: at the timeout the scan stops waiting for them. */
+async function readWithPsList(timeoutMs: number): Promise<RawProcessInfo[]> {
   const psListMod = await import('ps-list');
   const psList = psListMod.default;
-  const list = await psList();
-  return list.map((proc) => ({
-    pid: proc.pid,
-    ppid: proc.ppid,
-    name: proc.name,
-    cmd: proc.cmd ?? proc.name,
-    cpu: typeof proc.cpu === 'number' ? proc.cpu : 0,
-    memory: typeof proc.memory === 'number' ? proc.memory : 0,
-  }));
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs / 1000} s`)), timeoutMs);
+  });
+  try {
+    const list = await Promise.race([psList(), expired]);
+    return list.map((proc) => ({
+      pid: proc.pid,
+      ppid: proc.ppid,
+      name: proc.name,
+      cmd: proc.cmd ?? proc.name,
+      cpu: typeof proc.cpu === 'number' ? proc.cpu : 0,
+      memory: typeof proc.memory === 'number' ? proc.memory : 0,
+    }));
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
- * Default OS process lister using POSIX `ps` (with RSS in KB and elapsed uptime) and `ps-list` fallback.
+ * The ways to read the process table, in order: `ps` at its fixed path, with a timeout. ps-list runs
+ * `ps` from PATH, where under npx and npm scripts a repository's `node_modules/.bin` comes first
+ * (review, 20.11.2026): it is a fallback only where `ps` has no fixed path either (NixOS), so never
+ * on macOS (audit 5.10, 30.11.2026).
+ */
+export function processTableSources(psBin: string = PS_BIN, timeoutMs: number = PS_TIMEOUT_MS): ProcessTableSource[] {
+  const sources: ProcessTableSource[] = [{ name: 'ps', read: () => readWithPs(psBin, timeoutMs) }];
+  if (!path.isAbsolute(psBin)) sources.push({ name: 'ps-list', read: () => readWithPsList(timeoutMs) });
+  return sources;
+}
+
+/**
+ * Default OS process lister: POSIX `ps` (with RSS in KB and elapsed uptime), ps-list only where
+ * `ps` has no fixed path.
  */
 export function defaultProcessLister(): Promise<RawProcessInfo[]> {
-  return readProcessTable(
-    [
-      { name: 'ps', read: readWithPs },
-      { name: 'ps-list', read: readWithPsList },
-    ],
-    process.pid,
-  );
+  return readProcessTable(processTableSources(), process.pid);
 }
 
 /**

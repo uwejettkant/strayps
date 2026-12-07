@@ -1,14 +1,10 @@
 // Memory per process: the physical footprint where macOS can read it, RSS otherwise.
 
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
-import { FOOTPRINT_BIN } from './system.js';
+import { FOOTPRINT_BIN, runHelper } from './system.js';
 import type { MonitoredProcess } from './types.js';
-
-const execFileAsync = promisify(execFile);
 
 /** "125.0 MB", or "~125.0 MB" when the value is RSS and so only approximate. */
 export function formatMemory(mb: number, approximate: boolean, digits = 1): string {
@@ -60,9 +56,8 @@ export async function readFootprints(pids: number[]): Promise<Map<number, number
   const jsonPath = path.join(dir, 'footprint.json');
   try {
     try {
-      await execFileAsync(FOOTPRINT_BIN, ['-f', 'bytes', '-j', jsonPath, ...pids.flatMap((pid) => ['-p', String(pid)])], {
-        encoding: 'utf8',
-        timeout: 10_000,
+      await runHelper(FOOTPRINT_BIN, ['-f', 'bytes', '-j', jsonPath, ...pids.flatMap((pid) => ['-p', String(pid)])], {
+        timeoutMs: 10_000,
         maxBuffer: 16 * 1024 * 1024,
       });
     } catch (err) {

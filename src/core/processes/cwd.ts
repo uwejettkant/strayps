@@ -1,12 +1,8 @@
 // Working directories of processes: where an agent works decides which repository it belongs to.
 
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
-import { promisify } from 'node:util';
-import { LSOF_BIN } from './system.js';
-
-const execFileAsync = promisify(execFile);
+import { LSOF_BIN, runHelper } from './system.js';
 
 /**
  * Rejects `/` (says nothing about a repository), relative/empty strings, Linux kernel `(deleted)`
@@ -41,11 +37,7 @@ export function parseLsofCwdOutput(stdout: string): Map<number, string> {
 
 async function resolveCwdsViaLsof(pids: number[]): Promise<Map<number, string>> {
   try {
-    const { stdout } = await execFileAsync(
-      LSOF_BIN,
-      ['-a', '-d', 'cwd', '-p', pids.join(','), '-Fn'],
-      { timeout: 1500 },
-    );
+    const { stdout } = await runHelper(LSOF_BIN, ['-a', '-d', 'cwd', '-p', pids.join(','), '-Fn'], { timeoutMs: 1500 });
     return parseLsofCwdOutput(stdout);
   } catch (err) {
     // lsof exits non-zero when some PIDs vanished but still prints the rest

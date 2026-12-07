@@ -1,8 +1,10 @@
 import os from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProcessMonitor } from '../src/core/process-monitor.js';
+import { processTableSources, readProcessTable } from '../src/core/processes/system.js';
 import { MonitorSession, type StatusSnapshot } from '../src/core/session.js';
 import { parseCommand, runCommand } from '../src/ui/commands.js';
+import { makeFakePs } from './helpers/fake-ps.js';
 import { cleanupTmpDirs, commitAll, createHarness, exists, initGitRepo, read, writeFiles } from './helpers/harness.js';
 
 afterEach(() => {
@@ -441,6 +443,54 @@ describe('MonitorSession', () => {
     await h.monitor.scan();
     expect(h.session.getKillPlan(300)?.listOutdated).toBe(false);
     expect(h.session.killProcess(301)).toEqual({ ok: true, pid: 301 });
+  });
+
+  it('counts a ps that hangs as a table not read: the list stays, and nothing is ended until a scan succeeds', async () => {
+    // Without a timeout, a hanging ps kept the scan from ever ending, and kill went on from a list
+    // that did not count as outdated (audit 5.10, 30.11.2026)
+    const h = createHarness();
+    const ps = makeFakePs();
+    ps.setTable(
+      [
+        '  PID  PPID  PGID    RSS %CPU %MEM ELAPSED      TIME ARGS',
+        '  300     1   300 150000  0.0  0.1 01:00:00   0:01.00 claude',
+        '  301   300   300  30000  0.0  0.1 01:00:00   0:00.10 node /x/node_modules/.bin/mcp-server-git',
+        '999999     1 999999 50000  0.0  0.1   00:10   0:00.50 node strayps',
+        '',
+      ].join('\n'),
+      ['  PID COMM', '  300 claude', '  301 node', '999999 node', ''].join('\n'),
+    );
+    const kills: Array<{ pid: number; signal: NodeJS.Signals | undefined }> = [];
+    let timeoutMs = 5000;
+    const monitor = new ProcessMonitor({
+      rootDir: h.dir,
+      selfPid: 999_999,
+      processLister: () => readProcessTable(processTableSources(ps.bin, timeoutMs), 999_999),
+      processKiller: (pid, signal) => {
+        kills.push({ pid, signal });
+        return true;
+      },
+    });
+    const session = new MonitorSession({ rootDir: h.dir, configManager: h.configManager, processMonitor: monitor });
+    await monitor.scan();
+    expect(session.getKillPlan(300)?.listOutdated).toBe(false);
+
+    ps.setMode('hangs');
+    timeoutMs = 300;
+    await monitor.scan();
+    expect(session.getSnapshot().events[0].message).toBe(
+      'Process scan failed: process table could not be read (ps: timed out after 0.3 s)',
+    );
+    expect(session.getSnapshot().processes.map((p) => p.pid).sort()).toEqual([300, 301]);
+    expect(session.getKillPlan(300)?.listOutdated).toBe(true);
+    const error = 'The process table cannot be read now: nothing is ended until a scan succeeds.';
+    expect(session.killProcess(301)).toEqual({ ok: false, pid: 301, error });
+    expect(kills).toEqual([]);
+
+    ps.setMode('answers');
+    timeoutMs = 5000;
+    await monitor.scan();
+    expect(session.getKillPlan(300)?.listOutdated).toBe(false);
   });
 
   it('says why nothing was sent when ps cannot check the PID at the moment of the kill', async () => {

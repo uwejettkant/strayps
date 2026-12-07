@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parseLsofCwdOutput, resolveProcessCwds } from '../src/core/processes/cwd.js';
 import { parseFootprintJson } from '../src/core/processes/memory.js';
@@ -8,13 +9,16 @@ import {
   parseElapsedTime,
   parseProcStatCpuTime,
   parsePsOutput,
+  processTableSources,
   PS_COMM_ARGS,
   PS_MAIN_ARGS,
   psFoundNothing,
   readProcessTable,
   resolveSystemBin,
+  runHelper,
 } from '../src/core/processes/system.js';
 import type { RawProcessInfo } from '../src/core/processes/types.js';
+import { goneWithin, makeFakePs } from './helpers/fake-ps.js';
 
 describe('footprint output', () => {
   it('takes phys_footprint per requested PID from the JSON, whatever the processes are called', () => {
@@ -281,6 +285,85 @@ describe('reading the process table', () => {
     await expect(readProcessTable([source('ps', []), source('ps-list', table(1))], SELF)).rejects.toThrow(
       'process table could not be read (ps: strayps itself is not in it; ps-list: strayps itself is not in it)',
     );
+  });
+});
+
+describe('the helper programs of a scan', () => {
+  const SELF = 4242;
+  const MAIN = [
+    '  PID  PPID  PGID    RSS %CPU %MEM ELAPSED      TIME ARGS',
+    ` ${SELF}     1  ${SELF}  50000  0.0  0.1   00:10   0:00.50 node strayps`,
+    '',
+  ].join('\n');
+  const COMM = ['  PID COMM', ` ${SELF} node`, ''].join('\n');
+
+  it('reads the table with ps at its path, and gives up on a ps that hangs: the table counts as not read', async () => {
+    // Without a timeout, a hanging ps froze the scan silently, and the list it kept never counted
+    // as outdated (audit 5.10, 30.11.2026)
+    const ps = makeFakePs();
+    ps.setTable(MAIN, COMM);
+    expect((await readProcessTable(processTableSources(ps.bin, 2000), SELF)).map((row) => row.pid)).toEqual([SELF]);
+
+    ps.setMode('hangs');
+    const started = performance.now();
+    await expect(readProcessTable(processTableSources(ps.bin, 300), SELF)).rejects.toThrow(
+      'process table could not be read (ps: timed out after 0.3 s)',
+    );
+    expect(performance.now() - started).toBeLessThan(2000);
+    // both calls, for the table and for the program names
+    expect(ps.pids()).toHaveLength(2);
+    for (const pid of ps.pids()) expect(await goneWithin(pid, 2000)).toBe(true);
+  });
+
+  it('ends a helper that ignores SIGTERM with SIGKILL after the grace period', async () => {
+    // A stopped process acts on SIGTERM only once it runs again
+    const ps = makeFakePs();
+    ps.setMode('ignores-sigterm');
+    const started = performance.now();
+    await expect(runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 300, killGraceMs: 200 })).rejects.toThrow(
+      'timed out after 0.3 s',
+    );
+    expect(performance.now() - started).toBeLessThan(2000);
+    expect(ps.pids()).toHaveLength(1);
+    expect(await goneWithin(ps.pids()[0], 2000)).toBe(true);
+  });
+
+  it('stops waiting after the grace period, also while a process the helper started keeps its output open', async () => {
+    const ps = makeFakePs();
+    ps.setMode('leaves-pipe-open');
+    const started = performance.now();
+    await expect(runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 300, killGraceMs: 200 })).rejects.toThrow(
+      'timed out after 0.3 s',
+    );
+    // the process it started keeps the output open for 3 s
+    expect(performance.now() - started).toBeLessThan(2000);
+    expect(ps.pids()).toHaveLength(1);
+  });
+
+  it('falls back to ps-list only where ps has no fixed path: ps-list runs ps from PATH', () => {
+    // Under npx and npm scripts a repository's node_modules/.bin comes first in PATH, and a program
+    // called ps there would be read as the process table (review, 20.11.2026; audit 5.10, 30.11.2026)
+    expect(processTableSources('/bin/ps').map((source) => source.name)).toEqual(['ps']);
+    expect(processTableSources('/usr/bin/ps').map((source) => source.name)).toEqual(['ps']);
+    expect(processTableSources('ps').map((source) => source.name)).toEqual(['ps', 'ps-list']);
+  });
+
+  it('stops waiting for ps-list too, where it is the fallback', async () => {
+    // its own ps calls cannot be ended from here; the scan only stops waiting for them
+    const ps = makeFakePs();
+    ps.setMode('hangs');
+    const pathBefore = process.env.PATH;
+    process.env.PATH = `${path.dirname(ps.bin)}:${pathBefore ?? ''}`;
+    try {
+      const [, psList] = processTableSources('ps', 300);
+      const started = performance.now();
+      await expect(psList.read()).rejects.toThrow('timed out after 0.3 s');
+      expect(performance.now() - started).toBeLessThan(2000);
+      expect(ps.pids().length).toBeGreaterThan(0);
+    } finally {
+      if (pathBefore === undefined) delete process.env.PATH;
+      else process.env.PATH = pathBefore;
+    }
   });
 });
 
