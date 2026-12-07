@@ -66,6 +66,7 @@ const APP_PROGRAM_NAMES = new Set([
   'cursor',
   'windsurf',
   'zed',
+  'zed-editor',
   'antigravity',
   'idea',
   'webstorm',
@@ -148,12 +149,15 @@ export const IGNORED_SYSTEM_PATTERNS = [
 
 /** Applications a process tree can hang off. First match on the nearest ancestor wins. */
 export const HOST_PATTERNS: Array<[RegExp, string]> = [
-  [/visual studio code|code helper|\/code\.app\/|code - insiders|vscode-server|vscodium/i, 'VS Code'],
-  [/\/cursor\.app\/|cursor helper/i, 'Cursor'],
+  [
+    /visual studio code|code helper|\/code\.app\/|code - insiders|vscode-server|vscodium|(?:^|[\s/])code(?:-insiders|-server)?(?:\s|$)/i,
+    'VS Code',
+  ],
+  [/\/cursor\.app\/|cursor helper|cursor-server|(?:^|[\s/])cursor(?:\s|$)/i, 'Cursor'],
   [/windsurf/i, 'Windsurf'],
   [/antigravity/i, 'Antigravity'],
   [/\/applications\/claude\.app\//i, 'Claude Desktop'],
-  [/\/zed\.app\//i, 'Zed'],
+  [/\/zed\.app\/|(?:^|[\s/])zed(?:-editor)?(?:\s|$)/i, 'Zed'],
   [/jetbrains|intellij|webstorm|pycharm|goland|phpstorm|rubymine/i, 'JetBrains IDE'],
   [/(^|[\s/])tmux(\s|:|$)/i, 'tmux'],
   [/(^|[\s/])screen(\s|:|$)/i, 'screen'],
@@ -237,12 +241,27 @@ export function findMcpClient(
 }
 
 /**
+ * True for Linux's per-user systemd instance (`systemd --user`), which runs as a child subreaper
+ * under PID 1 and adopts orphaned processes of user sessions instead of PID 1.
+ */
+export function isSystemdUser(raw: Pick<RawProcessInfo, 'ppid' | 'name' | 'cmd'>): boolean {
+  if (raw.ppid !== undefined && raw.ppid !== 1) return false;
+  if (!programNames(raw).includes('systemd')) return false;
+  return /\s--user(?:\s|$)/.test(raw.cmd ?? '');
+}
+
+/**
  * The application a process tree hangs off (VS Code, Claude Desktop, a terminal, ...), from the
- * nearest ancestor that is one; 'detached' for a process whose parent is PID 1.
+ * nearest ancestor that is one; 'detached' for a process whose parent is PID 1, or an orphan
+ * adopted by Linux `systemd --user` (its process group no longer matches its PID).
  */
 export function detectHost(raw: RawProcessInfo, tree: ProcessTree): string | undefined {
   if (!raw.ppid) return undefined;
   if (raw.ppid === 1) return 'detached';
+  const parent = tree.get(raw.ppid);
+  if (parent && isSystemdUser(parent) && raw.pgid !== undefined && raw.pgid !== raw.pid) {
+    return 'detached';
+  }
   for (const cur of tree.ancestors(raw.pid)) {
     const ancestor = tree.get(cur);
     if (!ancestor) return undefined;

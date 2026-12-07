@@ -1393,4 +1393,83 @@ describe('program-identity recognition and exclusion hardening (P1 + P3)', () =>
       });
     }
   });
+
+  it('Linux systemd --user subreaper: marks adopted orphans (pgid !== pid) FROZEN while keeping real user services (pgid === pid) non-frozen', async () => {
+    // Verified on Ubuntu 24.04 (07.12.2026): orphans inside systemd --user receive PPID of
+    // systemd --user with their old PGID (pgid !== pid), while user services lead their own group.
+    const { monitor } = setup([
+      { pid: 770, ppid: 1, pgid: 770, name: 'systemd', cmd: '/usr/lib/systemd/systemd --user --deserialize=24', etime: '5-00:00:00' },
+      // Real orphan adopted by systemd --user: young first (30s -> IDLE, not STANDBY), then aged (60s -> FROZEN)
+      mcp(801, 770, { pgid: 700, etime: '00:30', cpuTimeSec: 0.4 }),
+      mcp(802, 770, { pgid: 700, etime: '01:00', cpuTimeSec: 0.4 }),
+      // Active orphan under systemd --user stays ACTIVE, never FROZEN
+      mcp(803, 770, { pgid: 700, etime: '01:00', cpu: 2, cpuTimeSec: 1.5 }),
+      // Counter-direction: legitimate systemd --user MCP service (pgid === pid) is NOT orphaned
+      mcp(804, 770, { pgid: 804, etime: '01:00', cpuTimeSec: 0.4 }),
+      // Counter-direction: orphan without known pgid is never called FROZEN
+      mcp(805, 770, { etime: '01:00', cpuTimeSec: 0.4 }),
+      // Counter-direction: an orphaned agent under systemd --user is never called FROZEN
+      agent(806, OTHER, { ppid: 770, pgid: 700, etime: '01:00', cpuTimeSec: 1.0 }),
+      // Non-root-parented process pretending to be systemd --user is NOT a subreaper
+      { pid: 810, ppid: 500, pgid: 810, name: 'systemd', cmd: 'systemd --user', etime: '01:00' },
+      mcp(811, 810, { pgid: 700, etime: '01:00', cpuTimeSec: 0.4 }),
+    ]);
+
+    const t0 = 5_000_000;
+    const scan0 = new Map((await monitor.scan(t0)).map((p) => [p.pid, p]));
+    expect(scan0.has(770), 'systemd --user must never become a Rule-3 agent').toBe(false);
+    // Young orphan is IDLE (not misleadingly STANDBY with "PPID 770 alive") and detached
+    expect(scan0.get(801)).toMatchObject({ status: 'IDLE', host: 'detached' });
+    expect(scan0.get(802)).toMatchObject({ status: 'FROZEN', host: 'detached' });
+    expect(scan0.get(802)?.reason).toContain('reparented to systemd --user');
+    expect(scan0.get(803)).toMatchObject({ status: 'ACTIVE', host: 'detached' });
+    expect(scan0.get(804)).toMatchObject({ status: 'STANDBY', host: undefined });
+    expect(scan0.get(805)).toMatchObject({ status: 'STANDBY', host: undefined });
+    expect(scan0.get(806)?.status).not.toBe('FROZEN');
+    expect(scan0.get(811)?.status).not.toBe('FROZEN');
+
+    for (const offsetMs of [46_000, 3_600_000]) {
+      const later = new Map((await monitor.scan(t0 + offsetMs)).map((p) => [p.pid, p]));
+      expect(later.get(802), `orphan at +${offsetMs}ms`).toMatchObject({ status: 'FROZEN', host: 'detached' });
+      expect(later.get(804), `user service at +${offsetMs}ms`).toMatchObject({ status: 'STANDBY', host: undefined });
+      expect(later.get(805), `no-pgid at +${offsetMs}ms`).toMatchObject({ status: 'STANDBY', host: undefined });
+      expect(later.get(806)?.status, `agent at +${offsetMs}ms`).not.toBe('FROZEN');
+    }
+  });
+
+  it('Linux remote servers and native desktop editors are recognized as app hosts and keep their direct MCP servers in STANDBY', async () => {
+    const { monitor } = setup([
+      // .cursor-server remote SSH server
+      { pid: 900, ppid: 1, pgid: 900, name: 'node', cmd: '/home/dev/.cursor-server/bin/abc/node /home/dev/.cursor-server/bin/abc/out/server-main.js', etime: '10:00:00' },
+      mcp(901, 900, { pgid: 900, cwd: OTHER, etime: '10:00:00', cpuTimeSec: 0.4 }),
+      // Native Linux VS Code, VS Code Insiders, Cursor, Zed (zed-editor & zed)
+      { pid: 910, ppid: 1, pgid: 910, name: 'code', cmd: '/usr/share/code/code', etime: '10:00:00' },
+      mcp(911, 910, { pgid: 910, cwd: OTHER, etime: '10:00:00', cpuTimeSec: 0.4 }),
+      { pid: 920, ppid: 1, pgid: 920, name: 'code-insiders', cmd: '/usr/share/code-insiders/code-insiders', etime: '10:00:00' },
+      mcp(921, 920, { pgid: 920, cwd: OTHER, etime: '10:00:00', cpuTimeSec: 0.4 }),
+      { pid: 930, ppid: 1, pgid: 930, name: 'cursor', cmd: '/usr/share/cursor/cursor', etime: '10:00:00' },
+      mcp(931, 930, { pgid: 930, cwd: OTHER, etime: '10:00:00', cpuTimeSec: 0.4 }),
+      { pid: 940, ppid: 1, pgid: 940, name: 'zed-editor', cmd: '/usr/libexec/zed-editor', etime: '10:00:00' },
+      mcp(941, 940, { pgid: 940, cwd: OTHER, etime: '10:00:00', cpuTimeSec: 0.4 }),
+      // Counter-direction: a non-editor agent living in a directory named /home/dev/code/ is still an agent
+      ...terminalTab,
+      { pid: 950, ppid: 71, pgid: 950, name: 'node', cmd: '/usr/bin/node /home/dev/code/my-agent/cli.js', cwd: REPO, cpu: 1, etime: '01:00:00' },
+      mcp(951, 950, { pgid: 950, cwd: REPO, etime: '01:00:00', cpuTimeSec: 0.4 }),
+    ]);
+
+    const t0 = 5_000_000;
+    for (const offsetMs of [0, 46_000, STALE_QUIET_SEC * 1000, STALE_QUIET_SEC * 1000 + 3_600_000]) {
+      const byPid = new Map((await monitor.scan(t0 + offsetMs)).map((p) => [p.pid, p]));
+      for (const editorPid of [900, 910, 920, 930, 940]) {
+        expect(byPid.has(editorPid), `Linux editor PID ${editorPid} must not become an agent`).toBe(false);
+      }
+      expect(byPid.get(901), `cursor-server MCP +${offsetMs}ms`).toMatchObject({ status: 'STANDBY', host: 'Cursor', agentPid: undefined });
+      expect(byPid.get(911), `linux code MCP +${offsetMs}ms`).toMatchObject({ status: 'STANDBY', host: 'VS Code', agentPid: undefined });
+      expect(byPid.get(921), `linux code-insiders MCP +${offsetMs}ms`).toMatchObject({ status: 'STANDBY', host: 'VS Code', agentPid: undefined });
+      expect(byPid.get(931), `linux cursor MCP +${offsetMs}ms`).toMatchObject({ status: 'STANDBY', host: 'Cursor', agentPid: undefined });
+      expect(byPid.get(941), `linux zed-editor MCP +${offsetMs}ms`).toMatchObject({ status: 'STANDBY', host: 'Zed', agentPid: undefined });
+      expect(byPid.get(950), `agent in /home/dev/code/ +${offsetMs}ms`).toMatchObject({ category: 'agent', detectedBy: 'mcp-client', host: 'terminal' });
+      expect(byPid.get(951)).toMatchObject({ category: 'mcp', agentPid: 950, host: 'terminal' });
+    }
+  });
 });

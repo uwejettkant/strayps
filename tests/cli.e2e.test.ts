@@ -355,6 +355,16 @@ describe('strayps CLI', () => {
     expect(fs.lstatSync(path.join(dir, '.strayps.json')).isFile()).toBe(true);
     expect(fs.existsSync(elsewhere), 'the link target is never written').toBe(false);
 
+    // Same for a link pointing to an existing file: only the link is replaced, the target stays untouched
+    const withExistingTarget = makeRepoDir();
+    const realTarget = path.join(makeTmpDir(), 'keep.json');
+    fs.writeFileSync(realTarget, '{"keep":true}\n');
+    fs.symlinkSync(realTarget, path.join(withExistingTarget, '.strayps.json'));
+    const forcedExisting = runCli(['init', withExistingTarget, '--force']);
+    expect((await forcedExisting.exit).code).toBe(0);
+    expect(fs.lstatSync(path.join(withExistingTarget, '.strayps.json')).isFile()).toBe(true);
+    expect(fs.readFileSync(realTarget, 'utf-8')).toBe('{"keep":true}\n');
+
     const withFolder = makeRepoDir();
     fs.mkdirSync(path.join(withFolder, '.strayps.json'));
     const folder = runCli(['init', withFolder, '--force']);

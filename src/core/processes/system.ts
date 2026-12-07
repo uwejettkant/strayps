@@ -3,19 +3,31 @@
 // instead (AGENTS.md, section 2, rule 1).
 
 import { execFile, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import { promisify } from 'node:util';
 import type { RawProcessInfo } from './types.js';
 
 const execFileAsync = promisify(execFile);
 
 /**
- * Programs by full path on macOS, where their place is fixed: found through PATH, a `ps` or
- * `footprint` in the repository's node_modules/.bin (first in PATH under npx and npm scripts)
- * would have run instead (review, 20.11.2026). Linux keeps the PATH lookup, its paths vary.
+ * Resolves a system utility by full path when available so a program of the same name in a
+ * repository's `node_modules/.bin` (first in PATH under npx and npm scripts) cannot shadow it
+ * (review, 20.11.2026). Falls back to PATH lookup on systems with non-standard paths (e.g. NixOS).
  */
+export function resolveSystemBin(
+  candidates: readonly string[],
+  fallback: string,
+  exists: (candidate: string) => boolean = fs.existsSync,
+): string {
+  for (const candidate of candidates) {
+    if (exists(candidate)) return candidate;
+  }
+  return fallback;
+}
+
 const IS_MAC = process.platform === 'darwin';
-export const PS_BIN = IS_MAC ? '/bin/ps' : 'ps';
-export const LSOF_BIN = IS_MAC ? '/usr/sbin/lsof' : 'lsof';
+export const PS_BIN = IS_MAC ? '/bin/ps' : resolveSystemBin(['/usr/bin/ps', '/bin/ps'], 'ps');
+export const LSOF_BIN = IS_MAC ? '/usr/sbin/lsof' : resolveSystemBin(['/usr/bin/lsof', '/usr/sbin/lsof'], 'lsof');
 export const FOOTPRINT_BIN = '/usr/bin/footprint';
 
 /**
@@ -32,6 +44,63 @@ export function parseCpuTime(time?: string): number | undefined {
       ? Number(a) * 60 + Number(b)
       : Number(days ?? 0) * 86400 + Number(a) * 3600 + Number(b) * 60 + Number(c);
   return fraction === undefined ? whole : whole + Number(`0.${fraction}`);
+}
+
+/**
+ * Parses Linux `/proc/<pid>/stat` and returns total process CPU time (utime + stime) in seconds
+ * at kernel tick resolution (typically 100 Hz = 0.01 s, matching macOS `ps -o time`, whereas Linux
+ * `ps -o time` truncates to whole seconds). Returns undefined on malformed input so a misread file
+ * never passes for zero CPU time.
+ */
+export function parseProcStatCpuTime(stat: string, clkTck = 100): number | undefined {
+  if (!Number.isFinite(clkTck) || clkTck <= 0) return undefined;
+  // `comm` is wrapped in `(...)` and may itself contain spaces or parentheses: anchor on the last `)`.
+  const closeParen = stat.lastIndexOf(')');
+  if (closeParen === -1) return undefined;
+  // Fields after `(comm)`: 0=state, 1=ppid, ..., 11=utime, 12=stime
+  const fields = stat.slice(closeParen + 1).trim().split(/\s+/);
+  if (fields.length < 13) return undefined;
+  if (!/^\d+$/.test(fields[11]) || !/^\d+$/.test(fields[12])) return undefined;
+  const ticks = Number(fields[11]) + Number(fields[12]);
+  if (!Number.isFinite(ticks) || ticks < 0) return undefined;
+  return ticks / clkTck;
+}
+
+let cachedLinuxClkTck: number | undefined;
+
+function linuxClockTicksPerSec(): number {
+  if (cachedLinuxClkTck !== undefined) return cachedLinuxClkTck;
+  try {
+    const getconf = resolveSystemBin(['/usr/bin/getconf', '/bin/getconf'], 'getconf');
+    const raw = execFileSync(getconf, ['CLK_TCK'], {
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 500,
+    }).trim();
+    const parsed = Number(raw);
+    cachedLinuxClkTck = Number.isInteger(parsed) && parsed > 0 ? parsed : 100;
+  } catch {
+    cachedLinuxClkTck = 100;
+  }
+  return cachedLinuxClkTck;
+}
+
+/**
+ * Refines `cpuTimeSec` on Linux from `/proc/<pid>/stat` (centisecond resolution instead of `ps`'s
+ * whole-second truncation, so lightly active processes do not flicker IDLE between 2 s scans).
+ * Keeps the `ps -o time` value whenever `/proc/<pid>/stat` cannot be read.
+ */
+function applyLinuxProcCpuTimes(rows: RawProcessInfo[]): void {
+  const clkTck = linuxClockTicksPerSec();
+  for (const row of rows) {
+    try {
+      const stat = fs.readFileSync(`/proc/${row.pid}/stat`, 'utf-8');
+      const precise = parseProcStatCpuTime(stat, clkTck);
+      if (precise !== undefined) row.cpuTimeSec = precise;
+    } catch {
+      // Process exited between ps and /proc read, or hidden by hidepid: keep ps fallback
+    }
+  }
 }
 
 /**
@@ -200,7 +269,11 @@ async function readWithPs(): Promise<RawProcessInfo[]> {
     execFileAsync(PS_BIN, [...PS_MAIN_ARGS], options),
     execFileAsync(PS_BIN, [...PS_COMM_ARGS], options),
   ]);
-  return parsePsOutput(main.stdout, comm.stdout);
+  const rows = parsePsOutput(main.stdout, comm.stdout);
+  if (process.platform === 'linux') {
+    applyLinuxProcCpuTimes(rows);
+  }
+  return rows;
 }
 
 async function readWithPsList(): Promise<RawProcessInfo[]> {

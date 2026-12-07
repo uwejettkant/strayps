@@ -43,6 +43,8 @@ export interface ProcessFacts {
    * unknown (the table as `ps` read it, not only what strayps lists).
    */
   hasLiveParentChain: boolean;
+  /** Direct parent is Linux `systemd --user` (a child subreaper that adopts user-session orphans). */
+  adoptedBySubreaper?: boolean;
   elapsedSec: number;
   formattedUptime: string;
   /**
@@ -100,17 +102,25 @@ export function classifyStatus(
   const isStaleByAge = elapsedSec >= limits.staleSessionSec;
   // PPID 1 alone does not mean the parent is gone: on macOS launchd is the parent of every app
   // started from the Dock or Finder, and makes each one the leader of its own process group.
-  // A process whose parent died keeps the group it was started in. Without a known group
-  // there is no evidence, so nothing is called orphaned.
+  // On Linux, `systemd --user` acts as a subreaper for user sessions and adopts orphans the same
+  // way (keeping their old process group while real user services lead their own group).
+  // Without a known group there is no evidence, so nothing is called orphaned.
   const isOrphaned =
-    facts.ppid === 1 && facts.pgid !== undefined && facts.pgid !== facts.pid && category !== 'agent';
+    (facts.ppid === 1 || Boolean(facts.adoptedBySubreaper)) &&
+    facts.pgid !== undefined &&
+    facts.pgid !== facts.pid &&
+    category !== 'agent';
   const isDevServer = isDevServerProcess(facts.name, facts.cmd);
 
   // An idle MCP server of an open editor or desktop app waits for its next tool call; it was
   // called STALE after 10 idle minutes although the app was in use (20.11.2026). A terminal,
   // tmux or SSH session says nothing about whether anyone still uses what runs in it.
   const heldByRunningApp =
-    facts.hasLiveParentChain && facts.ppid !== 1 && host !== undefined && !NON_APP_HOSTS.has(host);
+    facts.hasLiveParentChain &&
+    facts.ppid !== 1 &&
+    !facts.adoptedBySubreaper &&
+    host !== undefined &&
+    !NON_APP_HOSTS.has(host);
 
   // An MCP server or child process of an agent that is still in use waits for that agent; an MCP
   // server started directly by an open editor or desktop app (no agent in between) waits for the
@@ -169,7 +179,8 @@ export function classifyStatus(
     reason = `MCP process without a working directory, running for ${formattedUptime}, ${idleNote}${hostNote}`;
   } else if (isOrphaned && !hasCpuActivity && elapsedSec >= limits.mcpSilenceTimeoutSec) {
     status = 'FROZEN';
-    reason = `Orphaned: its parent is gone (PPID 1), running for ${formattedUptime}`;
+    const parentNote = facts.ppid === 1 ? 'PPID 1' : 'reparented to systemd --user';
+    reason = `Orphaned: its parent is gone (${parentNote}), running for ${formattedUptime}`;
   } else if (category === 'mcp' && !hasCpuActivity && facts.hasLiveParentChain) {
     // MCP child server whose parent is alive: 0% CPU is normal standby behavior
     // while it waits for stdin tool requests, regardless of session age.

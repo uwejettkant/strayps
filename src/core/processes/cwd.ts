@@ -9,6 +9,18 @@ import { LSOF_BIN } from './system.js';
 const execFileAsync = promisify(execFile);
 
 /**
+ * Rejects `/` (says nothing about a repository), relative/empty strings, Linux kernel `(deleted)`
+ * markers on removed working directories, and Linux `lsof` stdout diagnostics such as
+ * `/proc/1/cwd (readlink: Permission denied)` that `lsof` prints with exit code 0.
+ */
+function isUsableCwdPath(rawPath: string): boolean {
+  if (!rawPath || rawPath === '/' || !rawPath.startsWith('/')) return false;
+  if (rawPath.endsWith(' (deleted)')) return false;
+  if (/\s\((?:readlink|stat): [^)]+\)$/.test(rawPath)) return false;
+  return true;
+}
+
+/**
  * Parses `lsof -a -d cwd -p <pids> -Fn` output (`p<pid>` / `n<path>` records).
  */
 export function parseLsofCwdOutput(stdout: string): Map<number, string> {
@@ -19,7 +31,7 @@ export function parseLsofCwdOutput(stdout: string): Map<number, string> {
       currentPid = Number(line.slice(1));
     } else if (line.startsWith('n') && currentPid !== null) {
       const rawPath = line.slice(1).trim();
-      if (rawPath && rawPath !== '/') {
+      if (isUsableCwdPath(rawPath)) {
         cwdMap.set(currentPid, rawPath);
       }
     }
@@ -27,30 +39,7 @@ export function parseLsofCwdOutput(stdout: string): Map<number, string> {
   return cwdMap;
 }
 
-/**
- * Resolves the working directory (`cwd`) for a list of PIDs: `/proc/<pid>/cwd` on Linux,
- * `lsof` elsewhere. Unresolvable PIDs are simply missing from the result.
- */
-export async function resolveProcessCwds(
-  pids: number[],
-  readLink: (target: string) => string = fs.readlinkSync,
-  platform: NodeJS.Platform = process.platform,
-): Promise<Map<number, string>> {
-  const cwdMap = new Map<number, string>();
-  if (pids.length === 0) return cwdMap;
-
-  if (platform === 'linux') {
-    for (const pid of pids) {
-      try {
-        const cwd = readLink(`/proc/${pid}/cwd`);
-        if (cwd && cwd !== '/') cwdMap.set(pid, cwd);
-      } catch {
-        // Process gone or owned by another user
-      }
-    }
-    if (cwdMap.size > 0) return cwdMap;
-  }
-
+async function resolveCwdsViaLsof(pids: number[]): Promise<Map<number, string>> {
   try {
     const { stdout } = await execFileAsync(
       LSOF_BIN,
@@ -66,7 +55,43 @@ export async function resolveProcessCwds(
     }
     // lsof missing, permission boundary, or timeout
   }
-  return cwdMap;
+  return new Map();
+}
+
+/**
+ * Resolves the working directory (`cwd`) for a list of PIDs: `/proc/<pid>/cwd` on Linux,
+ * `lsof` elsewhere. Unresolvable PIDs are simply missing from the result.
+ */
+export async function resolveProcessCwds(
+  pids: number[],
+  readLink: (target: string) => string = fs.readlinkSync,
+  platform: NodeJS.Platform = process.platform,
+  hasProc?: () => boolean,
+  lsofFallback: (pids: number[]) => Promise<Map<number, string>> = resolveCwdsViaLsof,
+): Promise<Map<number, string>> {
+  const cwdMap = new Map<number, string>();
+  if (pids.length === 0) return cwdMap;
+
+  if (platform === 'linux') {
+    const procAvailable = hasProc ? hasProc() : readLink !== fs.readlinkSync || fs.existsSync('/proc/self');
+    if (procAvailable) {
+      for (const pid of pids) {
+        try {
+          const cwd = readLink(`/proc/${pid}/cwd`);
+          if (isUsableCwdPath(cwd)) cwdMap.set(pid, cwd);
+        } catch {
+          // Process gone or owned by another user
+        }
+      }
+      // On Linux, /proc/<pid>/cwd is the authoritative kernel interface: falling back to lsof when
+      // cwdMap is empty (all PIDs in "/" or owned by another user) cannot read more, adds ~700 ms
+      // on Docker hosts, and emits "/proc/<pid>/cwd (readlink: Permission denied)" on stdout
+      // (Linux verification, 07.12.2026).
+      return cwdMap;
+    }
+  }
+
+  return lsofFallback(pids);
 }
 
 /**

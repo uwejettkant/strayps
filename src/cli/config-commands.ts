@@ -205,8 +205,10 @@ export function runInit(dir: string, options: { force?: boolean; global?: boolea
   }
   let writtenPath: string;
   try {
-    // A link is removed, never what it points to; a directory is refused
-    if (present) fs.rmSync(target);
+    // A link is removed, never what it points to; a directory is refused.
+    // unlinkSync instead of rmSync: Node 24.11 on Linux returned without error from fs.rmSync on a
+    // dangling symlink while leaving the symlink in place (Linux verification, 07.12.2026).
+    if (present) fs.unlinkSync(target);
     // The defaults, never the values of the global file: copied into a repository, they would
     // hide later changes to the global file
     writtenPath = writeDefaultConfig(target, { ownFolder });
