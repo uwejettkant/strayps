@@ -1,6 +1,6 @@
 // The fake process table the ProcessMonitor tests share: a monitor that never reaches a real
 // process, and records of agents and MCP servers to fill it with.
-import { ProcessMonitor } from '../../src/core/process-monitor.js';
+import { ProcessMonitor, type ProcessMonitorOptions } from '../../src/core/process-monitor.js';
 import type { RawProcessInfo } from '../../src/core/processes/types.js';
 
 export const REPO = '/work/current-repo';
@@ -27,6 +27,8 @@ export function setup(
     processTree?: () => RawProcessInfo[] | undefined;
     /** null: no current repository (machine-wide mode). */
     rootDir?: string | null;
+    cwdResolver?: ProcessMonitorOptions['cwdResolver'];
+    isScanHelper?: (pid: number) => boolean;
   } = {},
 ): Setup {
   const kills: Setup['kills'] = [];
@@ -39,7 +41,7 @@ export function setup(
     selfPid: options.selfPid ?? 999_999,
     killGraceMs: options.killGraceMs ?? 3000,
     processLister: async () => {
-      if (!readable) throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+      if (!readable) throw new Error('process table could not be read (ps: EAGAIN)');
       return table.filter((p) => alive.has(p.pid));
     },
     processKiller: (pid, signal) => {
@@ -52,6 +54,8 @@ export function setup(
     processAges: options.processAges,
     // what pause sees when it looks again right after holding the agents: the table as it is now
     processTree: 'processTree' in options ? options.processTree : () => table.filter((p) => alive.has(p.pid)),
+    cwdResolver: options.cwdResolver,
+    isScanHelper: options.isScanHelper,
   });
   return { monitor, kills, procs: table, alive, refused, setReadable: (value) => (readable = value) };
 }

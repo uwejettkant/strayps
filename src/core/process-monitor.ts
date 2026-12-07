@@ -1,10 +1,10 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ProcessActivityTracker } from './processes/activity.js';
+import { isReusedPid, ProcessActivityTracker } from './processes/activity.js';
 import { classifyStatus, STALE_QUIET_SEC } from './processes/classify.js';
 import { formatReadableCmd } from './processes/command-line.js';
-import { homeDirectory, resolveProcessCwds } from './processes/cwd.js';
+import { type CwdLookup, homeDirectory, resolveProcessCwds } from './processes/cwd.js';
 import { readFootprints } from './processes/memory.js';
 import { type ListTimes, PauseController } from './processes/pause-controller.js';
 import { programNames } from './processes/program-names.js';
@@ -24,6 +24,7 @@ import {
   defaultProcessKiller,
   defaultProcessLister,
   defaultProcessTree,
+  isScanHelper,
   parseElapsedTime,
 } from './processes/system.js';
 import { ProcessTerminator } from './processes/terminator.js';
@@ -56,9 +57,10 @@ export interface ProcessMonitorOptions {
   processKiller?: (pid: number, signal?: NodeJS.Signals) => boolean;
   /**
    * Resolves working directories for PIDs. Defaults to `/proc` (Linux) or `lsof` (macOS) with the
-   * built-in lister, and to "unknown" when a custom `processLister` is supplied.
+   * built-in lister, and to "unknown" when a custom `processLister` is supplied. A Map is a lookup
+   * that answered; `{ failed: true }` says it gave none (see `CwdLookup`).
    */
-  cwdResolver?: (pids: number[]) => Promise<Map<number, string>>;
+  cwdResolver?: (pids: number[]) => Promise<Map<number, string> | CwdLookup>;
   /**
    * Liveness check used to escalate from SIGTERM to SIGKILL. Defaults to `process.kill(pid, 0)` with
    * the built-in killer, and to "already gone" when a custom `processKiller` is supplied.
@@ -100,6 +102,12 @@ export interface ProcessMonitorOptions {
    * jumps (NTP, VM sync) never make a held process look replaced. Defaults to `performance.now`.
    */
   monotonicNow?: () => number;
+  /**
+   * True while the PID is a helper program strayps runs for a scan (ps, lsof, footprint): pause
+   * never holds one, and kill never signals one. Defaults to the helpers this strayps runs right
+   * now, also with a custom `processLister`: a refusal can never reach a process.
+   */
+  isScanHelper?: (pid: number) => boolean;
 }
 
 /**
@@ -128,7 +136,10 @@ interface ScanContext extends ListTimes {
   selfAncestors: Set<number>;
   candidateByPid: Map<number, Candidate>;
   descendantsOf: Map<number, number[]>;
+  /** Working directory of each listed process for this scan: read now, or read before (`placeCwds`). */
   cwdMap: Map<number, string>;
+  /** Listed processes whose working directory was not read (see `placeCwds`). */
+  unreadableCwds: Set<number>;
   homeDir: string;
   /** PIDs whose own working directory lies in the watched repository. */
   repoPids: Set<number>;
@@ -149,7 +160,8 @@ export class ProcessMonitor extends EventEmitter {
   private selfPid: number;
   private processLister: () => Promise<RawProcessInfo[]>;
   private processAlive: (pid: number) => boolean;
-  private cwdResolver: (pids: number[]) => Promise<Map<number, string>>;
+  private cwdResolver: (pids: number[]) => Promise<Map<number, string> | CwdLookup>;
+  private isScanHelper: (pid: number) => boolean;
   private monotonicNow: () => number;
   private agentNames: Set<string> = new Set();
 
@@ -171,6 +183,13 @@ export class ProcessMonitor extends EventEmitter {
    * (safety review, maintainer decision 30.11.2026).
    */
   private scanFailed = false;
+  /**
+   * Working directory of each process the last scan listed, as read: undefined when it was read and
+   * there is none to go by (`/`, another user's). A process missing here was not read.
+   */
+  private readCwds: Map<number, string | undefined> = new Map();
+  /** The last scan's working-directory lookup gave no answer (see `CwdLookup`). */
+  private cwdsNotRead = false;
 
   private readonly activity: ProcessActivityTracker;
   private readonly terminator: ProcessTerminator;
@@ -207,6 +226,7 @@ export class ProcessMonitor extends EventEmitter {
     this.cwdResolver =
       options.cwdResolver ??
       (options.processLister ? async () => new Map<number, string>() : resolveProcessCwds);
+    this.isScanHelper = options.isScanHelper ?? isScanHelper;
     this.monotonicNow = options.monotonicNow ?? (() => performance.now());
     const memoryReader =
       options.memoryReader ??
@@ -223,6 +243,7 @@ export class ProcessMonitor extends EventEmitter {
       processAge,
       monotonicNow: this.monotonicNow,
       isScanFailed: () => this.scanFailed,
+      isScanHelper: this.isScanHelper,
       markScanFailed: () => {
         this.scanFailed = true;
       },
@@ -241,6 +262,7 @@ export class ProcessMonitor extends EventEmitter {
       getLastScan: () => this.lastScan,
       getLastSelfAncestors: () => this.lastSelfAncestors,
       getAgentNames: () => this.agentNames,
+      isScanHelper: this.isScanHelper,
       isTerminating: (pid) => this.terminator.isTerminating(pid),
       endingAbove: (tree, pid, agent) => this.terminator.endingAbove(tree, pid, agent),
       onHeldPidContinued: (event) => this.emit('held-pid-continued', event),
@@ -303,6 +325,11 @@ export class ProcessMonitor extends EventEmitter {
   /** True while ps cannot be relied on (see `scanFailed`): `killProcess` refuses then. */
   public lastScanFailed(): boolean {
     return this.scanFailed;
+  }
+
+  /** True when the last scan's working-directory lookup gave no answer (lsof timed out or still runs). */
+  public cwdLookupFailed(): boolean {
+    return this.cwdsNotRead;
   }
 
   /** PIDs that got SIGTERM and are inside their grace period. */
@@ -397,7 +424,11 @@ export class ProcessMonitor extends EventEmitter {
     this.addWhatAgentsStarted(tree, candidates, selfAncestors, { listedAt, listStartedAt }, heldAfterList);
     const pids = candidates.list.map((c) => c.raw.pid);
 
-    const cwdMap = await this.cwdResolver(pids);
+    const found = await this.cwdResolver(pids);
+    const lookup: CwdLookup = found instanceof Map ? { cwds: found, failed: false } : found;
+    const { cwdMap, unreadableCwds } = this.placeCwds(candidates.list, lookup);
+    this.cwdsNotRead = lookup.failed;
+    if (lookup.failed) this.emit('cwd-error', lookup.error);
     await this.activity.refreshFootprints(pids, candidates.byPid, now);
 
     const scan: ScanContext = {
@@ -409,6 +440,7 @@ export class ProcessMonitor extends EventEmitter {
       candidateByPid: candidates.byPid,
       descendantsOf: this.descendantsOf(tree, candidates.byPid),
       cwdMap,
+      unreadableCwds,
       homeDir: homeDirectory(),
       repoPids: new Set(),
       heldAfterList,
@@ -566,6 +598,34 @@ export class ProcessMonitor extends EventEmitter {
     return descendantsOf;
   }
 
+  /**
+   * The working directory of each listed process for this scan. While the lookup gives no answer
+   * (lsof timed out or still runs), a process listed before keeps the directory read last, unless
+   * its PID went to a new process: "this repo", pause and stale stay as they were. A process seen
+   * first then has none read (`unreadableCwds`), which is not the same as having none: its agent's
+   * kill plan leaves it out (safety review, maintainer decision 07.12.2026).
+   */
+  private placeCwds(list: Candidate[], lookup: CwdLookup): { cwdMap: Map<number, string>; unreadableCwds: Set<number> } {
+    const cwdMap = new Map<number, string>();
+    const unreadableCwds = new Set<number>();
+    const read = new Map<number, string | undefined>();
+    for (const { raw } of list) {
+      let cwd = raw.cwd ?? lookup.cwds.get(raw.pid);
+      if (cwd === undefined && lookup.failed) {
+        const previous = this.tracked.get(raw.pid);
+        if (!previous || isReusedPid(raw, previous) || !this.readCwds.has(raw.pid)) {
+          unreadableCwds.add(raw.pid);
+          continue;
+        }
+        cwd = this.readCwds.get(raw.pid);
+      }
+      read.set(raw.pid, cwd);
+      if (cwd !== undefined) cwdMap.set(raw.pid, cwd);
+    }
+    this.readCwds = read;
+    return { cwdMap, unreadableCwds };
+  }
+
   private isInsideRoot(cwd: string | undefined): boolean {
     if (this.rootDir === null) return false;
     if (typeof cwd !== 'string' || cwd.length === 0) return false;
@@ -588,6 +648,7 @@ export class ProcessMonitor extends EventEmitter {
       : { elapsedSec: silenceSec, formattedUptime: `${silenceSec}s` };
 
     const rawCwd = raw.cwd ?? scan.cwdMap.get(raw.pid);
+    const cwdUnreadable = scan.unreadableCwds.has(raw.pid);
     const homeDir = scan.homeDir;
     // Only the home directory and what is inside it: /Users/uj-backup is not ~-backup
     const displayCwd = rawCwd
@@ -643,6 +704,7 @@ export class ProcessMonitor extends EventEmitter {
         category,
         detectedBy,
         cwd: rawCwd,
+        cwdUnreadable,
         displayCwd,
         belongsToWatchedRepo,
         host,
@@ -672,6 +734,7 @@ export class ProcessMonitor extends EventEmitter {
       name: raw.name,
       cmd: formatReadableCmd(raw.name, raw.cmd ?? raw.name, { isAgent: category === 'agent' }),
       cwd: displayCwd,
+      ...(cwdUnreadable ? { cwdUnreadable: true } : {}),
       category,
       cpu: activity.cpu,
       memory: activity.memory,
@@ -773,6 +836,9 @@ export class ProcessMonitor extends EventEmitter {
     // Never strayps, nor an agent it runs under: ending that ends the session strayps runs in
     // (maintainer decision, 29.11.2026; pause has refused it since 22.11.2026)
     if (pid === this.selfPid || this.lastSelfAncestors.has(pid)) return false;
+    // A helper of strayps' own scan has this PID now, so the listed process is gone. The age check
+    // refuses that too, but only where ps answers (safety review N8, maintainer decision 07.12.2026)
+    if (this.isScanHelper(pid)) return false;
     if (this.scanFailed) return false;
     const proc = this.tracked.get(pid);
     if (!proc) return false;

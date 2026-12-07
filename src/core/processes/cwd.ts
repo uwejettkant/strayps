@@ -1,12 +1,21 @@
 // Working directories of processes: where an agent works decides which repository it belongs to.
 
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
-import { promisify } from 'node:util';
-import { LSOF_BIN } from './system.js';
+import { LSOF_BIN, runHelper } from './system.js';
 
-const execFileAsync = promisify(execFile);
+/** How long `lsof` gets to read the working directories of one scan. */
+export const LSOF_TIMEOUT_MS = 1500;
+
+/**
+ * The working directories one scan read. A PID missing from `cwds` was read and has none to go by:
+ * it works in `/`, is gone, or is another user's. Unless `failed`: then the lookup gave no answer
+ * (`lsof` timed out, could not start, or still runs from an earlier scan), a PID missing from
+ * `cwds` was not read at all, and `cwds` holds what `lsof` printed before its timeout.
+ */
+export type CwdLookup =
+  | { cwds: Map<number, string>; failed: false }
+  | { cwds: Map<number, string>; failed: true; error: string };
 
 /**
  * Rejects `/` (says nothing about a repository), relative/empty strings, Linux kernel `(deleted)`
@@ -39,38 +48,45 @@ export function parseLsofCwdOutput(stdout: string): Map<number, string> {
   return cwdMap;
 }
 
-async function resolveCwdsViaLsof(pids: number[]): Promise<Map<number, string>> {
+/**
+ * `lsof` for the working directories of `pids`. It exits with 1 when one of them is gone or another
+ * user's, prints the others and nothing on stderr (measured on macOS, 07.12.2026): it ran to its end
+ * and read what there is. Only an `lsof` that did not end by itself gave no answer.
+ */
+export async function resolveCwdsViaLsof(
+  pids: number[],
+  lsofBin: string = LSOF_BIN,
+  timeoutMs: number = LSOF_TIMEOUT_MS,
+): Promise<CwdLookup> {
   try {
-    const { stdout } = await execFileAsync(
-      LSOF_BIN,
-      ['-a', '-d', 'cwd', '-p', pids.join(','), '-Fn'],
-      { timeout: 1500 },
-    );
-    return parseLsofCwdOutput(stdout);
+    const { stdout } = await runHelper(lsofBin, ['-a', '-d', 'cwd', '-p', pids.join(','), '-Fn'], { timeoutMs });
+    return { cwds: parseLsofCwdOutput(stdout), failed: false };
   } catch (err) {
-    // lsof exits non-zero when some PIDs vanished but still prints the rest
-    const partial = (err as { stdout?: unknown }).stdout;
-    if (typeof partial === 'string' && partial.length > 0) {
-      return parseLsofCwdOutput(partial);
-    }
-    // lsof missing, permission boundary, or timeout
+    const { stdout, code } = err as { stdout?: unknown; code?: unknown };
+    const cwds = typeof stdout === 'string' ? parseLsofCwdOutput(stdout) : new Map<number, string>();
+    // An exit code: it ran to its end
+    if (typeof code === 'number') return { cwds, failed: false };
+    // None: it timed out (what it printed by then is kept), could not start, or still runs from an
+    // earlier scan. Every directory "none" then put a dev server an agent had started in another
+    // repository back into its kill plan (safety review, maintainer decision 07.12.2026)
+    const message = err instanceof Error ? err.message : String(err);
+    return { cwds, failed: true, error: `lsof: ${message.split('\n')[0]}` };
   }
-  return new Map();
 }
 
 /**
  * Resolves the working directory (`cwd`) for a list of PIDs: `/proc/<pid>/cwd` on Linux,
- * `lsof` elsewhere. Unresolvable PIDs are simply missing from the result.
+ * `lsof` elsewhere. Unresolvable PIDs are simply missing from the result (see `CwdLookup`).
  */
 export async function resolveProcessCwds(
   pids: number[],
   readLink: (target: string) => string = fs.readlinkSync,
   platform: NodeJS.Platform = process.platform,
   hasProc?: () => boolean,
-  lsofFallback: (pids: number[]) => Promise<Map<number, string>> = resolveCwdsViaLsof,
-): Promise<Map<number, string>> {
+  lsofFallback: (pids: number[]) => Promise<CwdLookup> = resolveCwdsViaLsof,
+): Promise<CwdLookup> {
   const cwdMap = new Map<number, string>();
-  if (pids.length === 0) return cwdMap;
+  if (pids.length === 0) return { cwds: cwdMap, failed: false };
 
   if (platform === 'linux') {
     const procAvailable = hasProc ? hasProc() : readLink !== fs.readlinkSync || fs.existsSync('/proc/self');
@@ -87,7 +103,7 @@ export async function resolveProcessCwds(
       // cwdMap is empty (all PIDs in "/" or owned by another user) cannot read more, adds ~700 ms
       // on Docker hosts, and emits "/proc/<pid>/cwd (readlink: Permission denied)" on stdout
       // (Linux verification, 07.12.2026).
-      return cwdMap;
+      return { cwds: cwdMap, failed: false };
     }
   }
 

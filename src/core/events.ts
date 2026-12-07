@@ -2,6 +2,7 @@
 export type ActivityEventType =
   | 'monitor-started'
   | 'scan-error'
+  | 'cwd-error'
   | 'config-reload'
   | 'process-alert'
   | 'process-recovered'

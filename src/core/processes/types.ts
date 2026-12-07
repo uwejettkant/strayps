@@ -22,7 +22,7 @@ export type AgentDetection = 'name' | 'setting' | 'mcp-client';
 export interface RawProcessInfo {
   pid: number;
   ppid?: number;
-  /** Process group. Unknown when the fallback lister is used. */
+  /** Process group. Unknown with a `processLister` of its own that does not read it. */
   pgid?: number;
   name: string;
   cmd?: string;
@@ -30,7 +30,7 @@ export interface RawProcessInfo {
   memory?: number;
   rssKb?: number;
   etime?: string;
-  /** CPU time used since the process started. Unknown when the fallback lister is used. */
+  /** CPU time used since the process started. Unknown with a `processLister` of its own that does not read it. */
   cpuTimeSec?: number;
   cwd?: string;
 }
@@ -40,7 +40,14 @@ export interface MonitoredProcess {
   ppid?: number;
   name: string;
   cmd: string;
+  /** Its working directory as shown: the home directory as `~`. */
   cwd?: string;
+  /**
+   * Its working directory was not read: the lookup gave no answer (`lsof` timed out or still runs)
+   * and the process was not listed before, so no directory read earlier stands in. Not the same as
+   * having none (`cwd` is undefined either way): a kill plan leaves such a `child` out.
+   */
+  cwdUnreadable?: boolean;
   category: ProcessCategory;
   cpu: number;
   memory: number;
@@ -127,8 +134,9 @@ export interface PauseOutcome {
   belowEnding: number[];
   /**
    * Confirmed, or started by a confirmed agent while the question was open, and still there, but
-   * SIGSTOP failed (not permitted, or it exited just then): not held. A failed SIGSTOP left the
-   * process out of every list (audit P25, maintainer decision 30.11.2026).
+   * SIGSTOP failed (not permitted, or it exited just then), or was not sent because the PID is a
+   * helper program of strayps' own scan now: not held. A failed SIGSTOP left the process out of
+   * every list (audit P25, maintainer decision 30.11.2026).
    */
   notHeld: number[];
 }

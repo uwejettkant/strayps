@@ -2,12 +2,9 @@
 // signals a process. The monitor gets these functions as defaults; tests and the demo inject fakes
 // instead (AGENTS.md, section 2, rule 1).
 
-import { execFile, execFileSync } from 'node:child_process';
+import { type ChildProcess, type ExecFileSyncOptionsWithStringEncoding, execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import { promisify } from 'node:util';
 import type { RawProcessInfo } from './types.js';
-
-const execFileAsync = promisify(execFile);
 
 /**
  * Resolves a system utility by full path when available so a program of the same name in a
@@ -72,11 +69,7 @@ function linuxClockTicksPerSec(): number {
   if (cachedLinuxClkTck !== undefined) return cachedLinuxClkTck;
   try {
     const getconf = resolveSystemBin(['/usr/bin/getconf', '/bin/getconf'], 'getconf');
-    const raw = execFileSync(getconf, ['CLK_TCK'], {
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 500,
-    }).trim();
+    const raw = runHelperSync(getconf, ['CLK_TCK'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 500 }).trim();
     const parsed = Number(raw);
     cachedLinuxClkTck = Number.isInteger(parsed) && parsed > 0 ? parsed : 100;
   } catch {
@@ -263,11 +256,134 @@ function failureReason(err: unknown): string {
   return first.length > 80 ? `${first.slice(0, 79)}…` : first || 'failed';
 }
 
-async function readWithPs(): Promise<RawProcessInfo[]> {
-  const options = { maxBuffer: 16 * 1024 * 1024, env: psEnvironment() };
+/**
+ * How long one `ps` call of a scan may take before the table counts as not read. Reading the whole
+ * table takes well under a second, also with thousands of processes; a `ps` that takes longer is
+ * stuck (on Linux, reading the command line of a process stuck in the kernel).
+ */
+export const PS_TIMEOUT_MS = 5000;
+
+/** After the SIGTERM of a timeout: how long a helper program gets before SIGKILL. */
+export const HELPER_KILL_GRACE_MS = 1000;
+
+export interface HelperOptions {
+  /** After this long the helper gets SIGTERM, and the call rejects with "timed out". */
+  timeoutMs: number;
+  /** After that SIGTERM: SIGKILL, and the call rejects whether the helper has ended or not. */
+  killGraceMs?: number;
+  env?: NodeJS.ProcessEnv;
+  /** Bytes of output at most (default 1 MiB, as execFile has it). */
+  maxBuffer?: number;
+}
+
+/** A helper program strayps runs, from its start until Node has reaped it. */
+interface RunningHelper {
+  child: ChildProcess;
+  file: string;
+  /**
+   * Its call has given up on it while it had not ended yet: stuck in the kernel, where not even
+   * SIGKILL ends it, or not reaped yet right after SIGKILL. Its program is not started again
+   * before it has ended.
+   */
+  givenUp: boolean;
+}
+
+/**
+ * The helper programs strayps runs right now, by PID, from their start until Node has reaped them:
+ * until then no other process can have the PID.
+ */
+const runningHelpers = new Map<number, RunningHelper>();
+
+/**
+ * True while `pid` is a helper program strayps runs for a scan. A helper can get the PID of a
+ * process that ended since the last list; pause held it then, and the scan waited for it until
+ * resume or exit (safety review of H1, 06.12.2026).
+ */
+export function isScanHelper(pid: number): boolean {
+  return runningHelpers.has(pid);
+}
+
+/** The error of a call refused because an earlier one of the same program still runs. */
+const EARLIER_CALL_RUNS = 'still running from an earlier scan after its timeout; not started again until it ends';
+
+/**
+ * Runs a helper program of a scan (`ps`, `lsof`, `footprint`) and gives its output, known by its
+ * PID while it runs (`isScanHelper`). It never waits longer than `timeoutMs` and the grace period:
+ * at the timeout the helper gets SIGTERM, after the grace period SIGKILL, and the call rejects then
+ * also when the helper has not ended (stuck in the kernel) or a process it started keeps its output
+ * open. A `ps` without a timeout froze the scan silently, and the list it kept never counted as
+ * outdated (audit 5.10, 30.11.2026). While a helper the call gave up on still runs, the same program
+ * is not started again: the call rejects at once. On a failure the error carries what the helper
+ * printed (`stdout`, `stderr`), as the promise form of execFile does: lsof prints the PIDs it could
+ * read before it fails.
+ */
+export function runHelper(
+  file: string,
+  args: readonly string[],
+  options: HelperOptions,
+): Promise<{ stdout: string; stderr: string }> {
+  // execFile's own default; passed as undefined, it would lift the limit
+  const { timeoutMs, killGraceMs = HELPER_KILL_GRACE_MS, env, maxBuffer = 1024 * 1024 } = options;
+  // A helper stuck in the kernel ends on no signal. Started again for every scan and stuck again,
+  // they piled up until the user's process limit was reached (safety review, 07.12.2026)
+  for (const helper of runningHelpers.values()) {
+    if (helper.file === file && helper.givenUp) return Promise.reject(new Error(EARLIER_CALL_RUNS));
+  }
+  const timedOut = (): Error => new Error(`timed out after ${timeoutMs / 1000} s`);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let expired = false;
+    let pid: number | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    let grace: NodeJS.Timeout | undefined;
+    // The first answer settles the call. A helper not reaped by then (its entry is still there) is
+    // given up on: it stays known by its PID until it ends, and its program is not started again
+    const settle = (): boolean => {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(grace);
+      const entry = pid === undefined ? undefined : runningHelpers.get(pid);
+      if (entry && entry.child === child) entry.givenUp = true;
+      return true;
+    };
+    const child = execFile(file, [...args], { encoding: 'utf8', env, maxBuffer }, (err, stdout, stderr) => {
+      if (!settle()) return;
+      if (err) reject(Object.assign(expired ? timedOut() : err, { stdout, stderr }));
+      else resolve({ stdout, stderr });
+    });
+    // Known from here on, before anything else can run; forgotten once Node has reaped it ('exit')
+    pid = child.pid;
+    if (pid !== undefined) {
+      const own = pid;
+      runningHelpers.set(own, { child, file, givenUp: false });
+      child.once('exit', () => {
+        // Only its own entry: between the reaping and this event other callbacks can run, and a
+        // helper started in them can have the PID already (safety review, 07.12.2026)
+        if (runningHelpers.get(own)?.child === child) runningHelpers.delete(own);
+      });
+    }
+    // `kill` goes to the handle of this child, and does nothing once Node has reaped it: never to a
+    // process that got its PID since
+    timer = setTimeout(() => {
+      expired = true;
+      child.kill('SIGTERM');
+      // a SIGTERM that failed (EPERM) has settled the call already
+      if (settled) return;
+      grace = setTimeout(() => {
+        // a stopped helper acts on SIGTERM only once it runs again
+        child.kill('SIGKILL');
+        if (settle()) reject(timedOut());
+      }, killGraceMs);
+    }, timeoutMs);
+  });
+}
+
+async function readWithPs(psBin: string, timeoutMs: number): Promise<RawProcessInfo[]> {
+  const options = { timeoutMs, maxBuffer: 16 * 1024 * 1024, env: psEnvironment() };
   const [main, comm] = await Promise.all([
-    execFileAsync(PS_BIN, [...PS_MAIN_ARGS], options),
-    execFileAsync(PS_BIN, [...PS_COMM_ARGS], options),
+    runHelper(psBin, PS_MAIN_ARGS, options),
+    runHelper(psBin, PS_COMM_ARGS, options),
   ]);
   const rows = parsePsOutput(main.stdout, comm.stdout);
   if (process.platform === 'linux') {
@@ -276,31 +392,20 @@ async function readWithPs(): Promise<RawProcessInfo[]> {
   return rows;
 }
 
-async function readWithPsList(): Promise<RawProcessInfo[]> {
-  const psListMod = await import('ps-list');
-  const psList = psListMod.default;
-  const list = await psList();
-  return list.map((proc) => ({
-    pid: proc.pid,
-    ppid: proc.ppid,
-    name: proc.name,
-    cmd: proc.cmd ?? proc.name,
-    cpu: typeof proc.cpu === 'number' ? proc.cpu : 0,
-    memory: typeof proc.memory === 'number' ? proc.memory : 0,
-  }));
+/**
+ * The ways to read the process table: `ps` alone, at its fixed path where it has one (`PS_BIN`),
+ * with a timeout. ps-list, once the fallback where `ps` had no fixed path, ran its own `ps` from
+ * PATH, where under npx and npm scripts a repository's `node_modules/.bin` comes first, and that
+ * `ps` could not be ended at the timeout (review, 20.11.2026; safety review, maintainer decision
+ * 07.12.2026). A list still, so `readProcessTable` is tested with more than one way.
+ */
+export function processTableSources(psBin: string = PS_BIN, timeoutMs: number = PS_TIMEOUT_MS): ProcessTableSource[] {
+  return [{ name: 'ps', read: () => readWithPs(psBin, timeoutMs) }];
 }
 
-/**
- * Default OS process lister using POSIX `ps` (with RSS in KB and elapsed uptime) and `ps-list` fallback.
- */
+/** Default OS process lister: POSIX `ps` (with RSS in KB and elapsed uptime). */
 export function defaultProcessLister(): Promise<RawProcessInfo[]> {
-  return readProcessTable(
-    [
-      { name: 'ps', read: readWithPs },
-      { name: 'ps-list', read: readWithPsList },
-    ],
-    process.pid,
-  );
+  return readProcessTable(processTableSources(), process.pid);
 }
 
 /**
@@ -309,19 +414,34 @@ export function defaultProcessLister(): Promise<RawProcessInfo[]> {
  */
 export function defaultProcessTree(): RawProcessInfo[] | undefined {
   try {
-    const options = {
-      encoding: 'utf-8' as const,
+    const options: SyncHelperOptions = {
       maxBuffer: 16 * 1024 * 1024,
       env: psEnvironment(),
-      stdio: ['ignore', 'pipe', 'ignore'] as Array<'ignore' | 'pipe'>,
+      stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1000,
     };
-    const main = execFileSync(PS_BIN, [...PS_MAIN_ARGS], options);
-    const comm = execFileSync(PS_BIN, [...PS_COMM_ARGS], options);
+    const main = runHelperSync(PS_BIN, PS_MAIN_ARGS, options);
+    const comm = runHelperSync(PS_BIN, PS_COMM_ARGS, options);
     return parsePsOutput(main, comm);
   } catch {
     return undefined;
   }
+}
+
+/** Options of `runHelperSync`: those of execFileSync, with a timeout that is never left out. */
+export type SyncHelperOptions = Omit<ExecFileSyncOptionsWithStringEncoding, 'encoding' | 'killSignal' | 'timeout'> & {
+  timeout: number;
+};
+
+/**
+ * Runs a helper program synchronously: `ps` for ages, for pause's looks and for the foreground
+ * check, `getconf` on Linux. At its timeout it gets SIGKILL, not execFileSync's SIGTERM, after which
+ * execFileSync waits for the child without end: a `ps` that ignored SIGTERM stopped the event loop,
+ * and with it the handlers that continue held processes on SIGINT and SIGTERM (safety review,
+ * maintainer decision 07.12.2026). A process stuck in the kernel outlives SIGKILL too.
+ */
+export function runHelperSync(file: string, args: readonly string[], options: SyncHelperOptions): string {
+  return execFileSync(file, [...args], { ...options, encoding: 'utf-8', killSignal: 'SIGKILL' });
 }
 
 export function defaultProcessKiller(pid: number, signal: NodeJS.Signals = 'SIGTERM'): boolean {
@@ -352,8 +472,7 @@ export function psFoundNothing(err: unknown): boolean {
 export function defaultProcessAge(pid: number): number | 'gone' {
   let etime: string;
   try {
-    etime = execFileSync(PS_BIN, ['-o', 'etime=', '-p', String(pid)], {
-      encoding: 'utf-8',
+    etime = runHelperSync(PS_BIN, ['-o', 'etime=', '-p', String(pid)], {
       // stderr is how a failure inside ps differs from "no such process"
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 1000,
@@ -373,8 +492,7 @@ export function defaultProcessAges(pids: number[]): Map<number, number> {
   if (pids.length === 0) return ages;
   let out: string;
   try {
-    out = execFileSync(PS_BIN, ['-o', 'pid=,etime=', '-p', pids.join(',')], {
-      encoding: 'utf-8',
+    out = runHelperSync(PS_BIN, ['-o', 'pid=,etime=', '-p', pids.join(',')], {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1000,
       env: { ...process.env, LC_NUMERIC: 'C' },

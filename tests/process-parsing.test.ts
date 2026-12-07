@@ -1,20 +1,26 @@
-import { describe, expect, it } from 'vitest';
-import { parseLsofCwdOutput, resolveProcessCwds } from '../src/core/processes/cwd.js';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { parseLsofCwdOutput, resolveCwdsViaLsof, resolveProcessCwds } from '../src/core/processes/cwd.js';
 import { parseFootprintJson } from '../src/core/processes/memory.js';
 import { programIdentity, programNames } from '../src/core/processes/program-names.js';
 import {
   formatElapsedTime,
+  isScanHelper,
   parseCpuTime,
   parseElapsedTime,
   parseProcStatCpuTime,
   parsePsOutput,
+  processTableSources,
   PS_COMM_ARGS,
   PS_MAIN_ARGS,
   psFoundNothing,
   readProcessTable,
   resolveSystemBin,
+  runHelper,
+  runHelperSync,
 } from '../src/core/processes/system.js';
 import type { RawProcessInfo } from '../src/core/processes/types.js';
+import { goneWithin, makeFakePs } from './helpers/fake-ps.js';
 
 describe('footprint output', () => {
   it('takes phys_footprint per requested PID from the JSON, whatever the processes are called', () => {
@@ -207,7 +213,7 @@ describe('working directory resolution', () => {
 
   it('reads /proc/<pid>/cwd on Linux without spawning lsof, even when every PID is unreadable, in "/" or deleted', async () => {
     const asked: string[] = [];
-    const map = await resolveProcessCwds(
+    const lookup = await resolveProcessCwds(
       [100, 200, 300, 400],
       (target) => {
         asked.push(target);
@@ -219,7 +225,7 @@ describe('working directory resolution', () => {
       'linux',
     );
     expect(asked).toEqual(['/proc/100/cwd', '/proc/200/cwd', '/proc/300/cwd', '/proc/400/cwd']);
-    expect(Array.from(map.entries())).toEqual([[100, '/work/repo']]);
+    expect(lookup).toEqual({ cwds: new Map([[100, '/work/repo']]), failed: false });
 
     // When all PIDs resolve to "/" or throw EACCES (cwdMap.size === 0), Linux must NOT fall back
     // to lsof (which takes ~700 ms on Docker hosts and prints Permission denied on stdout).
@@ -237,11 +243,59 @@ describe('working directory resolution', () => {
       () => true,
       lsofFallback,
     );
-    expect(empty.size).toBe(0);
+    // /proc always answers: a link it cannot read belongs to a process that is gone or another
+    // user's, never to a lookup that gave no answer
+    expect(empty).toEqual({ cwds: new Map(), failed: false });
   });
 
   it('returns an empty map for an empty PID list', async () => {
-    expect((await resolveProcessCwds([])).size).toBe(0);
+    expect(await resolveProcessCwds([])).toEqual({ cwds: new Map(), failed: false });
+  });
+
+  it('takes lsof that exits with 1 because a PID is gone or another user\'s as an answer: it read what there is', async () => {
+    // Measured on macOS (07.12.2026): exit code 1 and nothing on stderr, whether it printed the
+    // other PIDs or nothing at all
+    const lsof = makeFakePs();
+    lsof.setTable('p100\nfcwd\nn/work/repo\n', '');
+    lsof.setMode('answers-exit-1');
+    expect(await resolveCwdsViaLsof([100, 999_999], lsof.bin)).toEqual({
+      cwds: new Map([[100, '/work/repo']]),
+      failed: false,
+    });
+    lsof.setTable('', '');
+    expect(await resolveCwdsViaLsof([999_999], lsof.bin)).toEqual({ cwds: new Map(), failed: false });
+  });
+
+  it('counts lsof that times out or cannot start as a lookup without an answer, keeping what it printed by then', async () => {
+    // Without the difference, every directory of a scan was "none" while lsof hung, and a dev server
+    // an agent had started in another repository was in its kill plan again (safety review, 07.12.2026)
+    const lsof = makeFakePs();
+    lsof.setTable('p100\nfcwd\nn/work/repo\n', '');
+    lsof.setMode('answers-then-hangs');
+    expect(await resolveCwdsViaLsof([100, 200], lsof.bin, 300)).toEqual({
+      cwds: new Map([[100, '/work/repo']]),
+      failed: true,
+      error: 'lsof: timed out after 0.3 s',
+    });
+    for (const pid of lsof.pids()) expect(await goneWithin(pid, 2000)).toBe(true);
+
+    const missing = await resolveCwdsViaLsof([100], path.join(path.dirname(lsof.bin), 'no-such-lsof'));
+    expect(missing).toMatchObject({ cwds: new Map(), failed: true });
+    expect(missing.failed && missing.error).toMatch(/^lsof: spawn .*no-such-lsof ENOENT$/);
+  });
+
+  it('counts lsof not started again, while one an earlier scan gave up on still runs, as a lookup without an answer', async () => {
+    const lsof = makeFakePs();
+    lsof.setMode('ignores-sigterm');
+    // given up (SIGKILL after the grace period) but not reaped yet: the next call is refused
+    const refused = await runHelper(lsof.bin, [], { timeoutMs: 300 }).catch(() => resolveCwdsViaLsof([100], lsof.bin));
+    expect(refused).toEqual({
+      cwds: new Map(),
+      failed: true,
+      error: 'lsof: still running from an earlier scan after its timeout; not started again until it ends',
+    });
+    const [stuck] = lsof.pids();
+    await vi.waitFor(() => expect(isScanHelper(stuck)).toBe(false), { timeout: 3000, interval: 50 });
   });
 });
 
@@ -260,27 +314,166 @@ describe('reading the process table', () => {
     Object.assign(new Error('Command failed: /bin/ps -A -ww -o pid,args\nps: fork: Resource temporarily unavailable'), { code });
 
   it('takes the table of the second source when the first cannot be read', async () => {
-    const rows = await readProcessTable([source('ps', failed('EAGAIN')), source('ps-list', table(1, SELF))], SELF);
+    const rows = await readProcessTable([source('ps', failed('EAGAIN')), source('other', table(1, SELF))], SELF);
     expect(rows.map((r) => r.pid)).toEqual([1, SELF]);
   });
 
   it('rejects with the reason of each source when neither can be read, never with an empty table', async () => {
     // An empty table was taken for an empty machine: every hold was forgotten, and resume and the
     // exit had nothing left to continue (audit 2.A, 30.11.2026)
-    const read = readProcessTable([source('ps', failed('EAGAIN')), source('ps-list', failed(1))], SELF);
-    await expect(read).rejects.toThrow('process table could not be read (ps: EAGAIN; ps-list: exit code 1)');
+    const read = readProcessTable([source('ps', failed('EAGAIN')), source('other', failed(1))], SELF);
+    await expect(read).rejects.toThrow('process table could not be read (ps: EAGAIN; other: exit code 1)');
     await expect(read).rejects.not.toThrow('/bin/ps');
   });
 
   it('counts a table without strayps itself as not read, and falls back', async () => {
-    const rows = await readProcessTable([source('ps', table(1, 2)), source('ps-list', table(1, SELF))], SELF);
+    const rows = await readProcessTable([source('ps', table(1, 2)), source('other', table(1, SELF))], SELF);
     expect(rows.map((r) => r.pid)).toEqual([1, SELF]);
   });
 
   it('rejects when no source lists strayps itself', async () => {
-    await expect(readProcessTable([source('ps', []), source('ps-list', table(1))], SELF)).rejects.toThrow(
-      'process table could not be read (ps: strayps itself is not in it; ps-list: strayps itself is not in it)',
+    await expect(readProcessTable([source('ps', []), source('other', table(1))], SELF)).rejects.toThrow(
+      'process table could not be read (ps: strayps itself is not in it; other: strayps itself is not in it)',
     );
+  });
+});
+
+describe('the helper programs of a scan', () => {
+  const SELF = 4242;
+  const MAIN = [
+    '  PID  PPID  PGID    RSS %CPU %MEM ELAPSED      TIME ARGS',
+    ` ${SELF}     1  ${SELF}  50000  0.0  0.1   00:10   0:00.50 node strayps`,
+    '',
+  ].join('\n');
+  const COMM = ['  PID COMM', ` ${SELF} node`, ''].join('\n');
+
+  it('reads the table with ps at its path, and gives up on a ps that hangs: the table counts as not read', async () => {
+    // Without a timeout, a hanging ps froze the scan silently, and the list it kept never counted
+    // as outdated (audit 5.10, 30.11.2026)
+    const ps = makeFakePs();
+    ps.setTable(MAIN, COMM);
+    const lcAllBefore = process.env.LC_ALL;
+    process.env.LC_ALL = 'de_DE.UTF-8';
+    try {
+      expect((await readProcessTable(processTableSources(ps.bin, 5000), SELF)).map((row) => row.pid)).toEqual([SELF]);
+    } finally {
+      if (lcAllBefore === undefined) delete process.env.LC_ALL;
+      else process.env.LC_ALL = lcAllBefore;
+    }
+    // numbers as "0.0", not "0,0" (de_DE dropped those lines); the character set stays the user's
+    expect(ps.lastLocale()).toBe('C|unset|de_DE.UTF-8');
+
+    ps.setMode('hangs');
+    const started = performance.now();
+    await expect(readProcessTable(processTableSources(ps.bin, 500), SELF)).rejects.toThrow(
+      'process table could not be read (ps: timed out after 0.5 s)',
+    );
+    expect(performance.now() - started).toBeLessThan(2500);
+    // both calls, for the table and for the program names
+    expect(ps.pids()).toHaveLength(2);
+    for (const pid of ps.pids()) expect(await goneWithin(pid, 2000)).toBe(true);
+  });
+
+  it('ends a synchronous helper with SIGKILL at its timeout: one that ignores SIGTERM cannot stop strayps', async () => {
+    // execFileSync sends SIGTERM at its timeout and then waits for the child without end: a ps that
+    // ignored it stopped the event loop, and with it the handlers that continue held processes on
+    // SIGINT and SIGTERM (safety review, maintainer decision 07.12.2026)
+    const ps = makeFakePs();
+    ps.setMode('ignores-sigterm');
+    const started = performance.now();
+    expect(() => runHelperSync(ps.bin, [], { timeout: 500, stdio: ['ignore', 'pipe', 'ignore'] })).toThrow();
+    expect(performance.now() - started).toBeLessThan(2500);
+    for (const pid of ps.pids()) expect(await goneWithin(pid, 500)).toBe(true);
+  });
+
+  it('ends a helper that ignores SIGTERM with SIGKILL after the grace period', async () => {
+    // A stopped process acts on SIGTERM only once it runs again
+    const ps = makeFakePs();
+    ps.setMode('ignores-sigterm');
+    const started = performance.now();
+    await expect(runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 500, killGraceMs: 200 })).rejects.toThrow(
+      'timed out after 0.5 s',
+    );
+    expect(performance.now() - started).toBeLessThan(2500);
+    expect(ps.pids()).toHaveLength(1);
+    expect(await goneWithin(ps.pids()[0], 2000)).toBe(true);
+  });
+
+  it('stops waiting after the grace period, also while a process the helper started keeps its output open', async () => {
+    const ps = makeFakePs();
+    ps.setMode('leaves-pipe-open');
+    const started = performance.now();
+    await expect(runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 500, killGraceMs: 200 })).rejects.toThrow(
+      'timed out after 0.5 s',
+    );
+    // the process it started keeps the output open for 3 s
+    expect(performance.now() - started).toBeLessThan(2500);
+    expect(ps.pids()).toHaveLength(1);
+  });
+
+  it('starts no helper again while one it gave up on still runs: helpers stuck for good never pile up', async () => {
+    // A helper stuck in the kernel ends on no signal. Started again for every scan and stuck again,
+    // they piled up until the user's process limit was reached (safety review, 07.12.2026). Here the
+    // helper is given up on right as it gets SIGKILL, and asked for again before it has ended
+    const ps = makeFakePs();
+    const other = makeFakePs();
+    ps.setMode('ignores-sigterm');
+    let stuck = 0;
+    let otherProgram: Promise<unknown> = Promise.resolve();
+    const first = runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 500, killGraceMs: 200 });
+    const again = first.catch(() => {
+      [stuck] = ps.pids();
+      ps.setMode('answers');
+      // another program is not held back by it
+      otherProgram = runHelper(other.bin, PS_MAIN_ARGS, { timeoutMs: 2000 });
+      return runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 2000 });
+    });
+    await expect(first).rejects.toThrow('timed out after 0.5 s');
+    await expect(again).rejects.toThrow(
+      'still running from an earlier scan after its timeout; not started again until it ends',
+    );
+    await expect(otherProgram).resolves.toEqual({ stdout: '', stderr: '' });
+    expect(stuck).toBeGreaterThan(0);
+    expect(ps.pids()).toEqual([]);
+
+    // once it has ended, the program runs again
+    await vi.waitFor(() => expect(isScanHelper(stuck)).toBe(false));
+    await expect(runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 2000 })).resolves.toEqual({ stdout: '', stderr: '' });
+    expect(ps.pids()).toHaveLength(1);
+  });
+
+  it('knows the PID of each helper while it runs, and forgets it once the helper has ended', async () => {
+    // pause never holds one (safety review of H1, 06.12.2026); once it has ended, its PID can name
+    // any other process
+    const ps = makeFakePs();
+    ps.setMode('hangs');
+    const running = runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 1000, killGraceMs: 200 });
+    await vi.waitFor(() => expect(ps.pids()).toHaveLength(1));
+    const [pid] = ps.pids();
+    expect(isScanHelper(pid)).toBe(true);
+    expect(isScanHelper(process.pid)).toBe(false);
+
+    await expect(running).rejects.toThrow('timed out after 1 s');
+    await vi.waitFor(() => expect(isScanHelper(pid)).toBe(false));
+  });
+
+  it('keeps the limit of 1 MiB of output that execFile has, unless the caller sets another', async () => {
+    const ps = makeFakePs();
+    ps.setMode('floods');
+    await expect(runHelper(ps.bin, [], { timeoutMs: 5000 })).rejects.toMatchObject({
+      code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+    });
+    const { stdout } = await runHelper(ps.bin, [], { timeoutMs: 5000, maxBuffer: 2 * 1024 * 1024 });
+    expect(stdout).toHaveLength(1_100_000);
+  });
+
+  it('reads the process table with ps alone, wherever ps is: there is no other way that runs a ps from PATH', () => {
+    // ps-list, the fallback where ps had no fixed path, ran its own ps from PATH, where under npx and
+    // npm scripts a repository's node_modules/.bin comes first, and that ps could not be ended at the
+    // timeout (review, 20.11.2026; safety review, maintainer decision 07.12.2026)
+    for (const bin of ['/bin/ps', '/usr/bin/ps', 'ps']) {
+      expect(processTableSources(bin).map((source) => source.name)).toEqual(['ps']);
+    }
   });
 });
 

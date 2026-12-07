@@ -44,6 +44,8 @@ export interface PauseControllerDeps {
   getLastScan: () => { at: number; tree: ProcessTree };
   getLastSelfAncestors: () => ReadonlySet<number>;
   getAgentNames: () => ReadonlySet<string>;
+  /** True while the PID is a helper program strayps runs for a scan (ps, lsof, footprint). */
+  isScanHelper: (pid: number) => boolean;
   isTerminating: (pid: number) => boolean;
   endingAbove: (tree: ProcessTree, pid: number, agent: number | undefined) => boolean;
   onHeldPidContinued: (event: { pid: number; name: string }) => void;
@@ -255,8 +257,9 @@ export class PauseController {
 
   /**
    * SIGSTOP for one process, remembered with its age at `at` (monotonic clock) to tell a reused PID
-   * later. Never strayps, the processes that started it, or a process inside its SIGTERM grace period:
-   * every SIGSTOP goes through here, so these refusals hold whatever offered the process.
+   * later. Never strayps, the processes that started it, a helper program it runs for a scan, or a
+   * process inside its SIGTERM grace period: every SIGSTOP goes through here, so these refusals hold
+   * whatever offered the process.
    * `ageChecked`: `ps` read the PID's age right before, and it fit `elapsedSec`.
    */
   public hold(pid: number, elapsedSec: number | undefined, at: number, ageChecked: boolean): boolean {
@@ -265,6 +268,10 @@ export class PauseController {
     if (pid === this.deps.selfPid || this.deps.getLastSelfAncestors().has(pid) || this.deps.isTerminating(pid)) {
       return false;
     }
+    // A helper of a scan (ps, lsof, footprint) can have a PID the last list showed for a process
+    // that has ended since: without an age from ps, nothing else tells them apart. Held, it never
+    // answers, and the scan waits for it until resume or exit (safety review of H1, 06.12.2026)
+    if (this.deps.isScanHelper(pid)) return false;
     if (!this.deps.processKiller(pid, 'SIGSTOP')) return false;
     this.paused.add(pid);
     this.holdCount += 1;

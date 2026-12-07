@@ -121,6 +121,32 @@ describe('ProcessMonitor termination', () => {
     );
   });
 
+  it("refuses to end a PID a helper of strayps' own scan has now, before any signal", async () => {
+    // Defense in depth before each signal: the age check catches a reused PID only where ps answers
+    // (safety review N8, maintainer decision 07.12.2026)
+    const helpers = new Set<number>();
+    const { monitor, kills } = setup([agent(100, REPO)], { isScanHelper: (pid) => helpers.has(pid) });
+    await monitor.scan(1_000);
+    helpers.add(100);
+    expect(monitor.killProcess(100)).toBe(false);
+    expect(kills).toEqual([]);
+    helpers.delete(100);
+    expect(monitor.killProcess(100)).toBe(true);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+  });
+
+  it("sends no SIGKILL when the PID belongs to a helper of strayps' own scan by the end of the grace period", async () => {
+    vi.useFakeTimers();
+    const helpers = new Set<number>();
+    const { monitor, kills } = setup([agent(100, REPO)], { isScanHelper: (pid) => helpers.has(pid) });
+    await monitor.scan(1_000);
+    monitor.killProcess(100);
+    // it ended on SIGTERM, and its PID went to a ps strayps runs now
+    helpers.add(100);
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGTERM' }]);
+  });
+
   it('sends no SIGKILL when the PID belongs to a new process by the end of the grace period', async () => {
     // The process exited on SIGTERM and the system gave its PID to another one within 3 s
     vi.useFakeTimers();

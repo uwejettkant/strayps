@@ -1,8 +1,10 @@
 import os from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProcessMonitor } from '../src/core/process-monitor.js';
+import { processTableSources, readProcessTable } from '../src/core/processes/system.js';
 import { MonitorSession, type StatusSnapshot } from '../src/core/session.js';
 import { parseCommand, runCommand } from '../src/ui/commands.js';
+import { makeFakePs } from './helpers/fake-ps.js';
 import { cleanupTmpDirs, commitAll, createHarness, exists, initGitRepo, read, writeFiles } from './helpers/harness.js';
 
 afterEach(() => {
@@ -209,6 +211,39 @@ describe('MonitorSession', () => {
     expect(h.session.getKillPlan(600)!.alsoEnds.map((p) => p.pid).sort()).toEqual([601, 604, 605, 606]);
     expect(h.session.getKillPlan(700)!.alsoEnds.map((p) => p.pid).sort()).toEqual([702, 703]);
     expect(h.session.getKillPlan(800)!.alsoEnds.map((p) => p.pid)).toEqual([802]);
+  });
+
+  it('keeps a program out of the plan whose directory lsof could not read, and what runs below it', async () => {
+    // While lsof gave no answer every directory was "none", and "none" goes with the agent: a dev
+    // server it had started in another repository was in its plan again (safety review, maintainer
+    // decision 07.12.2026)
+    const h = createHarness({
+      procs: [
+        { pid: 400, name: 'claude', cmd: 'claude', etime: '03-00:00:00' },
+        { pid: 401, ppid: 400, name: 'node', cmd: 'node node_modules/.bin/vite', etime: '02:00:00' },
+        // read, with no directory to go by: it goes with the agent, as before
+        { pid: 402, ppid: 400, name: 'Chromium', cmd: 'Chromium --headless', etime: '02:00:00' },
+      ],
+    });
+    h.lsofCwds.set(400, OTHER);
+    h.lsofCwds.set(401, `${OTHER}/web`);
+    await h.monitor.scan();
+    h.setLsofAnswers(false);
+    h.procs.push(
+      { pid: 410, ppid: 400, name: 'node', cmd: 'node node_modules/.bin/next dev', etime: '00:30' },
+      { pid: 411, ppid: 410, name: 'node', cmd: 'node worker.js', etime: '00:30' },
+      // an MCP server goes with its agent wherever it runs
+      { pid: 412, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-fetch', etime: '00:30' },
+    );
+    await h.monitor.scan();
+    expect(h.session.getKillPlan(400)!.alsoEnds.map((p) => p.pid).sort()).toEqual([401, 402, 412]);
+
+    // read again: the directories decide, as before
+    h.setLsofAnswers(true);
+    h.lsofCwds.set(410, `${OTHER}/app`);
+    h.lsofCwds.set(411, `${OTHER}/app`);
+    await h.monitor.scan();
+    expect(h.session.getKillPlan(400)!.alsoEnds.map((p) => p.pid).sort()).toEqual([401, 402, 410, 411, 412]);
   });
 
   it("ends an agent's MCP server with it also when the agent runs below a process that works elsewhere", async () => {
@@ -441,6 +476,72 @@ describe('MonitorSession', () => {
     await h.monitor.scan();
     expect(h.session.getKillPlan(300)?.listOutdated).toBe(false);
     expect(h.session.killProcess(301)).toEqual({ ok: true, pid: 301 });
+  });
+
+  it("never ends a helper program of strayps' own scan, even under a PID the list shows", async () => {
+    // The listed agent ended and its PID went to a ps strayps runs now: where ps gave no age to tell,
+    // kill sent that ps SIGTERM (safety review N8, maintainer decision 07.12.2026)
+    const h = createHarness({
+      procs: [{ pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' }],
+    });
+    await h.monitor.scan();
+    h.scanHelpers.add(300);
+    expect(h.session.killProcess(300)).toEqual({
+      ok: false,
+      pid: 300,
+      error: 'Nothing was sent: the process is gone, its PID belongs to another process now, or the signal was not permitted',
+    });
+    expect(h.kills).toEqual([]);
+    h.scanHelpers.delete(300);
+    expect(h.session.killProcess(300)).toEqual({ ok: true, pid: 300 });
+  });
+
+  it('counts a ps that hangs as a table not read: the list stays, and nothing is ended until a scan succeeds', async () => {
+    // Without a timeout, a hanging ps kept the scan from ever ending, and kill went on from a list
+    // that did not count as outdated (audit 5.10, 30.11.2026)
+    const h = createHarness();
+    const ps = makeFakePs();
+    ps.setTable(
+      [
+        '  PID  PPID  PGID    RSS %CPU %MEM ELAPSED      TIME ARGS',
+        '  300     1   300 150000  0.0  0.1 01:00:00   0:01.00 claude',
+        '  301   300   300  30000  0.0  0.1 01:00:00   0:00.10 node /x/node_modules/.bin/mcp-server-git',
+        '999999     1 999999 50000  0.0  0.1   00:10   0:00.50 node strayps',
+        '',
+      ].join('\n'),
+      ['  PID COMM', '  300 claude', '  301 node', '999999 node', ''].join('\n'),
+    );
+    const kills: Array<{ pid: number; signal: NodeJS.Signals | undefined }> = [];
+    let timeoutMs = 5000;
+    const monitor = new ProcessMonitor({
+      rootDir: h.dir,
+      selfPid: 999_999,
+      processLister: () => readProcessTable(processTableSources(ps.bin, timeoutMs), 999_999),
+      processKiller: (pid, signal) => {
+        kills.push({ pid, signal });
+        return true;
+      },
+    });
+    const session = new MonitorSession({ rootDir: h.dir, configManager: h.configManager, processMonitor: monitor });
+    await monitor.scan();
+    expect(session.getKillPlan(300)?.listOutdated).toBe(false);
+
+    ps.setMode('hangs');
+    timeoutMs = 500;
+    await monitor.scan();
+    expect(session.getSnapshot().events[0].message).toBe(
+      'Process scan failed: process table could not be read (ps: timed out after 0.5 s)',
+    );
+    expect(session.getSnapshot().processes.map((p) => p.pid).sort()).toEqual([300, 301]);
+    expect(session.getKillPlan(300)?.listOutdated).toBe(true);
+    const error = 'The process table cannot be read now: nothing is ended until a scan succeeds.';
+    expect(session.killProcess(301)).toEqual({ ok: false, pid: 301, error });
+    expect(kills).toEqual([]);
+
+    ps.setMode('answers');
+    timeoutMs = 5000;
+    await monitor.scan();
+    expect(session.getKillPlan(300)?.listOutdated).toBe(false);
   });
 
   it('says why nothing was sent when ps cannot check the PID at the moment of the kill', async () => {
@@ -825,6 +926,62 @@ describe('MonitorSession', () => {
     h.session.resume();
   });
 
+  it('pause never holds a helper program of a scan (ps, lsof, footprint) under a PID the question showed', async () => {
+    // A helper can get the PID of a process that has ended since the last list. Without an age
+    // from ps, pause stopped it, and the scan waited for it until resume or exit (safety review of
+    // H1, 06.12.2026)
+    const h = createHarness({
+      procs: [
+        { pid: 100, name: 'claude', cmd: 'claude', cpu: 5, etime: '10:00' },
+        { pid: 101, ppid: 100, name: 'node', cmd: 'node some-mcp-server', cwd: '/', etime: '10:00' },
+      ],
+    });
+    h.procs[0].cwd = h.dir;
+    await h.monitor.scan();
+    const asked = h.session.getPauseTargets();
+    expect(asked.map((t) => t.pid).sort()).toEqual([100, 101]);
+    // 101 has ended, and the ps of the scan running now got its PID
+    h.procs[1] = { pid: 101, ppid: 999_999, name: '/bin/ps', cmd: '/bin/ps -A -ww -o pid,comm', etime: '00:00' };
+    h.scanHelpers.add(101);
+
+    expect(h.session.pause(asked)).toEqual({
+      pids: [100],
+      gone: [],
+      notAsked: [],
+      alsoHeld: [],
+      belowEnding: [],
+      notHeld: [101],
+    });
+    expect(h.kills).toEqual([{ pid: 100, signal: 'SIGSTOP' }]);
+    h.session.resume();
+  });
+
+  it('pause never holds a helper program of a scan that it finds below a held agent in the last scan', async () => {
+    const h = createHarness({ procs: [{ pid: 100, name: 'claude', cmd: 'claude', cpu: 5, etime: '10:00' }] });
+    h.procs[0].cwd = h.dir;
+    await h.monitor.scan();
+    const asked = h.session.getPauseTargets();
+    // while the person reads the question, the agent starts a tool call, and the next scan sees it
+    h.procs.push({ pid: 105, ppid: 100, name: 'sh', cmd: 'sh -c npm test', etime: '00:01' });
+    await h.monitor.scan();
+    // the call ends, a helper of the scan running now gets its PID, and pause cannot read the table
+    // again: it goes by the last scan, where 105 is still the tool call
+    h.procs[1] = { pid: 105, ppid: 999_999, name: '/usr/sbin/lsof', cmd: '/usr/sbin/lsof -a -d cwd -p 100 -Fn', etime: '00:00' };
+    h.scanHelpers.add(105);
+    h.setTreeReadable(false);
+
+    expect(h.session.pause(asked)).toEqual({
+      pids: [100],
+      gone: [],
+      notAsked: [],
+      alsoHeld: [],
+      belowEnding: [],
+      notHeld: [105],
+    });
+    expect(h.kills).toEqual([{ pid: 100, signal: 'SIGSTOP' }]);
+    h.session.resume();
+  });
+
   it('pause names a PID that names another process now as gone, also when that process refuses to be held', async () => {
     // it was in both lists, "had exited or is another process now" and "could not be held"
     // (safety review, 30.11.2026)
@@ -966,6 +1123,28 @@ describe('MonitorSession', () => {
     fail = true;
     await failing.scan();
     expect(errors()).toHaveLength(2);
+  });
+
+  it('warns once while lsof gives no answer, and again after it has answered in between', async () => {
+    const h = createHarness({ procs: [{ pid: 400, name: 'claude', cmd: 'claude', etime: '03-00:00:00' }] });
+    h.lsofCwds.set(400, OTHER);
+    await h.monitor.scan();
+    h.setLsofAnswers(false);
+    await h.monitor.scan();
+    await h.monitor.scan();
+    const warnings = () => h.session.getSnapshot().events.filter((e) => e.type === 'cwd-error');
+    expect(warnings()).toHaveLength(1);
+    expect(warnings()[0]).toMatchObject({
+      severity: 'warn',
+      message:
+        'Working directories could not be read (lsof: timed out after 1.5 s): processes listed before keep the one read last; a program an agent started since then, other than an MCP server, is not ended with that agent',
+    });
+
+    h.setLsofAnswers(true);
+    await h.monitor.scan();
+    h.setLsofAnswers(false);
+    await h.monitor.scan();
+    expect(warnings()).toHaveLength(2);
   });
 
   it('stops listening after dispose', () => {

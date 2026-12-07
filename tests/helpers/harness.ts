@@ -79,6 +79,14 @@ export interface Harness {
   refused: Set<number>;
   /** false: every scan fails as when ps cannot run (the table stays as it is). */
   setTableReadable: (readable: boolean) => void;
+  /** false: the look pause takes right after holding the agents fails, and it uses the last scan. */
+  setTreeReadable: (readable: boolean) => void;
+  /** PIDs that are helper programs strayps runs for a scan right now (ps, lsof, footprint). */
+  scanHelpers: Set<number>;
+  /** Working directories the fake lsof reads, for processes the table lists without one. */
+  lsofCwds: Map<number, string>;
+  /** false: the fake lsof gives no answer (it timed out), and no working directory is read. */
+  setLsofAnswers: (answers: boolean) => void;
 }
 
 export interface HarnessOptions {
@@ -111,7 +119,11 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   const procs: RawProcessInfo[] = [...(options.procs ?? [])];
   const stubborn = new Set<number>();
   const refused = new Set<number>();
+  const scanHelpers = new Set<number>();
+  const lsofCwds = new Map<number, string>();
   let readable = true;
+  let treeReadable = true;
+  let lsofAnswers = true;
 
   const monitor = new ProcessMonitor({
     rootDir,
@@ -120,7 +132,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     staleQuietSec: 0,
     killGraceMs: options.killGraceMs ?? 3000,
     processLister: async () => {
-      if (!readable) throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+      if (!readable) throw new Error('process table could not be read (ps: EAGAIN)');
       return procs.map((p) => ({ ...p }));
     },
     processKiller: (pid, signal) => {
@@ -137,7 +149,12 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     },
     processAlive: (pid) => procs.some((p) => p.pid === pid),
     // what pause sees when it looks again right after holding the agents
-    processTree: () => procs.map((p) => ({ ...p })),
+    processTree: () => (treeReadable ? procs.map((p) => ({ ...p })) : undefined),
+    isScanHelper: (pid) => scanHelpers.has(pid),
+    cwdResolver: async (pids) => {
+      if (!lsofAnswers) return { cwds: new Map(), failed: true, error: 'lsof: timed out after 1.5 s' };
+      return { cwds: new Map([...lsofCwds].filter(([pid]) => pids.includes(pid))), failed: false };
+    },
     // the table's RSS stands in for the footprint; RSS-only display is tested in process-bookkeeping
     memoryReader: async (pids) =>
       new Map(procs.filter((p) => pids.includes(p.pid) && p.rssKb !== undefined).map((p) => [p.pid, p.rssKb! * 1024])),
@@ -154,6 +171,10 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     stubborn,
     refused,
     setTableReadable: (value) => (readable = value),
+    setTreeReadable: (value) => (treeReadable = value),
+    scanHelpers,
+    lsofCwds,
+    setLsofAnswers: (value) => (lsofAnswers = value),
   };
 }
 

@@ -1180,14 +1180,14 @@ describe('strayps status', () => {
   it('fails when the process table cannot be read, instead of reporting a machine without agents', async () => {
     // It printed "No agent or MCP processes found." and exited with 0 (audit 2.A, 30.11.2026)
     const snapshot = await statusOf(async () => {
-      throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+      throw new Error('process table could not be read (ps: EAGAIN)');
     });
-    expect(statusScanFailure(snapshot)).toBe('Process scan failed: process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+    expect(statusScanFailure(snapshot)).toBe('Process scan failed: process table could not be read (ps: EAGAIN)');
   });
 
   it('ends with an error instead of printing a table when the scan failed', async () => {
     const failed = await statusOf(async () => {
-      throw new Error('process table could not be read (ps: EAGAIN; ps-list: EAGAIN)');
+      throw new Error('process table could not be read (ps: EAGAIN)');
     });
     expect(() => statusOutput(failed, createPalette(false), 120)).toThrow(CliError);
     expect(() => statusOutput(failed, createPalette(false), 120)).toThrow('Process scan failed: process table could not be read');
