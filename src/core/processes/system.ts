@@ -285,7 +285,11 @@ export interface HelperOptions {
 interface RunningHelper {
   child: ChildProcess;
   file: string;
-  /** Its call has given up on it, and it has not ended yet: stuck, also on SIGKILL (in the kernel). */
+  /**
+   * Its call has given up on it while it had not ended yet: stuck in the kernel, where not even
+   * SIGKILL ends it, or not reaped yet right after SIGKILL. Its program is not started again
+   * before it has ended.
+   */
   givenUp: boolean;
 }
 
@@ -305,7 +309,7 @@ export function isScanHelper(pid: number): boolean {
 }
 
 /** The error of a call refused because an earlier one of the same program still runs. */
-const EARLIER_CALL_RUNS = 'an earlier call did not end after its timeout';
+const EARLIER_CALL_RUNS = 'still running from an earlier scan after its timeout; not started again until it ends';
 
 /**
  * Runs a helper program of a scan (`ps`, `lsof`, `footprint`) and gives its output, known by its

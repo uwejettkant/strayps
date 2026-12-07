@@ -355,16 +355,23 @@ describe('the helper programs of a scan', () => {
     // they piled up until the user's process limit was reached (safety review, 07.12.2026). Here the
     // helper is given up on right as it gets SIGKILL, and asked for again before it has ended
     const ps = makeFakePs();
+    const other = makeFakePs();
     ps.setMode('ignores-sigterm');
     let stuck = 0;
+    let otherProgram: Promise<unknown> = Promise.resolve();
     const first = runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 500, killGraceMs: 200 });
     const again = first.catch(() => {
       [stuck] = ps.pids();
       ps.setMode('answers');
+      // another program is not held back by it
+      otherProgram = runHelper(other.bin, PS_MAIN_ARGS, { timeoutMs: 2000 });
       return runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 2000 });
     });
     await expect(first).rejects.toThrow('timed out after 0.5 s');
-    await expect(again).rejects.toThrow('an earlier call did not end after its timeout');
+    await expect(again).rejects.toThrow(
+      'still running from an earlier scan after its timeout; not started again until it ends',
+    );
+    await expect(otherProgram).resolves.toEqual({ stdout: '', stderr: '' });
     expect(stuck).toBeGreaterThan(0);
     expect(ps.pids()).toEqual([]);
 
@@ -407,11 +414,11 @@ describe('the helper programs of a scan', () => {
     expect(processTableSources('ps').map((source) => source.name)).toEqual(['ps', 'ps-list']);
   });
 
-  it('stops waiting for ps-list too, where it is the fallback, and starts no second call while the first runs', async () => {
+  it('stops waiting for ps-list too, where it is the fallback, and calls it again only once that call has ended', async () => {
     // its own ps calls cannot be ended from here: started again for every scan, they piled up
     // (safety review, 07.12.2026)
     const ps = makeFakePs();
-    ps.setMode('hangs');
+    ps.setMode('hangs-briefly');
     const pathBefore = process.env.PATH;
     process.env.PATH = `${path.dirname(ps.bin)}:${pathBefore ?? ''}`;
     try {
@@ -422,8 +429,15 @@ describe('the helper programs of a scan', () => {
       const calls = ps.pids().length;
       expect(calls).toBeGreaterThan(0);
 
-      await expect(psList.read()).rejects.toThrow('an earlier call did not end after its timeout');
+      await expect(psList.read()).rejects.toThrow(
+        'still running from an earlier scan after its timeout; not started again until it ends',
+      );
       expect(ps.pids()).toHaveLength(calls);
+
+      // its ps calls end after 1 s; from then on ps-list is called again
+      ps.setMode('answers');
+      await vi.waitFor(() => expect(psList.read()).resolves.toEqual([]), { timeout: 4000, interval: 100 });
+      expect(ps.pids().length).toBeGreaterThan(0);
     } finally {
       if (pathBefore === undefined) delete process.env.PATH;
       else process.env.PATH = pathBefore;

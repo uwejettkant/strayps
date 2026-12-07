@@ -10,11 +10,12 @@ import { makeTmpDir } from './harness.js';
  * What the stand-in does when it is called:
  * - `answers`: prints the table given to `setTable`, as `ps` does.
  * - `hangs`: sleeps, as `ps` does reading the command line of a process stuck in the kernel.
+ * - `hangs-briefly`: sleeps for 1 s, then ends without output.
  * - `ignores-sigterm`: sleeps and ignores SIGTERM, as a stopped process does until it runs again.
  * - `leaves-pipe-open`: sleeps, and a process it started keeps its output open for 3 s after it ends.
  * - `floods`: prints 1.1 MB.
  */
-export type FakePsMode = 'answers' | 'hangs' | 'ignores-sigterm' | 'leaves-pipe-open' | 'floods';
+export type FakePsMode = 'answers' | 'hangs' | 'hangs-briefly' | 'ignores-sigterm' | 'leaves-pipe-open' | 'floods';
 
 export interface FakePs {
   /** Absolute path of the stand-in. */
@@ -47,6 +48,7 @@ export function makeFakePs(): FakePs {
       'echo $$ >> "$dir/pids"',
       'case "$mode" in',
       '  hangs|ignores-sigterm) exec sleep 5 ;;',
+      '  hangs-briefly) exec sleep 1 ;;',
       '  leaves-pipe-open) sleep 3 & exec sleep 5 ;;',
       '  floods) exec head -c 1100000 /dev/zero ;;',
       'esac',
