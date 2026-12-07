@@ -40,7 +40,14 @@ export interface MonitoredProcess {
   ppid?: number;
   name: string;
   cmd: string;
+  /** Its working directory as shown: the home directory as `~`. */
   cwd?: string;
+  /**
+   * Its working directory was not read: the lookup gave no answer (`lsof` timed out or still runs)
+   * and the process was not listed before, so no directory read earlier stands in. Not the same as
+   * having none (`cwd` is undefined either way): a kill plan leaves such a `child` out.
+   */
+  cwdUnreadable?: boolean;
   category: ProcessCategory;
   cpu: number;
   memory: number;

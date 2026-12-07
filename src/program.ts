@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Command } from 'commander';
@@ -13,7 +12,7 @@ import { createDemoMonitorOptions } from './cli/demo.js';
 import { ConfigManager, defaultGlobalConfigPath, legacyConfigNotice } from './core/config.js';
 import type { ActivityEventType } from './core/events.js';
 import { ProcessMonitor } from './core/process-monitor.js';
-import { PS_BIN } from './core/processes/system.js';
+import { PS_BIN, runHelperSync } from './core/processes/system.js';
 import { findRepository, NO_REPOSITORY_HINT, NO_REPOSITORY_NOTICE } from './core/repository.js';
 import { MonitorSession, type StatusSnapshot } from './core/session.js';
 import { DEFAULT_PORT, listenDashboardServer, type RunningDashboardServer } from './server.js';
@@ -114,8 +113,7 @@ function isForegroundProcess(): boolean {
   try {
     // By path, like every system program: through PATH, npx and npm scripts would run a `ps` from
     // the watched repository's node_modules/.bin (external audit, 21.11.2026)
-    const stat = execFileSync(PS_BIN, ['-o', 'stat=', '-p', String(process.pid)], {
-      encoding: 'utf-8',
+    const stat = runHelperSync(PS_BIN, ['-o', 'stat=', '-p', String(process.pid)], {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1500,
     });

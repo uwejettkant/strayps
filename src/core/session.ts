@@ -133,6 +133,7 @@ export class MonitorSession extends EventEmitter {
   private counters: Partial<Record<ActivityEventType, number>> = {};
   private updateTimer: NodeJS.Timeout | null = null;
   private scanErrorReported = false;
+  private cwdErrorReported = false;
   private eventSeq = 0;
   private disposers: Array<() => void> = [];
   private configWatchPaths: string[] = [];
@@ -201,7 +202,19 @@ export class MonitorSession extends EventEmitter {
 
     this.listen(this.processMonitor, 'scan-complete', () => {
       this.scanErrorReported = false;
+      // Read again: the next time lsof gives no answer is news
+      if (!this.processMonitor.cwdLookupFailed()) this.cwdErrorReported = false;
       this.scheduleUpdate();
+    });
+
+    this.listen(this.processMonitor, 'cwd-error', (error: string) => {
+      if (this.cwdErrorReported) return;
+      this.cwdErrorReported = true;
+      this.addEvent({
+        type: 'cwd-error',
+        message: `Working directories could not be read (${error}): processes listed before keep the one read last; a program an agent started since then, other than an MCP server, is not ended with that agent`,
+        severity: 'warn',
+      });
     });
 
     this.listen(this.processMonitor, 'scan-error', (err: unknown) => {
@@ -332,7 +345,8 @@ export class MonitorSession extends EventEmitter {
    * that starts MCP servers and is not a known host) is often started there, and the sessions in
    * its terminals, in other repositories, must not end with it. Any other program it started counts
    * when it works inside the agent's directory, or where that says nothing (home, `/`, unknown);
-   * for an agent in home, `/` or an unknown directory, only the latter.
+   * for an agent in home, `/` or an unknown directory, only the latter. One whose directory was not
+   * read (`cwdUnreadable`) never counts, nor what runs below it.
    */
   public getKillPlan(pid: number): KillPlan | null {
     return this.killPlanFrom(this.processMonitor.getProcesses(), pid);
@@ -354,8 +368,12 @@ export class MonitorSession extends EventEmitter {
     // recognize, started by this one in another repository, ended with it (review, 20.11.2026).
     // An agent in home or / says nothing about where its work is, and every folder is inside those:
     // then only what also works there goes with it (audit S08, maintainer decision 30.11.2026)
+    // Not read (lsof gave no answer and it is new since) is not "says nothing": it may work in
+    // another repository, so it does not go with the agent (safety review, maintainer decision 07.12.2026)
     const elsewhere = (proc: MonitoredProcess): boolean =>
-      proc.category === 'child' && !saysNothing(proc.cwd) && (saysNothing(target.cwd) || !inside(proc.cwd!, target.cwd!));
+      proc.category === 'child' &&
+      (proc.cwdUnreadable === true ||
+        (!saysNothing(proc.cwd) && (saysNothing(target.cwd) || !inside(proc.cwd!, target.cwd!))));
     // Up the whole tree, not only the list: a walk over the list alone stopped at the first shell
     // or npx, and what ran below it in '/' ended with the session (external audit, 21.11.2026)
     const underElsewhere = (proc: MonitoredProcess): boolean => {

@@ -2,6 +2,14 @@ import { MEMORY_READ_INTERVAL_MS } from './memory.js';
 import { parseElapsedTime } from './system.js';
 import type { MemorySource, MonitoredProcess, RawProcessInfo } from './types.js';
 
+/**
+ * A PID the system handed to a new process since the last scan: the new one is younger than the old
+ * one was. What strayps knew of the old process (history, working directory) must not carry over.
+ */
+export function isReusedPid(raw: RawProcessInfo, previous: MonitoredProcess | undefined): boolean {
+  return previous !== undefined && raw.etime !== undefined && parseElapsedTime(raw.etime).elapsedSec + 2 < previous.elapsedSec;
+}
+
 /** CPU time below this between two scans is measurement noise, not work. */
 const CPU_TIME_TICK_SEC = 0.005;
 
@@ -81,11 +89,9 @@ export class ProcessActivityTracker {
     const cpu = Number(raw.cpu ?? 0);
     const memory = Number(raw.memory ?? 0);
 
-    // A PID the system handed to a new process since the last scan: the new one is younger than
-    // the old one was. Its history (first seen, CPU samples) must not carry over, or a confirmation
-    // given for the old process would match the new one.
-    const reusedPid =
-      previous !== undefined && raw.etime !== undefined && parseElapsedTime(raw.etime).elapsedSec + 2 < previous.elapsedSec;
+    // Its history (first seen, CPU samples) must not carry over to a new process under the same PID,
+    // or a confirmation given for the old process would match the new one.
+    const reusedPid = isReusedPid(raw, previous);
     if (reusedPid) {
       this.cpuSamples.delete(raw.pid);
       // A footprint read in this scan is the new process's own; an older one is not

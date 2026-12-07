@@ -11,7 +11,7 @@ import type { RawProcessInfo } from '../src/core/processes/types.js';
 // point them at the made-up PIDs of a fake table, which on a real machine name anyone's process.
 const realTools = vi.hoisted(() => ({
   readFootprints: vi.fn(async () => new Map<number, number>()),
-  resolveProcessCwds: vi.fn(async () => new Map<number, string>()),
+  resolveProcessCwds: vi.fn(async () => ({ cwds: new Map<number, string>(), failed: false as const })),
 }));
 vi.mock('../src/core/processes/memory.js', async (importOriginal) => ({
   ...(await importOriginal<typeof MemoryModule>()),
@@ -345,5 +345,22 @@ describe('system programs', () => {
     const offenders = files.filter((f) => bare.test(fs.readFileSync(path.join(root, f), 'utf-8')));
     expect(files.length).toBeGreaterThan(5);
     expect(offenders).toEqual([]);
+  });
+
+  it('runs every synchronous helper program through runHelperSync, which ends it with SIGKILL at its timeout', () => {
+    // execFileSync's own SIGTERM left a ps that ignored it running, and strayps waiting for it with
+    // the event loop stopped (safety review, maintainer decision 07.12.2026)
+    const root = path.join(import.meta.dirname, '..', 'src');
+    const files = fs.readdirSync(root, { recursive: true, encoding: 'utf-8' }).filter((f) => f.endsWith('.ts'));
+    const calls = files.flatMap((file) =>
+      fs
+        .readFileSync(path.join(root, file), 'utf-8')
+        .split('\n')
+        .filter((line) => /\bexecFileSync\(/.test(line))
+        .map((line) => ({ file, line: line.trim() })),
+    );
+    expect(calls).toEqual([
+      { file: path.join('core', 'processes', 'system.ts'), line: expect.stringContaining("killSignal: 'SIGKILL'") },
+    ]);
   });
 });

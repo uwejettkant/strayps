@@ -9,13 +9,23 @@ import { makeTmpDir } from './harness.js';
 /**
  * What the stand-in does when it is called:
  * - `answers`: prints the table given to `setTable`, as `ps` does.
+ * - `answers-exit-1`: prints it and exits with 1, as `lsof` does when one of its PIDs is gone.
+ * - `answers-then-hangs`: prints it, then sleeps, as `lsof` stuck at a process after the first ones.
  * - `hangs`: sleeps, as `ps` does reading the command line of a process stuck in the kernel.
  * - `hangs-briefly`: sleeps for 1 s, then ends without output.
  * - `ignores-sigterm`: sleeps and ignores SIGTERM, as a stopped process does until it runs again.
  * - `leaves-pipe-open`: sleeps, and a process it started keeps its output open for 3 s after it ends.
  * - `floods`: prints 1.1 MB.
  */
-export type FakePsMode = 'answers' | 'hangs' | 'hangs-briefly' | 'ignores-sigterm' | 'leaves-pipe-open' | 'floods';
+export type FakePsMode =
+  | 'answers'
+  | 'answers-exit-1'
+  | 'answers-then-hangs'
+  | 'hangs'
+  | 'hangs-briefly'
+  | 'ignores-sigterm'
+  | 'leaves-pipe-open'
+  | 'floods';
 
 export interface FakePs {
   /** Absolute path of the stand-in. */
@@ -56,6 +66,9 @@ export function makeFakePs(): FakePs {
       '  pid,comm) cat "$dir/comm.txt" ;;',
       '  *) cat "$dir/main.txt" ;;',
       'esac',
+      '[ "$mode" = answers-then-hangs ] && exec sleep 5',
+      '[ "$mode" = answers-exit-1 ] && exit 1',
+      'exit 0',
       '',
     ].join('\n'),
     { mode: 0o755 },

@@ -213,6 +213,39 @@ describe('MonitorSession', () => {
     expect(h.session.getKillPlan(800)!.alsoEnds.map((p) => p.pid)).toEqual([802]);
   });
 
+  it('keeps a program out of the plan whose directory lsof could not read, and what runs below it', async () => {
+    // While lsof gave no answer every directory was "none", and "none" goes with the agent: a dev
+    // server it had started in another repository was in its plan again (safety review, maintainer
+    // decision 07.12.2026)
+    const h = createHarness({
+      procs: [
+        { pid: 400, name: 'claude', cmd: 'claude', etime: '03-00:00:00' },
+        { pid: 401, ppid: 400, name: 'node', cmd: 'node node_modules/.bin/vite', etime: '02:00:00' },
+        // read, with no directory to go by: it goes with the agent, as before
+        { pid: 402, ppid: 400, name: 'Chromium', cmd: 'Chromium --headless', etime: '02:00:00' },
+      ],
+    });
+    h.lsofCwds.set(400, OTHER);
+    h.lsofCwds.set(401, `${OTHER}/web`);
+    await h.monitor.scan();
+    h.setLsofAnswers(false);
+    h.procs.push(
+      { pid: 410, ppid: 400, name: 'node', cmd: 'node node_modules/.bin/next dev', etime: '00:30' },
+      { pid: 411, ppid: 410, name: 'node', cmd: 'node worker.js', etime: '00:30' },
+      // an MCP server goes with its agent wherever it runs
+      { pid: 412, ppid: 400, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-fetch', etime: '00:30' },
+    );
+    await h.monitor.scan();
+    expect(h.session.getKillPlan(400)!.alsoEnds.map((p) => p.pid).sort()).toEqual([401, 402, 412]);
+
+    // read again: the directories decide, as before
+    h.setLsofAnswers(true);
+    h.lsofCwds.set(410, `${OTHER}/app`);
+    h.lsofCwds.set(411, `${OTHER}/app`);
+    await h.monitor.scan();
+    expect(h.session.getKillPlan(400)!.alsoEnds.map((p) => p.pid).sort()).toEqual([401, 402, 410, 411, 412]);
+  });
+
   it("ends an agent's MCP server with it also when the agent runs below a process that works elsewhere", async () => {
     // The walk up the tree stops at the agent being ended: what lies above it says nothing about its session
     const h = createHarness({
@@ -443,6 +476,24 @@ describe('MonitorSession', () => {
     await h.monitor.scan();
     expect(h.session.getKillPlan(300)?.listOutdated).toBe(false);
     expect(h.session.killProcess(301)).toEqual({ ok: true, pid: 301 });
+  });
+
+  it("never ends a helper program of strayps' own scan, even under a PID the list shows", async () => {
+    // The listed agent ended and its PID went to a ps strayps runs now: where ps gave no age to tell,
+    // kill sent that ps SIGTERM (safety review N8, maintainer decision 07.12.2026)
+    const h = createHarness({
+      procs: [{ pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '01:00:00' }],
+    });
+    await h.monitor.scan();
+    h.scanHelpers.add(300);
+    expect(h.session.killProcess(300)).toEqual({
+      ok: false,
+      pid: 300,
+      error: 'Nothing was sent: the process is gone, its PID belongs to another process now, or the signal was not permitted',
+    });
+    expect(h.kills).toEqual([]);
+    h.scanHelpers.delete(300);
+    expect(h.session.killProcess(300)).toEqual({ ok: true, pid: 300 });
   });
 
   it('counts a ps that hangs as a table not read: the list stays, and nothing is ended until a scan succeeds', async () => {
@@ -1072,6 +1123,28 @@ describe('MonitorSession', () => {
     fail = true;
     await failing.scan();
     expect(errors()).toHaveLength(2);
+  });
+
+  it('warns once while lsof gives no answer, and again after it has answered in between', async () => {
+    const h = createHarness({ procs: [{ pid: 400, name: 'claude', cmd: 'claude', etime: '03-00:00:00' }] });
+    h.lsofCwds.set(400, OTHER);
+    await h.monitor.scan();
+    h.setLsofAnswers(false);
+    await h.monitor.scan();
+    await h.monitor.scan();
+    const warnings = () => h.session.getSnapshot().events.filter((e) => e.type === 'cwd-error');
+    expect(warnings()).toHaveLength(1);
+    expect(warnings()[0]).toMatchObject({
+      severity: 'warn',
+      message:
+        'Working directories could not be read (lsof: timed out after 1.5 s): processes listed before keep the one read last; a program an agent started since then, other than an MCP server, is not ended with that agent',
+    });
+
+    h.setLsofAnswers(true);
+    await h.monitor.scan();
+    h.setLsofAnswers(false);
+    await h.monitor.scan();
+    expect(warnings()).toHaveLength(2);
   });
 
   it('stops listening after dispose', () => {

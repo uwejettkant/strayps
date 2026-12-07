@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDemoProcesses } from '../src/cli/demo.js';
 import { ProcessMonitor } from '../src/core/process-monitor.js';
+import type { CwdLookup } from '../src/core/processes/cwd.js';
 import { STALE_QUIET_SEC } from '../src/core/processes/classify.js';
 import { isAppOrTerminal } from '../src/core/processes/recognition.js';
 import type { RawProcessInfo } from '../src/core/processes/types.js';
@@ -1471,5 +1472,121 @@ describe('program-identity recognition and exclusion hardening (P1 + P3)', () =>
       expect(byPid.get(950), `agent in /home/dev/code/ +${offsetMs}ms`).toMatchObject({ category: 'agent', detectedBy: 'mcp-client', host: 'terminal' });
       expect(byPid.get(951)).toMatchObject({ category: 'mcp', agentPid: 950, host: 'terminal' });
     }
+  });
+});
+
+describe('working directories while lsof gives no answer', () => {
+  /** A lookup that reads `read` until `state.answers` is false (lsof timed out, or still runs). */
+  const lsof = (read: Map<number, string>) => {
+    const state = { answers: true };
+    const cwdResolver = async (pids: number[]): Promise<CwdLookup> =>
+      state.answers
+        ? { cwds: new Map([...read].filter(([pid]) => pids.includes(pid))), failed: false }
+        : { cwds: new Map(), failed: true, error: 'lsof: timed out after 1.5 s' };
+    return { state, cwdResolver };
+  };
+
+  it('keeps the directory read last for a process listed before: this repo, pause and stale stay as they were', async () => {
+    // Every directory of a scan was "none" while lsof hung: the agents of this repository were no
+    // longer held by pause, and no session in another repository was called stale (safety review, 07.12.2026)
+    const { state, cwdResolver } = lsof(
+      new Map([
+        [100, REPO],
+        [200, OTHER],
+      ]),
+    );
+    const t0 = Date.now();
+    const { monitor } = setup(
+      [
+        agent(100, REPO, { cwd: undefined, cpuTimeSec: 10 }),
+        // works in '/': read, with no directory to go by; this repository's through its agent
+        mcp(101, 100),
+        agent(200, OTHER, { cwd: undefined, etime: '02-15:40:05', cpuTimeSec: 1 }),
+      ],
+      { cwdResolver },
+    );
+    await monitor.scan(t0);
+    state.answers = false;
+    for (const at of [t0 + STALE_QUIET_SEC * 1000, t0 + STALE_QUIET_SEC * 1000 + 46_000]) {
+      const byPid = new Map((await monitor.scan(at)).map((p) => [p.pid, p]));
+      expect(byPid.get(100)).toMatchObject({ cwd: REPO, inWatchedRepo: true, pauseTarget: true });
+      expect(byPid.get(101)).toMatchObject({ inWatchedRepo: true, pauseTarget: true });
+      expect(byPid.get(200)).toMatchObject({ cwd: OTHER, inWatchedRepo: false, status: 'STALE' });
+      expect([...byPid.values()].filter((p) => p.cwdUnreadable)).toEqual([]);
+    }
+    expect(
+      monitor
+        .getPauseTargets()
+        .map((t) => t.pid)
+        .sort(),
+    ).toEqual([100, 101]);
+  });
+
+  it('marks what it sees first while lsof gives no answer as not read, a PID used again too, until lsof answers', async () => {
+    const read = new Map([
+      [100, REPO],
+      [300, OTHER],
+    ]);
+    const { state, cwdResolver } = lsof(read);
+    const { monitor, procs, alive } = setup(
+      [agent(100, REPO, { cwd: undefined }), agent(300, OTHER, { cwd: undefined, etime: '05:00:00' })],
+      { cwdResolver },
+    );
+    await monitor.scan(1_000);
+    state.answers = false;
+    // started meanwhile by the agent of this repository, and a new process under the PID of an older one
+    procs.push({ pid: 102, ppid: 100, name: 'node', cmd: 'node server.js', cpu: 0, etime: '00:30' });
+    alive.add(102);
+    procs.find((p) => p.pid === 300)!.etime = '00:10';
+    let byPid = new Map((await monitor.scan(3_000)).map((p) => [p.pid, p]));
+    expect(byPid.get(102)).toMatchObject({ cwdUnreadable: true });
+    expect(byPid.get(102)?.cwd).toBeUndefined();
+    expect(byPid.get(300)).toMatchObject({ cwdUnreadable: true });
+    expect(byPid.get(300)?.cwd).toBeUndefined();
+    expect(byPid.get(100)).toMatchObject({ cwd: REPO });
+    expect(byPid.get(100)?.cwdUnreadable).toBeUndefined();
+
+    // read again: the mark goes, and what was read counts
+    state.answers = true;
+    read.set(102, '/srv/other');
+    byPid = new Map((await monitor.scan(5_000)).map((p) => [p.pid, p]));
+    expect(byPid.get(102)).toMatchObject({ cwd: '/srv/other' });
+    expect(byPid.get(102)?.cwdUnreadable).toBeUndefined();
+    expect(byPid.get(300)).toMatchObject({ cwd: OTHER });
+    expect(byPid.get(300)?.cwdUnreadable).toBeUndefined();
+  });
+
+  it('never gives a process the directory read for one that was ended under the same PID', async () => {
+    // kill forgets the ended process at once, so no age is left to tell the new one apart by
+    const { state, cwdResolver } = lsof(new Map([[300, REPO]]));
+    const { monitor, procs } = setup([agent(300, REPO, { cwd: undefined, etime: '05:00:00' })], {
+      cwdResolver,
+      killGraceMs: 0,
+    });
+    await monitor.scan(1_000);
+    expect(monitor.killProcess(300)).toBe(true);
+    state.answers = false;
+    procs[0].etime = '00:10';
+    const [proc] = await monitor.scan(3_000);
+    expect(proc).toMatchObject({ pid: 300, cwdUnreadable: true, inWatchedRepo: false, pauseTarget: false });
+    expect(proc.cwd).toBeUndefined();
+  });
+
+  it('never calls an MCP server stale for having no working directory when its directory was not read', async () => {
+    // Rule 3 is about an MCP server that works nowhere; one whose directory lsof could not read may
+    // work in a repository: not read is not none (maintainer decision, 07.12.2026)
+    const { state, cwdResolver } = lsof(new Map());
+    state.answers = false;
+    const t0 = Date.now();
+    const { monitor } = setup([mcp(93, 1, { pgid: 93, etime: '10:07:00', cpuTimeSec: 0.4 })], { cwdResolver });
+    await monitor.scan(t0);
+    const unread = (await monitor.scan(t0 + STALE_QUIET_SEC * 1000)).find((p) => p.pid === 93)!;
+    expect(unread.cwdUnreadable).toBe(true);
+    expect(unread.status).not.toBe('STALE');
+    // read, and no directory to go by: the rule applies as before
+    state.answers = true;
+    const read = (await monitor.scan(t0 + STALE_QUIET_SEC * 1000 + 2_000)).find((p) => p.pid === 93)!;
+    expect(read.status).toBe('STALE');
+    expect(read.reason).toContain('MCP process without a working directory');
   });
 });

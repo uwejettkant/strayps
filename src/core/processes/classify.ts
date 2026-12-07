@@ -33,6 +33,8 @@ export interface ProcessFacts {
   detectedBy?: AgentDetection;
   /** Its working directory, if known (the real path). */
   cwd?: string;
+  /** Its working directory was not read (the lookup gave no answer): not the same as having none. */
+  cwdUnreadable?: boolean;
   /** The same as shown: the home directory as ~. */
   displayCwd?: string;
   /** It works inside the watched repository, or descends from a listed process that does. */
@@ -169,6 +171,8 @@ export function classifyStatus(
   } else if (
     !belongsToWatchedRepo &&
     !facts.cwd &&
+    // not read is not none: it may work in a repository (maintainer decision, 07.12.2026)
+    !facts.cwdUnreadable &&
     isStaleByAge &&
     quietLongEnough &&
     category === 'mcp' &&

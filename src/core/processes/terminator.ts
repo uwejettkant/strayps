@@ -8,6 +8,8 @@ export interface ProcessTerminatorDeps {
   processAge: (pid: number) => number | undefined | 'gone';
   monotonicNow: () => number;
   isScanFailed: () => boolean;
+  /** True while the PID is a helper program strayps runs for a scan (see `isScanHelper` in system.ts). */
+  isScanHelper: (pid: number) => boolean;
   markScanFailed: () => void;
   onProcessKilled: (event: ProcessKilledEvent) => void;
   onEscalationSkipped: (event: ProcessKilledEvent) => void;
@@ -144,6 +146,9 @@ export class ProcessTerminator {
     if (age !== undefined && age + 1 < Math.max(0, this.deps.monotonicNow() - pending.sentAt) / 1000) return;
     // or, gone and replaced before SIGTERM, a process younger than the one that was listed
     if (age !== undefined && age + 2 < pending.process.elapsedSec) return;
+    // It ended on SIGTERM and its PID went to a helper of strayps' own scan, which the checks above
+    // tell only where ps answers (safety review N8, maintainer decision 07.12.2026)
+    if (this.deps.isScanHelper(pid)) return;
     if (this.deps.processKiller(pid, 'SIGKILL')) {
       this.deps.onProcessKilled({
         pid,

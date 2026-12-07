@@ -2,7 +2,7 @@
 // signals a process. The monitor gets these functions as defaults; tests and the demo inject fakes
 // instead (AGENTS.md, section 2, rule 1).
 
-import { type ChildProcess, execFile, execFileSync } from 'node:child_process';
+import { type ChildProcess, type ExecFileSyncOptionsWithStringEncoding, execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RawProcessInfo } from './types.js';
@@ -70,11 +70,7 @@ function linuxClockTicksPerSec(): number {
   if (cachedLinuxClkTck !== undefined) return cachedLinuxClkTck;
   try {
     const getconf = resolveSystemBin(['/usr/bin/getconf', '/bin/getconf'], 'getconf');
-    const raw = execFileSync(getconf, ['CLK_TCK'], {
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 500,
-    }).trim();
+    const raw = runHelperSync(getconf, ['CLK_TCK'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 500 }).trim();
     const parsed = Number(raw);
     cachedLinuxClkTck = Number.isInteger(parsed) && parsed > 0 ? parsed : 100;
   } catch {
@@ -461,19 +457,34 @@ export function defaultProcessLister(): Promise<RawProcessInfo[]> {
  */
 export function defaultProcessTree(): RawProcessInfo[] | undefined {
   try {
-    const options = {
-      encoding: 'utf-8' as const,
+    const options: SyncHelperOptions = {
       maxBuffer: 16 * 1024 * 1024,
       env: psEnvironment(),
-      stdio: ['ignore', 'pipe', 'ignore'] as Array<'ignore' | 'pipe'>,
+      stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1000,
     };
-    const main = execFileSync(PS_BIN, [...PS_MAIN_ARGS], options);
-    const comm = execFileSync(PS_BIN, [...PS_COMM_ARGS], options);
+    const main = runHelperSync(PS_BIN, PS_MAIN_ARGS, options);
+    const comm = runHelperSync(PS_BIN, PS_COMM_ARGS, options);
     return parsePsOutput(main, comm);
   } catch {
     return undefined;
   }
+}
+
+/** Options of `runHelperSync`: those of execFileSync, with a timeout that is never left out. */
+export type SyncHelperOptions = Omit<ExecFileSyncOptionsWithStringEncoding, 'encoding' | 'killSignal' | 'timeout'> & {
+  timeout: number;
+};
+
+/**
+ * Runs a helper program synchronously: `ps` for ages, for pause's looks and for the foreground
+ * check, `getconf` on Linux. At its timeout it gets SIGKILL, not execFileSync's SIGTERM, after which
+ * execFileSync waits for the child without end: a `ps` that ignored SIGTERM stopped the event loop,
+ * and with it the handlers that continue held processes on SIGINT and SIGTERM (safety review,
+ * maintainer decision 07.12.2026). A process stuck in the kernel outlives SIGKILL too.
+ */
+export function runHelperSync(file: string, args: readonly string[], options: SyncHelperOptions): string {
+  return execFileSync(file, [...args], { ...options, encoding: 'utf-8', killSignal: 'SIGKILL' });
 }
 
 export function defaultProcessKiller(pid: number, signal: NodeJS.Signals = 'SIGTERM'): boolean {
@@ -504,8 +515,7 @@ export function psFoundNothing(err: unknown): boolean {
 export function defaultProcessAge(pid: number): number | 'gone' {
   let etime: string;
   try {
-    etime = execFileSync(PS_BIN, ['-o', 'etime=', '-p', String(pid)], {
-      encoding: 'utf-8',
+    etime = runHelperSync(PS_BIN, ['-o', 'etime=', '-p', String(pid)], {
       // stderr is how a failure inside ps differs from "no such process"
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 1000,
@@ -525,8 +535,7 @@ export function defaultProcessAges(pids: number[]): Map<number, number> {
   if (pids.length === 0) return ages;
   let out: string;
   try {
-    out = execFileSync(PS_BIN, ['-o', 'pid=,etime=', '-p', pids.join(',')], {
-      encoding: 'utf-8',
+    out = runHelperSync(PS_BIN, ['-o', 'pid=,etime=', '-p', pids.join(',')], {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1000,
       env: { ...process.env, LC_NUMERIC: 'C' },
