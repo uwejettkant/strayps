@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Run all checks and npm publish --dry-run without publishing"
+        description: "Run all checks and npm stage publish --dry-run without staging"
         required: false
         default: true
         type: boolean
@@ -38,7 +38,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          # Node 24 bundles npm >= 11.5.1, required for native OIDC Trusted Publishing.
+          # Node 24 bundles npm >= 11.15.0, required for OIDC Trusted Publishing with staged publishing.
           # Do not set registry-url here: setup-node writes a blank NODE_AUTH_TOKEN entry
           # into .npmrc, which prevents npm from using OIDC Trusted Publishing.
           node-version: "24"
@@ -54,10 +54,10 @@ jobs:
           npm_ver="$(npm --version)"
           echo "Using npm ${npm_ver}"
           node -e '
-            const [maj, min, pat] = process.argv[1].split(".").map(Number);
-            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            const [maj, min] = process.argv[1].split(".").map(Number);
+            const ok = maj > 11 || (maj === 11 && min >= 15);
             if (!ok) {
-              console.error(`npm >= 11.5.1 required for OIDC Trusted Publishing, found ${process.argv[1]}`);
+              console.error(`npm >= 11.15.0 required for OIDC staged publishing, found ${process.argv[1]}`);
               process.exit(1);
             }
           ' "${npm_ver}"
@@ -92,14 +92,14 @@ jobs:
       - name: Verify packed tarball and consumer imports
         run: scripts/scenarios/package-check.sh
 
-      - name: Publish to npm
+      - name: Stage release on npm
         env:
           EVENT_NAME: ${{ github.event_name }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${DRY_RUN}" == "true" ]]; then
-            npm publish --dry-run --access public
+            npm stage publish --dry-run --access public
           else
-            npm publish --provenance --access public
+            npm stage publish --provenance --access public
           fi
