@@ -3,6 +3,7 @@
 // silence alone have been wrong about sessions that were still in use. The rules and the incidents
 // behind them: skill process-classification, section 2.
 
+import { programCommand } from './program-names.js';
 import { NON_APP_HOSTS } from './recognition.js';
 import type { AgentDetection, ProcessCategory, ProcessHealthStatus } from './types.js';
 
@@ -26,6 +27,7 @@ export interface ProcessFacts {
   pid: number;
   ppid?: number;
   pgid?: number;
+  name?: string;
   cmd?: string;
   category: ProcessCategory;
   detectedBy?: AgentDetection;
@@ -102,12 +104,7 @@ export function classifyStatus(
   // there is no evidence, so nothing is called orphaned.
   const isOrphaned =
     facts.ppid === 1 && facts.pgid !== undefined && facts.pgid !== facts.pid && category !== 'agent';
-  const rawCmdLower = (facts.cmd ?? '').toLowerCase();
-  const isDevServer =
-    rawCmdLower.includes('next dev') ||
-    rawCmdLower.includes('turbopack') ||
-    rawCmdLower.includes('vite') ||
-    rawCmdLower.includes('cli.js test-server');
+  const isDevServer = isDevServerProcess(facts.name, facts.cmd);
 
   // An idle MCP server of an open editor or desktop app waits for its next tool call; it was
   // called STALE after 10 idle minutes although the app was in use (20.11.2026). A terminal,
@@ -201,4 +198,19 @@ export function classifyStatus(
     reason = 'Paused by strayps; resume continues it';
   }
   return { status, reason };
+}
+
+/**
+ * Matches known dev servers by program/script identity and immediate subcommand rather than
+ * substrings, so `/opt/tools/invite-service/...`, `vitest` and `vite build` are never marked
+ * ACTIVE as dev servers.
+ */
+function isDevServerProcess(name: string | undefined, cmd: string | undefined): boolean {
+  const resolved = programCommand({ name: name ?? '', cmd });
+  if (!resolved) return false;
+  if (resolved.program === 'vite') return resolved.subcommand !== 'build';
+  if (resolved.program === 'next') return resolved.subcommand === 'dev';
+  if (resolved.program === 'turbopack') return true;
+  if (resolved.file === 'cli.js') return resolved.subcommand === 'test-server';
+  return false;
 }

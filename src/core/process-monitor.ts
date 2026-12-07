@@ -629,6 +629,7 @@ export class ProcessMonitor extends EventEmitter {
         pid: raw.pid,
         ppid: raw.ppid,
         pgid: raw.pgid,
+        name: raw.name,
         cmd: raw.cmd,
         category,
         detectedBy,

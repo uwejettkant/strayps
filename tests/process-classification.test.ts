@@ -1263,6 +1263,27 @@ describe('program-identity recognition and exclusion hardening (P1 + P3)', () =>
     expect(demoByPid.get(31902)).toMatchObject({ category: 'mcp', status: 'FROZEN' });
   });
 
+  it('E5 (multi-scan): marks orphaned processes under invite-service or with vitest as FROZEN instead of ACTIVE dev servers', async () => {
+    const { monitor } = setup([
+      { pid: 601, ppid: 1, pgid: 600, name: 'node', cmd: 'node /opt/tools/invite-service/gsc-mcp/dist/index.js', cpu: 0, etime: '01:00:00' },
+      { pid: 602, ppid: 1, pgid: 600, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-test --runner vitest', cpu: 0, etime: '01:00:00' },
+      // Counter-direction: a real vite dev server whose lister only provided `name` still counts as ACTIVE
+      agent(610, REPO, { cpu: 1 }),
+      { pid: 611, ppid: 610, name: 'vite', cmd: undefined, cwd: REPO, cpu: 0, etime: '01:00:00' },
+    ]);
+
+    const t0 = 5_000_000;
+    for (const offsetMs of [0, 46_000, 3_600_000]) {
+      const byPid = new Map((await monitor.scan(t0 + offsetMs)).map((p) => [p.pid, p]));
+      expect(byPid.get(601), `invite-service at +${offsetMs}ms`).toMatchObject({ status: 'FROZEN' });
+      expect(byPid.get(602), `vitest arg at +${offsetMs}ms`).toMatchObject({ status: 'FROZEN' });
+      expect(byPid.get(611), `vite by name at +${offsetMs}ms`).toMatchObject({
+        status: 'ACTIVE',
+        reason: 'Running dev server in current repository (1h 0m)',
+      });
+    }
+  });
+
   it('stays linear-time on very long command lines (100,000 chars)', async () => {
     const pad = 'a'.repeat(50_000);
     const { monitor } = setup([
