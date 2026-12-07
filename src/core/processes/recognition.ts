@@ -2,7 +2,15 @@
 // decide what can be listed, paused and ended: see the skill process-classification before
 // changing one.
 
-import { baseName, INTERPRETER, interpreterScript, programIdentity, programNames } from './program-names.js';
+import {
+  baseName,
+  INTERPRETER,
+  interpreterScript,
+  isClaudeCodeInstall,
+  mcpIdentityParts,
+  programIdentity,
+  programNames,
+} from './program-names.js';
 import type { ProcessTree } from './tree.js';
 import type { AgentDetection, ProcessCategory, RawProcessInfo } from './types.js';
 
@@ -21,12 +29,27 @@ export const LAUNCHER_NAMES = new Set([
   'npm', 'npx', 'pnpm', 'pnpx', 'yarn', 'bunx', 'corepack', 'uv', 'uvx', 'pipx',
 ]);
 
-export const MCP_KEYWORDS = ['mcp', 'modelcontextprotocol'];
+/**
+ * Matches `mcp` as a token or word suffix (e.g. `mcp-server`, `gsc-mcp`, `fastmcp`, `automcp`) or
+ * `modelcontextprotocol`, while rejecting words/paths where `mcp` continues into another word
+ * (e.g. `/Users/mcpherson/...`, `mcpp`, `mcproxy`). Tested only against `mcpIdentityParts`.
+ */
+export const MCP_IDENTITY_PATTERN = /mcp(?:$|[^a-z0-9])|modelcontextprotocol/i;
 
-/** Editors and terminals by their exact program name, where no app bundle says it (Linux, tmux, sshd). */
+/** Editors, terminals, multiplexers and service managers by exact program name, where no app bundle says it. */
 const APP_PROGRAM_NAMES = new Set([
   'tmux',
+  'screen',
+  'zellij',
   'sshd',
+  'mosh-server',
+  // Linux user/system service manager: never an agent, never held by pause, and intentionally not
+  // in HOST_PATTERNS so MCP servers under it are not shielded from STALE.
+  'systemd',
+  'vim',
+  'nvim',
+  'emacs',
+  'hx',
   'kitty',
   'alacritty',
   'xterm',
@@ -133,6 +156,9 @@ export const HOST_PATTERNS: Array<[RegExp, string]> = [
   [/\/zed\.app\//i, 'Zed'],
   [/jetbrains|intellij|webstorm|pycharm|goland|phpstorm|rubymine/i, 'JetBrains IDE'],
   [/(^|[\s/])tmux(\s|:|$)/i, 'tmux'],
+  [/(^|[\s/])screen(\s|:|$)/i, 'screen'],
+  [/(^|[\s/])zellij(\s|:|$)/i, 'zellij'],
+  [/(^|[\s/])mosh-server(\s|:|$)/i, 'mosh'],
   [/(^|[\s/])sshd(\s|:|$)/i, 'SSH session'],
   [
     /iterm|\/terminal\.app\/|\/warp\.app\/|ghostty|kitty|alacritty|wezterm|\/hyper\.app\/|konsole|gnome-terminal|xterm/i,
@@ -141,7 +167,7 @@ export const HOST_PATTERNS: Array<[RegExp, string]> = [
 ];
 
 /** Hosts that keep a process running without saying anyone still uses it. */
-export const NON_APP_HOSTS = new Set(['detached', 'tmux', 'SSH session', 'terminal']);
+export const NON_APP_HOSTS = new Set(['detached', 'tmux', 'screen', 'zellij', 'mosh', 'SSH session', 'terminal']);
 
 /**
  * What a process is by its own command line: a coding agent (by a built-in name or a name from the
@@ -158,25 +184,22 @@ export function recognizeProcess(
     return null;
   }
 
-  const detectedBy = agentByName(raw, haystack, agentNames);
+  const detectedBy = agentByName(raw, agentNames);
   if (detectedBy) {
     return { category: 'agent', detectedBy };
   }
 
-  if (MCP_KEYWORDS.some((kw) => haystack.includes(kw))) {
+  if (mcpIdentityParts(raw).some((part) => MCP_IDENTITY_PATTERN.test(part))) {
     return { category: 'mcp' };
   }
   return null;
 }
 
 /** An agent recognized by its program name: a built-in name, or one from the `agents` setting. */
-function agentByName(raw: RawProcessInfo, haystack: string, agentNames: ReadonlySet<string>): AgentDetection | null {
-  // Claude Code also runs as `node …/claude-code/cli.js` from npm or an editor extension
-  if (
-    haystack.includes('/claude-code/') ||
-    haystack.includes('anthropic.claude-code') ||
-    haystack.includes('/native-binary/claude')
-  ) {
+function agentByName(raw: RawProcessInfo, agentNames: ReadonlySet<string>): AgentDetection | null {
+  // Claude Code also runs as `node …/claude-code/cli.js` from npm or an editor extension; match
+  // only the executable or interpreter script, never file paths passed to vim/tail/less.
+  if (isClaudeCodeInstall(raw)) {
     return 'name';
   }
   const names = programNames(raw);

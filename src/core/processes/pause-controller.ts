@@ -333,7 +333,7 @@ export class PauseController {
       .map(({ raw, elapsedSec, startedAt, agent }) => ({
         target: {
           pid: raw.pid,
-          cmd: formatReadableCmd(raw.name, raw.cmd ?? raw.name),
+          cmd: formatReadableCmd(raw.name, raw.cmd ?? raw.name, { isAgent: false }),
           category: 'child' as const,
           listed: false,
           startedAt,

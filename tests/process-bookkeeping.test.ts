@@ -61,6 +61,31 @@ describe('readable command lines', () => {
     expect(formatReadableCmd('python3', long)).toBe(`${long.slice(0, 97)}...`);
     expect(formatReadableCmd('python3', 'python3 /srv/tools/worker.py')).toBe('python3 /srv/tools/worker.py');
   });
+
+  it('E4: never shortens unrelated commands with claude-code in their arguments while keeping real Claude Code short', () => {
+    expect(formatReadableCmd('vim', 'vim /Users/dev/Projekte/claude-code/README.md')).toBe(
+      'vim /Users/dev/Projekte/claude-code/README.md',
+    );
+    expect(formatReadableCmd('tail', 'tail -f /Users/dev/.local/claude-code/debug.log')).toBe(
+      'tail -f /Users/dev/.local/claude-code/debug.log',
+    );
+    expect(formatReadableCmd('node', 'node /Users/dev/app/server.js --dir /Users/dev/claude-code/docs')).toBe(
+      'node /Users/dev/app/server.js --dir /Users/dev/claude-code/docs',
+    );
+    expect(
+      formatReadableCmd(
+        'claude',
+        '/Users/dev/Library/Application Support/Claude/claude-code/2.1.308/claude.app/Contents/MacOS/claude --model=claude-sonnet-5-5',
+      ),
+    ).toBe('claude-code (claude-sonnet-5-5)');
+    expect(
+      formatReadableCmd(
+        'node',
+        'node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js --model claude-sonnet-5-5',
+        { isAgent: false },
+      ),
+    ).not.toBe('claude-code (claude-sonnet-5-5)');
+  });
 });
 
 describe('working directories', () => {

@@ -204,6 +204,56 @@ describe('process status rules', () => {
     // without a known directory it is not said to be in the current repository: there may be none
     const nowhere = facts({ cmd: 'node node_modules/.bin/vite', cwd: undefined, displayCwd: undefined, category: 'child' });
     expect(classifyStatus(nowhere, limits)).toEqual({ status: 'ACTIVE', reason: 'Running dev server (7h 0m)' });
+    // direct executables and variant paths still count as dev servers
+    for (const cmd of [
+      'vite --port 5173',
+      'node /repo/node_modules/vite/bin/vite.js',
+      'next dev --turbopack',
+      'turbopack',
+      'node /repo/dist/cli.js test-server --port 3000',
+    ]) {
+      expect(classifyStatus({ ...vite, cmd }, limits), cmd).toEqual({
+        status: 'ACTIVE',
+        reason: 'Running dev server in current repository (7h 0m)',
+      });
+    }
+    // falls back to ProcessFacts.name when cmd is absent
+    expect(classifyStatus({ ...vite, name: 'vite', cmd: undefined }, limits).reason).toBe(
+      'Running dev server in current repository (7h 0m)',
+    );
+    expect(classifyStatus({ ...vite, name: 'vitest', cmd: undefined }, limits).reason).not.toContain(
+      'Running dev server',
+    );
+  });
+
+  it('E5: never mistakes invite-service, vitest, builds or arguments for a running dev server', () => {
+    const orphan = facts({
+      category: 'child',
+      ppid: 1,
+      pgid: 300,
+      cwd: undefined,
+      displayCwd: undefined,
+      belongsToWatchedRepo: false,
+      elapsedSec: 120,
+      formattedUptime: '2m 0s',
+      hasCpuActivity: false,
+    });
+    for (const cmd of [
+      'node /opt/tools/invite-service/dist/server.js',
+      '/opt/tools/invite-service/bin/worker',
+      'node node_modules/.bin/vitest',
+      'node node_modules/.bin/vitest run',
+      'node node_modules/.bin/vite build',
+      'node node_modules/.bin/next build --turbopack',
+      'node scripts/notes.js next dev',
+      'node scripts/notes.js cli.js test-server',
+      'vim turbopack-notes.md',
+      'node -pe vite',
+    ]) {
+      const result = classifyStatus({ ...orphan, cmd }, limits);
+      expect(result.status, cmd).toBe('FROZEN');
+      expect(result.reason, cmd).not.toContain('Running dev server');
+    }
   });
 
   it('never calls an agent of the watched repository stale, however old and quiet', () => {
