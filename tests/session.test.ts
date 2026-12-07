@@ -101,11 +101,11 @@ describe('MonitorSession', () => {
 
   it('takes an agent it started only when that agent works in the same directory, never in home or /', async () => {
     // An editor that starts MCP servers and is not a known host counts as an agent; the sessions
-    // in its terminal, in other repositories, must not end with it
+    // in its terminal, in other repositories, must not end with it (nvim is a known host now)
     const home = os.homedir();
     const h = createHarness({
       procs: [
-        { pid: 700, name: 'nvim', cmd: 'nvim', cwd: '/work', etime: '05:00:00' },
+        { pid: 700, name: 'kak', cmd: 'kak', cwd: '/work', etime: '05:00:00' },
         { pid: 701, ppid: 700, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-hub', etime: '05:00:00' },
         // a repository below the target's directory is still another session
         { pid: 702, ppid: 700, name: 'claude', cmd: 'claude', cwd: OTHER, etime: '04:00:00' },
@@ -115,16 +115,16 @@ describe('MonitorSession', () => {
         // the same directory: part of the session
         { pid: 705, ppid: 700, name: 'codex', cmd: 'codex exec', cwd: '/work', etime: '04:00:00' },
         // started from the home directory, both of them: home is not a shared repository
-        { pid: 800, name: 'nvim', cmd: 'nvim', cwd: home, etime: '05:00:00' },
+        { pid: 800, name: 'kak', cmd: 'kak', cwd: home, etime: '05:00:00' },
         { pid: 801, ppid: 800, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-hub', etime: '05:00:00' },
         { pid: 802, ppid: 800, name: 'claude', cmd: 'claude', cwd: home, etime: '04:00:00' },
         { pid: 803, ppid: 800, name: 'claude', cmd: 'claude', cwd: `${home}/work/other`, etime: '04:00:00' },
         // started from '/', both of them: '/' is not a shared repository either
-        { pid: 900, name: 'nvim', cmd: 'nvim', cwd: '/', etime: '05:00:00' },
+        { pid: 900, name: 'kak', cmd: 'kak', cwd: '/', etime: '05:00:00' },
         { pid: 901, ppid: 900, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-hub', etime: '05:00:00' },
         { pid: 902, ppid: 900, name: 'claude', cmd: 'claude', cwd: '/', etime: '04:00:00' },
         // nothing known about where either of them works: not known to be the same directory
-        { pid: 950, name: 'nvim', cmd: 'nvim', etime: '05:00:00' },
+        { pid: 950, name: 'kak', cmd: 'kak', etime: '05:00:00' },
         { pid: 951, ppid: 950, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-hub', etime: '05:00:00' },
         { pid: 952, ppid: 950, name: 'codex', cmd: 'codex', etime: '04:00:00' },
       ],
@@ -145,7 +145,7 @@ describe('MonitorSession', () => {
     try {
       const h = createHarness({
         procs: [
-          { pid: 800, name: 'nvim', cmd: 'nvim', cwd: home, etime: '05:00:00' },
+          { pid: 800, name: 'kak', cmd: 'kak', cwd: home, etime: '05:00:00' },
           { pid: 801, ppid: 800, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-hub', etime: '05:00:00' },
           { pid: 802, ppid: 800, name: 'claude', cmd: 'claude', cwd: home, etime: '04:00:00' },
         ],
@@ -977,5 +977,19 @@ describe('MonitorSession', () => {
     h.monitor.emit('process-frozen', { pid: 1, status: 'FROZEN', cmd: 'x', memoryMb: 0, reason: 'r' });
     expect(onEvent).not.toHaveBeenCalled();
     expect(h.monitor.listenerCount('scan-complete')).toBe(0);
+  });
+
+  it('E2: offers neither kill plan nor pause targets for vim on mcp-ideas.md inside GNU screen', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 200, ppid: 1, pgid: 200, name: 'SCREEN', cmd: 'SCREEN -S work', cwd: '/work/current-repo', etime: '03:00:00' },
+        { pid: 201, ppid: 200, pgid: 201, name: '-zsh', cmd: '-zsh', cwd: '/work/current-repo', etime: '03:00:00' },
+        { pid: 202, ppid: 201, pgid: 202, name: 'vim', cmd: 'vim ~/notes/mcp-ideas.md', cwd: '/work/current-repo', etime: '01:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+    expect(h.session.getKillPlan(200)).toBeNull();
+    expect(h.session.getKillPlan(202)).toBeNull();
+    expect(h.session.getPauseTargets()).toEqual([]);
   });
 });

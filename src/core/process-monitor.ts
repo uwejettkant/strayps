@@ -659,7 +659,7 @@ export class ProcessMonitor extends EventEmitter {
       pid: raw.pid,
       ppid: raw.ppid,
       name: raw.name,
-      cmd: formatReadableCmd(raw.name, raw.cmd ?? raw.name),
+      cmd: formatReadableCmd(raw.name, raw.cmd ?? raw.name, { isAgent: category === 'agent' }),
       cwd: displayCwd,
       category,
       cpu: activity.cpu,

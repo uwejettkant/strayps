@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createDemoProcesses } from '../src/cli/demo.js';
 import { ProcessMonitor } from '../src/core/process-monitor.js';
 import { STALE_QUIET_SEC } from '../src/core/processes/classify.js';
 import { isAppOrTerminal } from '../src/core/processes/recognition.js';
@@ -1027,5 +1028,348 @@ describe('ProcessMonitor: what an agent started', () => {
     );
     const list = await monitor.scan(Date.now());
     expect(list.map((p) => p.pid)).toEqual([100]);
+  });
+});
+
+describe('program-identity recognition and exclusion hardening (P1 + P3)', () => {
+  const terminalTab: RawProcessInfo[] = [
+    { pid: 70, ppid: 1, name: '/Applications/Warp.app/Contents/MacOS/stable', cmd: '/Applications/Warp.app/Contents/MacOS/stable' },
+    { pid: 71, ppid: 70, name: '-zsh', cmd: '-zsh' },
+  ];
+
+  it('E1: never recognizes shells, inline code, arguments or substring collisions as MCP servers', async () => {
+    const { monitor } = setup([
+      ...terminalTab,
+      { pid: 101, ppid: 71, name: 'sh', cmd: 'sh -c "echo mcp && sleep 60"', cwd: REPO, etime: '05:00' },
+      { pid: 102, ppid: 71, name: 'sh', cmd: 'sh -c "npx @modelcontextprotocol/server-filesystem ."', cwd: REPO, etime: '05:00' },
+      { pid: 103, ppid: 71, name: 'bash', cmd: 'bash -lc "rg mcp src/"', cwd: REPO, etime: '05:00' },
+      { pid: 104, ppid: 71, name: 'tail', cmd: 'tail -f /Users/dev/notes/mcp-notes.md', cwd: REPO, etime: '05:00' },
+      { pid: 105, ppid: 71, name: 'node', cmd: 'node /work/app/server.js --docs ~/mcp-notes.md', cwd: REPO, etime: '05:00' },
+      { pid: 106, ppid: 71, name: 'node', cmd: 'node -e "console.log(\'mcp\')"', cwd: REPO, etime: '05:00' },
+      { pid: 107, ppid: 71, name: 'python3', cmd: 'python3 -c "import mcp; print(1)"', cwd: REPO, etime: '05:00' },
+      { pid: 108, ppid: 71, name: 'npx', cmd: 'npx -c "echo mcp"', cwd: REPO, etime: '05:00' },
+      { pid: 116, ppid: 71, name: 'npx', cmd: 'npx -c "mcp-check --dry-run"', cwd: REPO, etime: '05:00' },
+      { pid: 109, ppid: 71, name: 'npx', cmd: 'npx -y cowsay https://mcp.example.com/sse', cwd: REPO, etime: '05:00' },
+      { pid: 110, ppid: 71, name: 'uv', cmd: 'uv run --directory /Users/dev/mcp-docs python /work/app/main.py', cwd: REPO, etime: '05:00' },
+      { pid: 111, ppid: 71, name: 'npm', cmd: 'npm run dev -- --mcp-debug', cwd: REPO, etime: '05:00' },
+      { pid: 115, ppid: 71, name: 'pnpm', cmd: 'pnpm --dir /Users/dev/mcp-docs exec node /work/app/index.js', cwd: REPO, etime: '05:00' },
+      // Substring collisions in user paths and unrelated binaries
+      { pid: 112, ppid: 71, name: 'node', cmd: 'node /Users/mcpherson/app/index.js', cwd: REPO, etime: '05:00' },
+      { pid: 113, ppid: 71, name: 'mcpp', cmd: '/usr/bin/mcpp input.c', cwd: REPO, etime: '05:00' },
+      { pid: 114, ppid: 71, name: 'mcproxy', cmd: '/usr/sbin/mcproxy -f /etc/mcproxy.conf', cwd: REPO, etime: '05:00' },
+    ]);
+
+    const t0 = 5_000_000;
+    for (const offsetMs of [0, 46_000, 3_600_000]) {
+      expect(await monitor.scan(t0 + offsetMs), `+${offsetMs}ms`).toEqual([]);
+    }
+  });
+
+  it('E2: never turns vim on mcp-ideas.md or its GNU screen host into an MCP server or agent', async () => {
+    const { monitor } = setup([
+      { pid: 200, ppid: 1, pgid: 200, name: 'SCREEN', cmd: 'SCREEN -S work', cwd: REPO, etime: '03:00:00' },
+      { pid: 201, ppid: 200, pgid: 201, name: '-zsh', cmd: '-zsh', cwd: REPO, etime: '03:00:00' },
+      { pid: 202, ppid: 201, pgid: 202, name: 'vim', cmd: 'vim ~/notes/mcp-ideas.md', cwd: REPO, etime: '01:00:00' },
+      { pid: 203, ppid: 201, pgid: 203, name: 'node', cmd: 'node /work/current-repo/server.js', cwd: REPO, etime: '01:00:00' },
+      // Also when screen runs in ~
+      { pid: 210, ppid: 1, pgid: 210, name: '/usr/bin/screen', cmd: '/usr/bin/screen -S home', cwd: '/Users/dev', etime: '03:00:00' },
+      { pid: 211, ppid: 210, pgid: 211, name: 'bash', cmd: 'bash', cwd: '/Users/dev', etime: '03:00:00' },
+      { pid: 212, ppid: 211, pgid: 212, name: 'vim', cmd: 'vim /Users/dev/notes/mcp-ideas.md', cwd: '/Users/dev', etime: '01:00:00' },
+    ]);
+
+    const t0 = 5_000_000;
+    for (const offsetMs of [0, 46_000, 3_600_000]) {
+      expect(await monitor.scan(t0 + offsetMs), `+${offsetMs}ms`).toEqual([]);
+      expect(monitor.getPauseTargets()).toEqual([]);
+    }
+  });
+
+  it('E3: never turns systemd --user into an agent, never lists desktop siblings, and does not shield its MCP servers from STALE', async () => {
+    const { monitor } = setup([
+      { pid: 60, ppid: 1, pgid: 60, name: 'systemd', cmd: '/lib/systemd/systemd --user', etime: '5-00:00:00' },
+      // An MCP server directly under systemd --user (and one through a shell)
+      mcp(61, 60, { pgid: 61, etime: '10:00:00', cpuTimeSec: 0.4 }),
+      { pid: 62, ppid: 60, pgid: 62, name: 'sh', cmd: '/bin/sh -c exec-mcp', etime: '10:00:00' },
+      mcp(63, 62, { pgid: 62, cwd: OTHER, etime: '10:00:00', cpuTimeSec: 0.4 }),
+      // Desktop session processes under systemd --user must never become child processes
+      { pid: 64, ppid: 60, pgid: 64, name: 'gnome-shell', cmd: '/usr/bin/gnome-shell', etime: '5-00:00:00' },
+      { pid: 65, ppid: 60, pgid: 65, name: 'firefox', cmd: '/usr/lib/firefox/firefox', etime: '4-00:00:00' },
+      { pid: 66, ppid: 60, pgid: 66, name: 'pipewire', cmd: '/usr/bin/pipewire', etime: '5-00:00:00' },
+    ]);
+
+    const t0 = 5_000_000;
+    for (const offsetMs of [0, 46_000]) {
+      const list = await monitor.scan(t0 + offsetMs);
+      expect(list.map((p) => p.pid).sort((a, b) => a - b)).toEqual([61, 63]);
+      expect(list.every((p) => p.category === 'mcp' && p.agentPid === undefined && p.host === undefined)).toBe(true);
+    }
+    const staleList = await monitor.scan(t0 + STALE_QUIET_SEC * 1000);
+    expect(staleList.map((p) => p.pid).sort((a, b) => a - b)).toEqual([61, 63]);
+    expect(staleList.find((p) => p.pid === 61)?.status).toBe('STALE');
+    expect(staleList.find((p) => p.pid === 63)?.status).toBe('STALE');
+  });
+
+  it('E4: never recognizes vim or tail on claude-code paths as agents and never shortens their command line to claude-code', async () => {
+    const { monitor } = setup([
+      ...terminalTab,
+      // Standalone user processes reading files under a claude-code path
+      { pid: 301, ppid: 71, name: 'vim', cmd: 'vim /Users/dev/Projekte/claude-code/README.md', cwd: REPO, etime: '10:00' },
+      { pid: 302, ppid: 71, name: 'tail', cmd: 'tail -f /Users/dev/.local/claude-code/debug.log', cwd: REPO, etime: '10:00' },
+      { pid: 303, ppid: 71, name: '/usr/bin/vim', cmd: '/usr/bin/vim /Users/dev/.vscode/extensions/anthropic.claude-code-2.1.0/README.md', cwd: REPO, etime: '10:00' },
+      { pid: 304, ppid: 71, name: 'less', cmd: 'less /Users/dev/.vscode/extensions/anthropic.claude-code/resources/native-binary/claude', cwd: REPO, etime: '10:00' },
+      { pid: 305, ppid: 71, name: 'node', cmd: 'node /Users/dev/app/server.js --log /Users/dev/claude-code/debug.log', cwd: REPO, etime: '10:00' },
+      // Same commands started by a real agent: listed as child, never promoted to agent or shortened to claude-code
+      agent(310, REPO, { ppid: 71, cpu: 1 }),
+      { pid: 311, ppid: 310, name: 'tail', cmd: 'tail -f /Users/dev/.local/claude-code/debug.log', cwd: REPO, etime: '02:00' },
+      { pid: 312, ppid: 310, name: 'vim', cmd: 'vim /Users/dev/Projekte/claude-code/README.md', cwd: REPO, etime: '02:00' },
+    ]);
+
+    const t0 = 5_000_000;
+    for (const offsetMs of [0, 46_000, 3_600_000]) {
+      const list = await monitor.scan(t0 + offsetMs);
+      const byPid = new Map(list.map((p) => [p.pid, p]));
+      for (const pid of [301, 302, 303, 304, 305]) {
+        expect(byPid.has(pid), `standalone PID ${pid}`).toBe(false);
+      }
+      expect(byPid.get(310)).toMatchObject({ category: 'agent' });
+      expect(byPid.get(311)).toMatchObject({
+        category: 'child',
+        agentPid: 310,
+        cmd: 'tail -f /Users/dev/.local/claude-code/debug.log',
+      });
+      expect(byPid.get(312)).toMatchObject({
+        category: 'child',
+        agentPid: 310,
+        cmd: 'vim /Users/dev/Projekte/claude-code/README.md',
+      });
+    }
+  });
+
+  it('recognizes screen, zellij, mosh-server, systemd and terminal editors in isAppOrTerminal without breaking real agents inside them', async () => {
+    for (const prog of ['screen', 'SCREEN', '/usr/bin/screen', 'zellij', 'mosh-server', 'systemd', '/lib/systemd/systemd', 'vim', 'nvim', 'emacs', 'hx']) {
+      expect(isAppOrTerminal({ name: prog, cmd: `${prog} --flag` }), prog).toBe(true);
+    }
+    for (const other of ['screenplay', 'systemd-journald', 'vim-server', 'emacsclient-wrapper']) {
+      expect(isAppOrTerminal({ name: other, cmd: other }), other).toBe(false);
+    }
+
+    const { monitor } = setup([
+      // Multiplexers and mosh-server host MCP servers as NON_APP_HOSTS (not agents, still STALE when old & idle)
+      { pid: 400, ppid: 1, pgid: 400, name: 'SCREEN', cmd: 'SCREEN -S dev', etime: '2-00:00:00' },
+      { pid: 401, ppid: 400, pgid: 401, name: 'zsh', cmd: '-zsh', etime: '2-00:00:00' },
+      mcp(402, 401, { pgid: 402, etime: '10:00:00', cpuTimeSec: 0.4 }),
+      { pid: 410, ppid: 1, pgid: 410, name: 'zellij', cmd: 'zellij --server /tmp/z', etime: '2-00:00:00' },
+      { pid: 411, ppid: 410, pgid: 411, name: 'zsh', cmd: '-zsh', etime: '2-00:00:00' },
+      mcp(412, 411, { pgid: 412, etime: '10:00:00', cpuTimeSec: 0.4 }),
+      { pid: 420, ppid: 1, pgid: 420, name: 'mosh-server', cmd: 'mosh-server new -s', etime: '2-00:00:00' },
+      { pid: 421, ppid: 420, pgid: 421, name: 'bash', cmd: '-bash', etime: '2-00:00:00' },
+      mcp(422, 421, { pgid: 422, etime: '10:00:00', cpuTimeSec: 0.4 }),
+      // Terminal editors starting MCP servers (e.g. mcphub.nvim, Emacs MCP) never become agents,
+      // and their sibling LSP/buffers never become child processes
+      ...terminalTab,
+      { pid: 430, ppid: 71, pgid: 430, name: 'nvim', cmd: 'nvim src/index.ts', cwd: REPO, etime: '10:00:00' },
+      mcp(431, 430, { pgid: 431, etime: '10:00:00', cpuTimeSec: 0.4 }),
+      { pid: 432, ppid: 430, pgid: 432, name: 'typescript-language-server', cmd: 'typescript-language-server --stdio', cwd: REPO, etime: '10:00:00' },
+      { pid: 440, ppid: 71, pgid: 440, name: 'emacs', cmd: 'emacs -nw', cwd: REPO, etime: '10:00:00' },
+      mcp(441, 440, { pgid: 441, etime: '10:00:00', cpuTimeSec: 0.4 }),
+      { pid: 450, ppid: 71, pgid: 450, name: 'hx', cmd: 'hx src/index.ts', cwd: REPO, etime: '10:00:00' },
+      mcp(451, 450, { pgid: 451, etime: '10:00:00', cpuTimeSec: 0.4 }),
+      // Counter-direction: a real coding agent running inside nvim's :terminal is still an agent and pause target
+      { pid: 460, ppid: 430, pgid: 460, name: 'zsh', cmd: '-zsh', cwd: REPO, etime: '01:00:00' },
+      agent(461, REPO, { ppid: 460, pgid: 461, cpu: 1, etime: '01:00:00' }),
+    ]);
+
+    const t0 = 5_000_000;
+    await monitor.scan(t0);
+    await monitor.scan(t0 + 46_000);
+    const byPid = new Map((await monitor.scan(t0 + STALE_QUIET_SEC * 1000)).map((p) => [p.pid, p]));
+
+    for (const forbidden of [400, 410, 420, 430, 432, 440, 450]) {
+      expect(byPid.has(forbidden), `PID ${forbidden} must not be listed`).toBe(false);
+    }
+    expect(byPid.get(402)).toMatchObject({ category: 'mcp', host: 'screen', status: 'STALE', agentPid: undefined });
+    expect(byPid.get(412)).toMatchObject({ category: 'mcp', host: 'zellij', status: 'STALE', agentPid: undefined });
+    expect(byPid.get(422)).toMatchObject({ category: 'mcp', host: 'mosh', status: 'STALE', agentPid: undefined });
+    // Terminal editors inherit the enclosing terminal host and do not shield MCP servers from STALE
+    for (const pid of [431, 441, 451]) {
+      expect(byPid.get(pid), `PID ${pid}`).toMatchObject({ category: 'mcp', host: 'terminal', status: 'STALE', agentPid: undefined });
+    }
+    expect(byPid.get(461)).toMatchObject({ category: 'agent', inWatchedRepo: true, pauseTarget: true });
+  });
+
+  it('counter-direction: still recognizes real MCP servers (launchers, interpreters, binaries, local builds, fastmcp), Rule-3 agents, real claude-code and demo processes', async () => {
+    const { monitor } = setup([
+      ...terminalTab,
+      // Rule-3 unknown agent (agy shape) with npm exec wrapper -> local build MCP server
+      { pid: 500, ppid: 71, name: 'agy', cmd: '/Users/dev/.local/bin/agy', cwd: REPO, cpu: 1, etime: '20:00' },
+      { pid: 501, ppid: 500, name: 'npm', cmd: 'npm exec -y dataforseo-mcp-server@latest', cwd: REPO, etime: '20:00' },
+      { pid: 502, ppid: 501, name: 'node', cmd: 'node /Users/dev/tools/gsc-mcp/dist/index.js --stdio', cwd: REPO, etime: '20:00' },
+      // Direct package launchers & interpreters & own binaries
+      { pid: 510, ppid: 71, name: 'node', cmd: 'npx -y @modelcontextprotocol/server-filesystem /work/repo', cwd: REPO, etime: '10:00' },
+      { pid: 511, ppid: 71, name: 'npx', cmd: 'npx --yes mcp-remote https://mcp.example.com/sse', cwd: REPO, etime: '10:00' },
+      { pid: 512, ppid: 71, name: 'npx', cmd: 'npx -p @modelcontextprotocol/server-everything server --stdio', cwd: REPO, etime: '10:00' },
+      { pid: 513, ppid: 71, name: 'npx', cmd: 'npx --package=@modelcontextprotocol/server-everything server', cwd: REPO, etime: '10:00' },
+      { pid: 514, ppid: 71, name: 'pnpx', cmd: 'pnpx @modelcontextprotocol/server-memory', cwd: REPO, etime: '10:00' },
+      { pid: 515, ppid: 71, name: 'bunx', cmd: 'bunx @modelcontextprotocol/server-memory', cwd: REPO, etime: '10:00' },
+      { pid: 516, ppid: 71, name: 'pnpm', cmd: 'pnpm dlx @modelcontextprotocol/server-memory', cwd: REPO, etime: '10:00' },
+      { pid: 517, ppid: 71, name: 'yarn', cmd: 'yarn dlx @modelcontextprotocol/server-memory', cwd: REPO, etime: '10:00' },
+      { pid: 518, ppid: 71, name: 'uvx', cmd: 'uvx mcp-server-git --repository /work/repo', cwd: REPO, etime: '10:00' },
+      { pid: 519, ppid: 71, name: 'uvx', cmd: 'uvx --from fastmcp fastmcp run server.py', cwd: REPO, etime: '10:00' },
+      { pid: 520, ppid: 71, name: 'uv', cmd: 'uv run python -m mcp_server_time', cwd: REPO, etime: '10:00' },
+      { pid: 521, ppid: 71, name: 'uv', cmd: 'uv run /opt/gsc-mcp/server.py', cwd: REPO, etime: '10:00' },
+      { pid: 522, ppid: 71, name: 'pipx', cmd: 'pipx run mcp-server-fetch', cwd: REPO, etime: '10:00' },
+      { pid: 523, ppid: 71, name: 'npm', cmd: 'npm exec -y dataforseo-mcp-server@latest', cwd: REPO, etime: '10:00' },
+      { pid: 524, ppid: 71, name: 'mcp-server-git', cmd: '/usr/local/bin/mcp-server-git --stdio', cwd: REPO, etime: '10:00' },
+      { pid: 525, ppid: 71, name: 'python3', cmd: 'python3 -m mcp_server_git --repository /work/repo', cwd: REPO, etime: '10:00' },
+      { pid: 526, ppid: 71, name: 'python3', cmd: 'python3 -m fastmcp', cwd: REPO, etime: '10:00' },
+      { pid: 527, ppid: 71, name: 'automcp', cmd: '/usr/local/bin/automcp --stdio', cwd: REPO, etime: '10:00' },
+      { pid: 528, ppid: 71, name: 'node', cmd: 'node /Users/dev/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js', cwd: REPO, etime: '10:00' },
+      { pid: 529, ppid: 71, name: 'node', cmd: 'node /usr/local/bin/npx -y @modelcontextprotocol/server-filesystem .', cwd: REPO, etime: '10:00' },
+      { pid: 530, ppid: 71, name: 'node', cmd: 'node /opt/homebrew/lib/node_modules/npm/bin/npm-cli.js exec dataforseo-mcp-server', cwd: REPO, etime: '10:00' },
+      { pid: 531, ppid: 71, name: 'uv', cmd: 'uv tool run mcp-server-fetch', cwd: REPO, etime: '10:00' },
+      { pid: 532, ppid: 71, name: 'npm', cmd: 'npm --yes exec -- @modelcontextprotocol/server-github', cwd: REPO, etime: '10:00' },
+      // Real Claude Code installs
+      { pid: 540, ppid: 71, name: 'node', cmd: 'node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js --model claude-sonnet-5-5', cwd: REPO, etime: '10:00' },
+      { pid: 541, ppid: 71, name: 'claude', cmd: '/Users/dev/.vscode/extensions/anthropic.claude-code/resources/native-binary/claude --model=claude-sonnet-5-5', cwd: REPO, etime: '10:00' },
+      { pid: 542, ppid: 71, name: 'claude', cmd: '/Users/dev/Library/Application Support/Claude/claude-code/2.1.308/claude.app/Contents/MacOS/claude --model=claude-sonnet-5-5', cwd: REPO, etime: '10:00' },
+    ]);
+
+    const t0 = 5_000_000;
+    for (const offsetMs of [0, 46_000, 3_600_000]) {
+      const byPid = new Map((await monitor.scan(t0 + offsetMs)).map((p) => [p.pid, p]));
+      expect(byPid.get(500), `agy at +${offsetMs}ms`).toMatchObject({ category: 'agent', detectedBy: 'mcp-client' });
+      expect(byPid.has(501)).toBe(false);
+      expect(byPid.get(502)).toMatchObject({ category: 'mcp', agentPid: 500 });
+      for (let pid = 510; pid <= 532; pid++) {
+        expect(byPid.get(pid), `MCP PID ${pid} at +${offsetMs}ms`).toMatchObject({ category: 'mcp' });
+      }
+      for (const pid of [540, 541, 542]) {
+        expect(byPid.get(pid), `Claude Code PID ${pid} at +${offsetMs}ms`).toMatchObject({
+          category: 'agent',
+          detectedBy: 'name',
+          cmd: 'claude-code (claude-sonnet-5-5)',
+        });
+      }
+    }
+
+    // Demo process table stays unchanged
+    const { monitor: demoMonitor } = setup(createDemoProcesses(REPO));
+    const demoByPid = new Map((await demoMonitor.scan(t0)).map((p) => [p.pid, p]));
+    expect([...demoByPid.keys()].sort((a, b) => a - b)).toEqual([31877, 31902, 48110, 48210, 48244]);
+    expect(demoByPid.get(48110)?.category).toBe('agent');
+    expect(demoByPid.get(48210)).toMatchObject({ category: 'mcp', agentPid: 48110 });
+    expect(demoByPid.get(48244)).toMatchObject({ category: 'mcp', agentPid: 48110 });
+    expect(demoByPid.get(31877)?.category).toBe('agent');
+    expect(demoByPid.get(31902)).toMatchObject({ category: 'mcp', status: 'FROZEN' });
+  });
+
+  it('stays linear-time on very long command lines (100,000 chars)', async () => {
+    const pad = 'a'.repeat(50_000);
+    const { monitor } = setup([
+      { pid: 701, ppid: 1, name: 'node', cmd: `node /Users/${pad}mcpherson/app.js --arg ${pad}`, etime: '01:00' },
+      { pid: 702, ppid: 1, name: 'claude', cmd: `/Users/${pad}/claude-code/bin/claude --arg ${pad}`, cwd: REPO, etime: '01:00' },
+      { pid: 703, ppid: 1, name: 'npx', cmd: `npx -y ${pad}-tool --arg ${pad}`, etime: '01:00' },
+    ]);
+    const started = performance.now();
+    const list = await monitor.scan(5_000_000);
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(list.map((p) => [p.pid, p.category])).toEqual([[702, 'agent']]);
+  });
+
+  it('handles spaced macOS executable and script paths (fnm, Application Support, My Projects) for agents, MCP servers and dev servers (safety review M1)', async () => {
+    const fnmNode = '/Users/dev/Library/Application Support/fnm/node-versions/v22.12.0/installation/bin/node';
+    const fnmNpx = '/Users/dev/Library/Application Support/fnm/node-versions/v22.12.0/installation/bin/npx';
+    const { monitor } = setup([
+      ...terminalTab,
+      // Claude Code via fnm (spaced interpreter executable)
+      { pid: 801, ppid: 71, name: fnmNode, cmd: `${fnmNode} /opt/claude/node_modules/@anthropic-ai/claude-code/cli.js --model claude-sonnet-5-5`, cwd: REPO, etime: '10:00' },
+      // Local MCP server via fnm (spaced interpreter executable)
+      { pid: 802, ppid: 71, name: fnmNode, cmd: `${fnmNode} /Users/dev/tools/gsc-mcp/dist/index.js --stdio`, cwd: REPO, etime: '10:00' },
+      // npx MCP server via fnm (spaced package-launcher executable)
+      { pid: 803, ppid: 71, name: fnmNpx, cmd: `${fnmNpx} -y @modelcontextprotocol/server-filesystem .`, cwd: REPO, etime: '10:00' },
+      // MCP server in spaced script path (Claude Desktop Extensions)
+      { pid: 804, ppid: 71, name: '/opt/homebrew/bin/node', cmd: '/opt/homebrew/bin/node /Users/dev/Library/Application Support/Claude/Claude Extensions/local.mcp-server/dist/index.js --stdio', cwd: REPO, etime: '10:00' },
+      // Claude Code in spaced script path (fnm global lib)
+      { pid: 805, ppid: 71, name: '/opt/homebrew/bin/node', cmd: '/opt/homebrew/bin/node /Users/dev/Library/Application Support/fnm/node-versions/v22.12.0/installation/lib/node_modules/@anthropic-ai/claude-code/cli.js --model claude-sonnet-5-5', cwd: REPO, etime: '10:00' },
+      // Dev server in spaced script path under an agent
+      { pid: 806, ppid: 801, name: '/opt/homebrew/bin/node', cmd: '/opt/homebrew/bin/node /Users/dev/My Projects/app/node_modules/.bin/vite --port 5173', cwd: REPO, cpu: 0, etime: '10:00' },
+      // Counter-direction: non-MCP tool with spaced directory argument must not join across arguments
+      { pid: 807, ppid: 71, name: '/opt/homebrew/bin/node', cmd: '/opt/homebrew/bin/node /Users/dev/app/my-cli notes/mcp-notes.md', cwd: REPO, etime: '10:00' },
+      { pid: 808, ppid: 71, name: '/opt/homebrew/bin/node', cmd: '/opt/homebrew/bin/node /Users/dev/app/node_modules/.bin/tsx src/mcp-docs.ts', cwd: REPO, etime: '10:00' },
+      // Spaced script followed by a relative .ts/.js argument must stop at the script end
+      { pid: 809, ppid: 71, name: '/opt/homebrew/bin/node', cmd: '/opt/homebrew/bin/node /Users/dev/My Projects/app/node_modules/.bin/tsx src/mcp-docs.ts', cwd: REPO, etime: '10:00' },
+      { pid: 810, ppid: 71, name: 'node', cmd: 'node /Users/dev/My Projects/linter/check.js src/claude.ts', cwd: REPO, etime: '10:00' },
+    ]);
+
+    const t0 = 5_000_000;
+    for (const offsetMs of [0, 46_000, 3_600_000]) {
+      const byPid = new Map((await monitor.scan(t0 + offsetMs)).map((p) => [p.pid, p]));
+      expect(byPid.get(801), `fnm claude-code +${offsetMs}ms`).toMatchObject({ category: 'agent', detectedBy: 'name', cmd: 'claude-code (claude-sonnet-5-5)' });
+      expect(byPid.get(802), `fnm gsc-mcp +${offsetMs}ms`).toMatchObject({ category: 'mcp' });
+      expect(byPid.get(803), `fnm npx mcp +${offsetMs}ms`).toMatchObject({ category: 'mcp' });
+      expect(byPid.get(804), `spaced script mcp +${offsetMs}ms`).toMatchObject({ category: 'mcp' });
+      expect(byPid.get(805), `spaced script claude-code +${offsetMs}ms`).toMatchObject({ category: 'agent', detectedBy: 'name', cmd: 'claude-code (claude-sonnet-5-5)' });
+      expect(byPid.get(806), `spaced script vite +${offsetMs}ms`).toMatchObject({ category: 'child', status: 'ACTIVE', reason: 'Running dev server in current repository (10m 0s)' });
+      expect(byPid.has(807)).toBe(false);
+      expect(byPid.has(808)).toBe(false);
+      expect(byPid.has(809)).toBe(false);
+      expect(byPid.has(810)).toBe(false);
+    }
+  });
+
+  it('rejects bundled/attached inline-code flags, symlink relative-arg crossings, and uv -p python paths while supporting deno/bun/python flags (safety review M2 + m1–m3)', async () => {
+    const { monitor } = setup([
+      ...terminalTab,
+      // M2: bundled and attached inline-code flags must never produce agents or MCP servers
+      { pid: 901, ppid: 71, name: 'node', cmd: 'node -pe claude + 1', cwd: REPO, etime: '05:00' },
+      { pid: 902, ppid: 71, name: 'python3', cmd: 'python3 -cimport claude as c', cwd: REPO, etime: '05:00' },
+      { pid: 903, ppid: 71, name: 'node', cmd: "node --eval=import claude from './x'", cwd: REPO, etime: '05:00' },
+      { pid: 904, ppid: 71, name: 'node', cmd: 'node -pe mcp + 1', cwd: REPO, etime: '05:00' },
+      { pid: 905, ppid: 71, name: 'python3', cmd: 'python3 -uc mcp.run()', cwd: REPO, etime: '05:00' },
+      { pid: 906, ppid: 71, name: 'python3', cmd: 'python3 -cimport mcp; print(1)', cwd: REPO, etime: '05:00' },
+      { pid: 907, ppid: 71, name: 'npx', cmd: 'npx --call=echo mcp', cwd: REPO, etime: '05:00' },
+      { pid: 908, ppid: 71, name: 'npx', cmd: 'npx -yc mcp-check --dry-run', cwd: REPO, etime: '05:00' },
+      // m2: symlinked binary + relative/tab argument must never cross into arguments
+      { pid: 909, ppid: 71, name: 'less', cmd: '/usr/bin/pager docs/claude-code/less', cwd: REPO, etime: '05:00' },
+      { pid: 910, ppid: 71, name: 'dash', cmd: '/bin/sh ./gsc-mcp/dash', cwd: REPO, etime: '05:00' },
+      { pid: 911, ppid: 71, name: 'less', cmd: '/usr/bin/pager\t/Users/dev/claude-code/less', cwd: REPO, etime: '05:00' },
+      // m3 negative: value-taking flags must not leak as script/package
+      { pid: 912, ppid: 71, name: 'node', cmd: 'node --env-file /Users/dev/mcp/.env /work/app/server.js', cwd: REPO, etime: '05:00' },
+      { pid: 913, ppid: 71, name: 'uv', cmd: 'uv run -p /Users/dev/mcp-venv/bin/python /work/app/main.py', cwd: REPO, etime: '05:00' },
+      // m1 + m3 positive: deno run, bun run/x, python -W/-X/-m attached, node --env-file
+      { pid: 920, ppid: 71, name: 'deno', cmd: 'deno run -A /opt/gsc-mcp/main.ts', cwd: REPO, etime: '10:00' },
+      { pid: 921, ppid: 71, name: 'deno', cmd: 'deno run --allow-net jsr:@modelcontextprotocol/server-fetch', cwd: REPO, etime: '10:00' },
+      { pid: 922, ppid: 71, name: 'bun', cmd: 'bun run /opt/gsc-mcp/index.ts', cwd: REPO, etime: '10:00' },
+      { pid: 923, ppid: 71, name: 'bun', cmd: 'bun x @modelcontextprotocol/server-memory', cwd: REPO, etime: '10:00' },
+      { pid: 924, ppid: 71, name: 'bun', cmd: 'bun /opt/gsc-mcp/index.ts', cwd: REPO, etime: '10:00' },
+      { pid: 925, ppid: 71, name: 'python3', cmd: 'python3 -W ignore /opt/gsc-mcp/server.py', cwd: REPO, etime: '10:00' },
+      { pid: 926, ppid: 71, name: 'python3', cmd: 'python3 -X utf8 -mmcp_server_git', cwd: REPO, etime: '10:00' },
+      { pid: 927, ppid: 71, name: 'node', cmd: 'node --env-file .env /opt/gsc-mcp/index.js', cwd: REPO, etime: '10:00' },
+      // m2 positive: macOS path containing " - " (VS Code Insiders) still shortens Claude Code
+      {
+        pid: 928,
+        ppid: 71,
+        name: 'claude',
+        cmd: '/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/extensions/anthropic.claude-code/resources/native-binary/claude --model=claude-sonnet-5-5',
+        cwd: REPO,
+        etime: '10:00',
+      },
+    ]);
+
+    const t0 = 5_000_000;
+    for (const offsetMs of [0, 46_000, 3_600_000]) {
+      const byPid = new Map((await monitor.scan(t0 + offsetMs)).map((p) => [p.pid, p]));
+      for (let pid = 901; pid <= 913; pid++) {
+        expect(byPid.has(pid), `false positive PID ${pid} at +${offsetMs}ms`).toBe(false);
+      }
+      for (let pid = 920; pid <= 927; pid++) {
+        expect(byPid.get(pid), `positive MCP PID ${pid} at +${offsetMs}ms`).toMatchObject({ category: 'mcp' });
+      }
+      expect(byPid.get(928), `VS Code Insiders Claude Code at +${offsetMs}ms`).toMatchObject({
+        category: 'agent',
+        detectedBy: 'name',
+        cmd: 'claude-code (claude-sonnet-5-5)',
+      });
+    }
   });
 });

@@ -1,12 +1,64 @@
-// What a command line says a process is: its executable and, for an interpreter, its script.
-// Agent names are matched against these exactly, never as a substring of the command line.
+// What a command line says a process is: its executable and, for an interpreter or package
+// launcher, its script or launched package. Agent, MCP and dev-server checks match against this
+// identity, never as a substring of arbitrary arguments.
 
 import type { RawProcessInfo } from './types.js';
 
 /** Programs that run a script: the script's name is the program's real name. */
 export const INTERPRETER = /^(node|nodejs|bun|deno|ruby|tsx|ts-node|python(\d+(\.\d+)*)?)$/;
-const OPTIONS_WITH_VALUE = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader']);
-const INLINE_CODE_OPTIONS = new Set(['-e', '--eval', '-p', '--print', '-c']);
+const OPTIONS_WITH_VALUE = new Set([
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--env-file',
+  '-W',
+  '-X',
+]);
+
+/** Package launchers whose first positional argument is the package or command they run. */
+const DIRECT_PACKAGE_LAUNCHERS = new Set(['npx', 'npx-cli', 'pnpx', 'bunx', 'uvx']);
+const SUBCOMMAND_PACKAGE_LAUNCHERS: Readonly<Record<string, ReadonlySet<string>>> = {
+  npm: new Set(['exec']),
+  'npm-cli': new Set(['exec']),
+  pnpm: new Set(['dlx', 'exec']),
+  yarn: new Set(['dlx', 'exec']),
+  pipx: new Set(['run']),
+  uv: new Set(['run']),
+  deno: new Set(['run']),
+  bun: new Set(['run', 'x']),
+};
+/** Launcher flags whose value names the launched package itself (`-p` is `--python` on uv/uvx). */
+const LAUNCHER_PACKAGE_FLAGS = new Set(['-p', '--package', '--from']);
+/** Launcher flags taking a non-package value (directories, extra deps, registries). */
+const LAUNCHER_VALUE_FLAGS = new Set([
+  '-C',
+  '--cwd',
+  '--dir',
+  '--directory',
+  '--prefix',
+  '--project',
+  '--filter',
+  '--with',
+  '--with-editable',
+  '--with-requirements',
+  '--python',
+  '--spec',
+  '--index-url',
+  '--extra-index-url',
+  '--registry',
+  '--cache',
+  '--userconfig',
+  '--node-options',
+]);
+
+/** Claude Code install paths, matched only against the executable or interpreter script. */
+const CLAUDE_CODE_INSTALL = /\/claude-code\/|anthropic\.claude-code|\/native-binary\/claude(?:$|\/)/i;
+/** Standard Unix bin paths never contain spaces, so never scan past them into relative arguments. */
+const STANDARD_BIN_PATH = /^\/(?:usr\/(?:local\/)?s?bin|s?bin|opt\/homebrew\/s?bin)\/[^/\s]+$/i;
+const SCRIPT_FILE_EXT = /\.(?:m?js|cjs|m?ts|cts|py|rb)$/i;
+const COMPLETE_SCRIPT_PATH = /\/(?:\.bin|bin)\/|\.(?:m?js|cjs|m?ts|cts|py|rb)$/i;
 
 /** Lower-case file name of a path; a login shell shows up as "-zsh". */
 export function baseName(value: string): string {
@@ -19,6 +71,113 @@ function stripScriptExtension(name: string): string {
 }
 
 /**
+ * The executable path at the start of `cmd`, preserving macOS spaces (such as "Application Support"
+ * or "Visual Studio Code - Insiders.app") when `name` is the short binary name, without crossing
+ * into tabs, options (` -x` / ` --x`), separate paths (` /`, ` ./`, ` ../`, ` ~/`) or relative
+ * arguments behind standard `/bin` / `/usr/bin` symlinks.
+ */
+function executablePathInCmd(name: string, cmd: string): string {
+  const trimmed = cmd.trim();
+  if (!trimmed) return '';
+  if (name.includes('/') && (trimmed === name || trimmed.startsWith(`${name} `) || trimmed.startsWith(`${name}\t`))) {
+    return name;
+  }
+  const first = trimmed.split(/\s+/, 1)[0] ?? '';
+  const shortName = baseName(name);
+  if (
+    shortName &&
+    !name.includes('/') &&
+    trimmed.startsWith('/') &&
+    baseName(first) !== shortName &&
+    !STANDARD_BIN_PATH.test(first)
+  ) {
+    let end = trimmed.length;
+    for (const sep of ['\t', ' /', ' ./', ' ../', ' ~/']) {
+      const idx = trimmed.indexOf(sep);
+      if (idx !== -1 && idx < end) end = idx;
+    }
+    // CLI options look like ` -x` or ` --flag`, never ` - ` (as in "Visual Studio Code - Insiders.app")
+    for (let pos = trimmed.indexOf(' -'); pos !== -1 && pos < end; pos = trimmed.indexOf(' -', pos + 2)) {
+      if (pos + 2 < trimmed.length && trimmed[pos + 2] !== ' ') {
+        end = pos;
+        break;
+      }
+    }
+    const prefix = trimmed.slice(0, end);
+    const prefixLower = prefix.toLowerCase();
+    const needle = `/${shortName}`;
+    for (let pos = prefixLower.indexOf(needle); pos !== -1; pos = prefixLower.indexOf(needle, pos + 1)) {
+      const after = pos + needle.length;
+      if (after === prefix.length || prefix[after] === ' ' || prefix[after] === '\t') {
+        return prefix.slice(0, after);
+      }
+    }
+  }
+  return first;
+}
+
+/** Splits `cmd` into `[executable, ...rest]` while preserving spaces inside the executable path. */
+function splitCommandArgs(name: string, cmd: string): string[] {
+  const trimmed = cmd.trim();
+  if (!trimmed) return [];
+  const execPath = executablePathInCmd(name, trimmed);
+  if (!execPath) return trimmed.split(/\s+/).filter(Boolean);
+  const rest = trimmed.slice(execPath.length).trim();
+  return rest ? [execPath, ...rest.split(/\s+/).filter(Boolean)] : [execPath];
+}
+
+function isInterpreterInlineFlag(arg: string): boolean {
+  if (arg === '--eval' || arg === '--print' || arg.startsWith('--eval=') || arg.startsWith('--print=')) return true;
+  if (arg.length >= 2 && arg[0] === '-' && arg[1] !== '-') {
+    return arg.startsWith('-e') || arg.startsWith('-p') || arg.startsWith('-c') || /^-[a-zA-Z]+[epc]$/.test(arg);
+  }
+  return false;
+}
+
+function isLauncherInlineFlag(arg: string): boolean {
+  if (arg === '--call' || arg.startsWith('--call=')) return true;
+  if (arg.length >= 2 && arg[0] === '-' && arg[1] !== '-') {
+    return arg.startsWith('-c') || /^-[a-zA-Z]+c$/.test(arg);
+  }
+  return false;
+}
+
+/**
+ * Rejoins a script path that `ps` split on spaces (e.g. `~/Library/Application Support/.../index.js`
+ * or `~/My Projects/app/node_modules/.bin/vite`) without ever crossing into flags or other arguments.
+ */
+function joinSpacedScript(args: string[], startIndex: number): { path: string; module: false; index: number } {
+  const first = args[startIndex];
+  if (!first.startsWith('/') || COMPLETE_SCRIPT_PATH.test(first)) {
+    return { path: first, module: false, index: startIndex };
+  }
+  let lastEnd = startIndex;
+  for (let j = startIndex + 1; j < args.length; j++) {
+    const tok = args[j];
+    if (
+      tok.startsWith('-') ||
+      tok.startsWith('/') ||
+      tok.startsWith('~') ||
+      tok.startsWith('./') ||
+      tok.startsWith('../') ||
+      tok.includes('://') ||
+      !tok.includes('/')
+    ) {
+      break;
+    }
+    if (SCRIPT_FILE_EXT.test(tok) || tok.includes('/.bin/') || tok.includes('/bin/')) {
+      lastEnd = j;
+      break;
+    }
+  }
+  return {
+    path: lastEnd > startIndex ? args.slice(startIndex, lastEnd + 1).join(' ') : first,
+    module: false,
+    index: lastEnd,
+  };
+}
+
+/**
  * The names a process runs as: its executable and, when that is an interpreter (node, python, ...),
  * the script or module it runs. Used to match agent names exactly instead of by substring, which
  * catches unrelated programs ("codex-mcp-server", "aider-stats.js").
@@ -28,7 +187,7 @@ export function programNames(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): string[
   const executable = baseName(raw.name);
   if (executable) names.add(stripScriptExtension(executable));
 
-  const args = (raw.cmd ?? '').trim().split(/\s+/).filter(Boolean);
+  const args = splitCommandArgs(raw.name, raw.cmd ?? '');
   const first = args.length > 0 ? baseName(args[0]) : '';
   if (first) names.add(stripScriptExtension(first));
 
@@ -39,20 +198,101 @@ export function programNames(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): string[
   return Array.from(names);
 }
 
-/** The script (or `-m` module) an interpreter runs, from its arguments. */
-export function interpreterScript(args: string[]): { path: string; module: boolean } | undefined {
+/** The script (or `-m` module) an interpreter runs, from its arguments, with its arg index. */
+export function interpreterScript(args: string[]): { path: string; module: boolean; index: number } | undefined {
   for (let i = 1; i < args.length; i++) {
     const arg = args[i];
-    if (INLINE_CODE_OPTIONS.has(arg)) return undefined;
-    if (arg === '-m') return args[i + 1] ? { path: args[i + 1], module: true } : undefined;
+    if (arg === '--') return args[i + 1] ? joinSpacedScript(args, i + 1) : undefined;
+    if (arg === '-m') return args[i + 1] ? { path: args[i + 1], module: true, index: i + 1 } : undefined;
+    if (arg.startsWith('-m') && arg.length > 2) return { path: arg.slice(2), module: true, index: i };
     if (OPTIONS_WITH_VALUE.has(arg)) {
       i += 1;
       continue;
     }
+    if ((arg.startsWith('-W') || arg.startsWith('-X') || arg.startsWith('-r')) && arg.length > 2) continue;
+    if (isInterpreterInlineFlag(arg)) return undefined;
     if (arg.startsWith('-')) continue;
-    return { path: arg, module: false };
+    return joinSpacedScript(args, i);
   }
   return undefined;
+}
+
+/**
+ * The package or command a package launcher (`npx`, `npm exec`, `uvx`, `uv run`, `pnpm dlx`,
+ * `deno run`, `bun run`, `bun x`, ...) starts, ignoring trailing arguments (such as URLs passed
+ * to `npx mcp-remote https://...`). Shells (`sh`, `bash`, `zsh`) are never package launchers.
+ */
+function launcherTargets(args: string[], startIndex: number): string[] {
+  const launcher = stripScriptExtension(baseName(args[startIndex] ?? ''));
+  let i = startIndex + 1;
+  if (!DIRECT_PACKAGE_LAUNCHERS.has(launcher)) {
+    const allowed = SUBCOMMAND_PACKAGE_LAUNCHERS[launcher];
+    if (!allowed) return [];
+    while (i < args.length && args[i].startsWith('-')) {
+      const flag = args[i];
+      if (flag === '--') return [];
+      if (LAUNCHER_VALUE_FLAGS.has(flag)) i += 2;
+      else i += 1;
+    }
+    const sub = args[i]?.toLowerCase();
+    if (launcher === 'uv' && sub === 'tool' && args[i + 1]?.toLowerCase() === 'run') {
+      i += 2;
+    } else if (sub && allowed.has(sub)) {
+      i += 1;
+    } else {
+      return [];
+    }
+  }
+
+  const uvPythonShortFlag = launcher === 'uv' || launcher === 'uvx';
+  const targets: string[] = [];
+  const addCommand = (pos: number): void => {
+    const token = args[pos];
+    if (!token) return;
+    if (INTERPRETER.test(baseName(token))) {
+      targets.push(token);
+      const script = interpreterScript(args.slice(pos));
+      if (script) targets.push(script.path);
+    } else {
+      targets.push(joinSpacedScript(args, pos).path);
+    }
+  };
+
+  for (; i < args.length; i++) {
+    const arg = args[i];
+    if (isLauncherInlineFlag(arg)) return targets;
+    if (arg === '--') {
+      addCommand(i + 1);
+      return targets;
+    }
+    if (uvPythonShortFlag && arg === '-p') {
+      i += 1;
+      continue;
+    }
+    if (LAUNCHER_PACKAGE_FLAGS.has(arg)) {
+      if (args[i + 1]) targets.push(args[i + 1]);
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--package=') || arg.startsWith('--from=')) {
+      const eq = arg.indexOf('=');
+      if (eq + 1 < arg.length) targets.push(arg.slice(eq + 1));
+      continue;
+    }
+    if (LAUNCHER_VALUE_FLAGS.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('-')) continue;
+    addCommand(i);
+    return targets;
+  }
+  return targets;
+}
+
+function isPackageLauncher(name: string): boolean {
+  const stripped = stripScriptExtension(name);
+  return DIRECT_PACKAGE_LAUNCHERS.has(stripped) || Object.hasOwn(SUBCOMMAND_PACKAGE_LAUNCHERS, stripped);
 }
 
 /**
@@ -61,7 +301,7 @@ export function interpreterScript(args: string[]): { path: string; module: boole
  * arguments, was taken for the IDE and so for no agent at all (scenario pass, 20.11.2026).
  */
 export function programIdentity(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): string {
-  const args = (raw.cmd ?? '').trim().split(/\s+/).filter(Boolean);
+  const args = splitCommandArgs(raw.name, raw.cmd ?? '');
   // On macOS `name` is the full path of the executable (ps comm), spaces included
   const parts = [raw.name, args[0] ?? ''];
   if (INTERPRETER.test(baseName(args[0] ?? '')) || INTERPRETER.test(baseName(raw.name))) {
@@ -69,4 +309,83 @@ export function programIdentity(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): stri
     if (script) parts.push(script.path);
   }
   return parts.join(' ');
+}
+
+/**
+ * Parts of a process's own identity for MCP recognition: its executable, its interpreter script or
+ * module path, and the launched package/command for package launchers (`npx`, `npm exec`, `uvx`,
+ * `deno run`, `bun run`, ...). Never trailing arguments or inline shell strings.
+ */
+export function mcpIdentityParts(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): string[] {
+  const args = splitCommandArgs(raw.name, raw.cmd ?? '');
+  const first = args[0] ?? '';
+  const firstBase = baseName(first);
+  const parts: string[] = [];
+  if (raw.name) parts.push(raw.name);
+  if (first) parts.push(first);
+
+  let resolvedLauncher = false;
+  if (isPackageLauncher(firstBase)) {
+    const targets = launcherTargets(args, 0);
+    if (targets.length > 0) {
+      parts.push(...targets);
+      resolvedLauncher = true;
+    }
+  }
+  if (!resolvedLauncher && INTERPRETER.test(firstBase)) {
+    const script = interpreterScript(args);
+    if (script) {
+      parts.push(script.path);
+      if (isPackageLauncher(baseName(script.path))) {
+        parts.push(...launcherTargets(args, script.index));
+      }
+    }
+  }
+  return parts;
+}
+
+/**
+ * True when the process's own executable or interpreter script lies inside a Claude Code install.
+ * Arguments (such as `vim .../claude-code/README.md` or `tail -f .../claude-code/debug.log`) are
+ * never checked.
+ */
+export function isClaudeCodeInstall(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): boolean {
+  if (CLAUDE_CODE_INSTALL.test(raw.name)) return true;
+  const args = splitCommandArgs(raw.name, raw.cmd ?? '');
+  const first = args[0] ?? '';
+  if (first && CLAUDE_CODE_INSTALL.test(first)) return true;
+  const firstBase = baseName(first);
+  if (INTERPRETER.test(firstBase)) {
+    const script = interpreterScript(args);
+    if (script && CLAUDE_CODE_INSTALL.test(script.path)) return true;
+  }
+  return false;
+}
+
+/**
+ * The resolved program/script name and its immediate subcommand, for dev-server matching.
+ * Never inspects flags or arguments after the immediate subcommand.
+ */
+export function programCommand(
+  raw: Pick<RawProcessInfo, 'name' | 'cmd'>,
+): { file: string; program: string; subcommand?: string } | undefined {
+  const args = splitCommandArgs(raw.name, raw.cmd ?? '');
+  const firstBase = baseName(args[0] ?? '');
+  if (INTERPRETER.test(firstBase)) {
+    const script = interpreterScript(args);
+    if (!script) return undefined;
+    const file = baseName(script.path);
+    return {
+      file,
+      program: script.module ? file : stripScriptExtension(file),
+      subcommand: args[script.index + 1]?.toLowerCase(),
+    };
+  }
+  const file = firstBase || baseName(raw.name);
+  if (!file) return undefined;
+  return {
+    file,
+    program: stripScriptExtension(file),
+    subcommand: args[1]?.toLowerCase(),
+  };
 }

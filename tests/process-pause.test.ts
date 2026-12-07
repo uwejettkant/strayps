@@ -1477,4 +1477,54 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
     expect(kills.map((k) => k.pid)).toEqual([100, 110]);
     monitor.resumePaused();
   });
+
+  it('never holds screen, zellij, mosh-server, systemd or terminal editors an agent runs, before or during pause', async () => {
+    const editorsAndHosts: Array<{ name: string; cmd: string }> = [
+      { name: 'SCREEN', cmd: 'SCREEN -S work' },
+      { name: 'zellij', cmd: 'zellij attach dev' },
+      { name: 'mosh-server', cmd: 'mosh-server new' },
+      { name: 'systemd', cmd: '/lib/systemd/systemd --user' },
+      { name: 'vim', cmd: 'vim ~/notes/mcp-ideas.md' },
+      { name: 'nvim', cmd: 'nvim src/index.ts' },
+      { name: 'emacs', cmd: 'emacs -nw' },
+      { name: 'hx', cmd: 'hx src/index.ts' },
+    ];
+
+    for (const { name, cmd } of editorsAndHosts) {
+      const { monitor, kills, procs, alive } = setup([
+        agent(100, REPO, { cpu: 1 }),
+        { pid: 110, ppid: 100, name, cmd, cwd: REPO, etime: '05:00' },
+        { pid: 111, ppid: 110, name: 'node', cmd: 'node /work/current-repo/lsp.js', cwd: REPO, etime: '05:00' },
+      ]);
+      await monitor.scan(1_000);
+      expect(monitor.getPauseTargets().map((t) => t.pid), name).toEqual([100]);
+      const asked = monitor.getPauseTargets();
+      // Same program started while the pause question is open: also never held
+      procs.push(
+        { pid: 120, ppid: 100, name, cmd, cwd: REPO, etime: '00:01' },
+        { pid: 121, ppid: 120, name: 'node', cmd: 'node worker.js', cwd: REPO, etime: '00:01' },
+      );
+      alive.add(120).add(121);
+      expect(monitor.pauseTargets(asked), name).toEqual({
+        pids: [100],
+        gone: [],
+        notAsked: [],
+        alsoHeld: [],
+        belowEnding: [],
+        notHeld: [],
+      });
+      expect(kills.map((k) => k.pid), name).toEqual([100]);
+      monitor.resumePaused();
+    }
+  });
+
+  it('E4: keeps the real command of an unlisted child process referencing claude-code in the pause target list', async () => {
+    const { monitor } = setup([
+      agent(100, REPO, { cpu: 1 }),
+      { pid: 105, ppid: 100, name: 'tail', cmd: 'tail -f /Users/dev/.local/claude-code/debug.log', cwd: REPO, etime: '00:01' },
+    ]);
+    await monitor.scan(1_000);
+    const target = monitor.getPauseTargets().find((t) => t.pid === 105);
+    expect(target?.cmd).toBe('tail -f /Users/dev/.local/claude-code/debug.log');
+  });
 });
