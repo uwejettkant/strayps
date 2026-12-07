@@ -6,11 +6,13 @@ import {
   formatElapsedTime,
   parseCpuTime,
   parseElapsedTime,
+  parseProcStatCpuTime,
   parsePsOutput,
   PS_COMM_ARGS,
   PS_MAIN_ARGS,
   psFoundNothing,
   readProcessTable,
+  resolveSystemBin,
 } from '../src/core/processes/system.js';
 import type { RawProcessInfo } from '../src/core/processes/types.js';
 
@@ -100,6 +102,30 @@ describe('CPU time from ps', () => {
     expect(parseCpuTime('1:23.45x')).toBeUndefined();
     expect(parseCpuTime('x1:23')).toBeUndefined();
   });
+
+  it('reads centisecond CPU time from Linux /proc/<pid>/stat, even when comm contains spaces and parentheses', () => {
+    // Fields: pid (comm) state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime ...
+    expect(parseProcStatCpuTime('1234 (node) S 1 1234 1234 0 -1 4194304 10 0 0 0 142 38 0 0 20 0 1 0 1000', 100)).toBeCloseTo(1.8);
+    expect(
+      parseProcStatCpuTime('5678 (Web Content (1)) R 100 5678 100 0 -1 4194304 0 0 0 0 12 3 0 0 20 0', 100),
+    ).toBeCloseTo(0.15);
+    expect(parseProcStatCpuTime('9 (idle) S 1 9 9 0 -1 0 0 0 0 0 0 0 0 0', 100)).toBe(0);
+    expect(parseProcStatCpuTime('9 (custom-hz) S 1 9 9 0 -1 0 0 0 0 0 250 50', 250)).toBeCloseTo(1.2);
+    // Malformed, truncated, or invalid clkTck never passes for zero CPU time
+    expect(parseProcStatCpuTime('')).toBeUndefined();
+    expect(parseProcStatCpuTime('1234 no-parens S 1 2 3 4 5 6 7 8 9 10 11 12')).toBeUndefined();
+    expect(parseProcStatCpuTime('1234 (short) S 1 2 3')).toBeUndefined();
+    expect(parseProcStatCpuTime('1234 (bad) S 1 2 3 4 5 6 7 8 9 10 -1 5')).toBeUndefined();
+    expect(parseProcStatCpuTime('1234 (node) S 1 2 3 4 5 6 7 8 9 10 5 5', 0)).toBeUndefined();
+  });
+});
+
+describe('resolving system utilities', () => {
+  it('picks the first existing full path and falls back to the bare command name when none exist', () => {
+    expect(resolveSystemBin(['/usr/bin/ps', '/bin/ps'], 'ps', (p) => p === '/bin/ps')).toBe('/bin/ps');
+    expect(resolveSystemBin(['/usr/bin/ps', '/bin/ps'], 'ps', (p) => p === '/usr/bin/ps')).toBe('/usr/bin/ps');
+    expect(resolveSystemBin(['/usr/bin/ps', '/bin/ps'], 'ps', () => false)).toBe('ps');
+  });
 });
 
 describe('elapsed time as ps prints it', () => {
@@ -161,19 +187,57 @@ describe('working directory resolution', () => {
     expect(Array.from(parseLsofCwdOutput('n/stray\np100\nn/work/repo\n').entries())).toEqual([[100, '/work/repo']]);
   });
 
-  it('reads /proc/<pid>/cwd on Linux without spawning lsof', async () => {
+  it('rejects Linux lsof permission diagnostics and deleted directories while keeping valid paths with parentheses', () => {
+    // Measured on Ubuntu 24.04 (07.12.2026): non-root lsof on PID 1 exits 0 and prints a
+    // readlink diagnostic on stdout, which was accepted as a working directory.
+    const out = [
+      'p1',
+      'n/proc/1/cwd (readlink: Permission denied)',
+      'p2',
+      'n/proc/2/cwd (stat: No such file or directory)',
+      'p3',
+      'n/tmp/removed-dir (deleted)',
+      'p4',
+      'n/work/app (v2)',
+      'p5',
+      'nrelative/not-a-path',
+    ].join('\n');
+    expect(Array.from(parseLsofCwdOutput(out).entries())).toEqual([[4, '/work/app (v2)']]);
+  });
+
+  it('reads /proc/<pid>/cwd on Linux without spawning lsof, even when every PID is unreadable, in "/" or deleted', async () => {
     const asked: string[] = [];
     const map = await resolveProcessCwds(
-      [100, 200, 300],
+      [100, 200, 300, 400],
       (target) => {
         asked.push(target);
         if (target === '/proc/200/cwd') throw new Error('EACCES');
-        return target === '/proc/100/cwd' ? '/work/repo' : '/';
+        if (target === '/proc/300/cwd') return '/';
+        if (target === '/proc/400/cwd') return '/tmp/removed-worktree (deleted)';
+        return '/work/repo';
       },
       'linux',
     );
-    expect(asked).toEqual(['/proc/100/cwd', '/proc/200/cwd', '/proc/300/cwd']);
+    expect(asked).toEqual(['/proc/100/cwd', '/proc/200/cwd', '/proc/300/cwd', '/proc/400/cwd']);
     expect(Array.from(map.entries())).toEqual([[100, '/work/repo']]);
+
+    // When all PIDs resolve to "/" or throw EACCES (cwdMap.size === 0), Linux must NOT fall back
+    // to lsof (which takes ~700 ms on Docker hosts and prints Permission denied on stdout).
+    const lsofFallback = async () => {
+      throw new Error('lsof fallback must not be called when /proc is available on Linux');
+    };
+    const empty = await resolveProcessCwds(
+      [1, 2, 3],
+      (target) => {
+        if (target === '/proc/1/cwd') throw new Error('EACCES');
+        if (target === '/proc/2/cwd') return '/';
+        return '/tmp/gone (deleted)';
+      },
+      'linux',
+      () => true,
+      lsofFallback,
+    );
+    expect(empty.size).toBe(0);
   });
 
   it('returns an empty map for an empty PID list', async () => {

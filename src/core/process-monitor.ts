@@ -13,6 +13,7 @@ import {
   findMcpClient,
   hostOnTheWay,
   IGNORED_SYSTEM_PATTERNS,
+  isSystemdUser,
   LAUNCHER_NAMES,
   recognizeProcess,
 } from './processes/recognition.js';
@@ -602,10 +603,18 @@ export class ProcessMonitor extends EventEmitter {
 
     const host = detectHost(raw, tree);
 
-    // Check whether this process (or its parent wrapper) has a living parent agent
+    // Check whether this process (or its parent wrapper) has a living parent agent.
+    // An orphan adopted by Linux `systemd --user` (pgid !== pid) has lost its real parent even
+    // though `systemd --user` itself is alive in the process table (Linux verification, 07.12.2026).
+    const parent = raw.ppid ? tree.get(raw.ppid) : undefined;
+    const adoptedBySubreaper = Boolean(parent && isSystemdUser(parent));
+    const orphanedUnderSubreaper = adoptedBySubreaper && raw.pgid !== undefined && raw.pgid !== raw.pid;
     const grandparent = raw.ppid ? tree.parentOf(raw.ppid) : undefined;
     const hasLiveParentChain = Boolean(
-      raw.ppid && tree.has(raw.ppid) && (!grandparent || grandparent === 1 || tree.has(grandparent)),
+      !orphanedUnderSubreaper &&
+        raw.ppid &&
+        tree.has(raw.ppid) &&
+        (!grandparent || grandparent === 1 || tree.has(grandparent)),
     );
 
     // Pause holds the agents of this repository and what they started, nothing else:
@@ -638,6 +647,7 @@ export class ProcessMonitor extends EventEmitter {
         belongsToWatchedRepo,
         host,
         hasLiveParentChain,
+        adoptedBySubreaper,
         elapsedSec,
         formattedUptime,
         hasCpuActivity: activity.hasCpuActivity,

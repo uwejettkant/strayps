@@ -91,6 +91,31 @@ describe('process status rules', () => {
     expect(classifyStatus({ ...orphan, hasCpuActivity: true }, limits).status).toBe('ACTIVE');
   });
 
+  it('calls an orphan adopted by Linux systemd --user FROZEN only when it left its process group, and never an agent', () => {
+    const subreaperOrphan = facts({
+      category: 'mcp',
+      ppid: 770,
+      pgid: 300,
+      adoptedBySubreaper: true,
+      hasLiveParentChain: false,
+      cwd: undefined,
+      displayCwd: undefined,
+      elapsedSec: 60,
+      formattedUptime: '1m 0s',
+    });
+    expect(classifyStatus(subreaperOrphan, limits)).toEqual({
+      status: 'FROZEN',
+      reason: 'Orphaned: its parent is gone (reparented to systemd --user), running for 1m 0s',
+    });
+    // a service systemd --user started itself leads its own group
+    expect(classifyStatus({ ...subreaperOrphan, pgid: subreaperOrphan.pid }, limits).status).not.toBe('FROZEN');
+    expect(classifyStatus({ ...subreaperOrphan, pgid: undefined }, limits).status).not.toBe('FROZEN');
+    expect(classifyStatus({ ...subreaperOrphan, category: 'agent' }, limits).status).not.toBe('FROZEN');
+    expect(classifyStatus({ ...subreaperOrphan, elapsedSec: limits.mcpSilenceTimeoutSec }, limits).status).toBe('FROZEN');
+    expect(classifyStatus({ ...subreaperOrphan, elapsedSec: limits.mcpSilenceTimeoutSec - 1 }, limits).status).not.toBe('FROZEN');
+    expect(classifyStatus({ ...subreaperOrphan, hasCpuActivity: true }, limits).status).toBe('ACTIVE');
+  });
+
   it('uses the configured thresholds, never the defaults', () => {
     // a lower age setting makes a 2 h session old enough, a higher one keeps a 7 h session young
     const hourly: ClassifyLimits = { ...limits, staleSessionSec: 3600 };
