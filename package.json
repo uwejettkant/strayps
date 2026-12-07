@@ -58,7 +58,7 @@
   "dependencies": {
     "@hono/node-server": "^2.1.11",
     "commander": "^12.1.0",
-    "hono": "^4.13.20",
+    "hono": "^4.13.23",
     "ps-list": "^9.0.0"
   },
   "devDependencies": {
