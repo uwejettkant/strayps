@@ -2,7 +2,7 @@
 // signals a process. The monitor gets these functions as defaults; tests and the demo inject fakes
 // instead (AGENTS.md, section 2, rule 1).
 
-import { execFile, execFileSync } from 'node:child_process';
+import { type ChildProcess, execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RawProcessInfo } from './types.js';
@@ -281,11 +281,19 @@ export interface HelperOptions {
   maxBuffer?: number;
 }
 
+/** A helper program strayps runs, from its start until Node has reaped it. */
+interface RunningHelper {
+  child: ChildProcess;
+  file: string;
+  /** Its call has given up on it, and it has not ended yet: stuck, also on SIGKILL (in the kernel). */
+  givenUp: boolean;
+}
+
 /**
- * The PIDs of the helper programs strayps runs right now, from their start until Node has reaped
- * them: until then no other process can have the PID.
+ * The helper programs strayps runs right now, by PID, from their start until Node has reaped them:
+ * until then no other process can have the PID.
  */
-const runningHelpers = new Set<number>();
+const runningHelpers = new Map<number, RunningHelper>();
 
 /**
  * True while `pid` is a helper program strayps runs for a scan. A helper can get the PID of a
@@ -296,15 +304,19 @@ export function isScanHelper(pid: number): boolean {
   return runningHelpers.has(pid);
 }
 
+/** The error of a call refused because an earlier one of the same program still runs. */
+const EARLIER_CALL_RUNS = 'an earlier call did not end after its timeout';
+
 /**
  * Runs a helper program of a scan (`ps`, `lsof`, `footprint`) and gives its output, known by its
  * PID while it runs (`isScanHelper`). It never waits longer than `timeoutMs` and the grace period:
  * at the timeout the helper gets SIGTERM, after the grace period SIGKILL, and the call rejects then
  * also when the helper has not ended (stuck in the kernel) or a process it started keeps its output
  * open. A `ps` without a timeout froze the scan silently, and the list it kept never counted as
- * outdated (audit 5.10, 30.11.2026). On a failure the error carries what the helper printed
- * (`stdout`, `stderr`), as the promise form of execFile does: lsof prints the PIDs it could read
- * before it fails.
+ * outdated (audit 5.10, 30.11.2026). While a helper the call gave up on still runs, the same program
+ * is not started again: the call rejects at once. On a failure the error carries what the helper
+ * printed (`stdout`, `stderr`), as the promise form of execFile does: lsof prints the PIDs it could
+ * read before it fails.
  */
 export function runHelper(
   file: string,
@@ -313,36 +325,56 @@ export function runHelper(
 ): Promise<{ stdout: string; stderr: string }> {
   // execFile's own default; passed as undefined, it would lift the limit
   const { timeoutMs, killGraceMs = HELPER_KILL_GRACE_MS, env, maxBuffer = 1024 * 1024 } = options;
+  // A helper stuck in the kernel ends on no signal. Started again for every scan and stuck again,
+  // they piled up until the user's process limit was reached (safety review, 07.12.2026)
+  for (const helper of runningHelpers.values()) {
+    if (helper.file === file && helper.givenUp) return Promise.reject(new Error(EARLIER_CALL_RUNS));
+  }
   const timedOut = (): Error => new Error(`timed out after ${timeoutMs / 1000} s`);
   return new Promise((resolve, reject) => {
     let settled = false;
     let expired = false;
+    let pid: number | undefined;
+    let timer: NodeJS.Timeout | undefined;
     let grace: NodeJS.Timeout | undefined;
-    const child = execFile(file, [...args], { encoding: 'utf8', env, maxBuffer }, (err, stdout, stderr) => {
+    // The first answer settles the call. A helper not reaped by then (its entry is still there) is
+    // given up on: it stays known by its PID until it ends, and its program is not started again
+    const settle = (): boolean => {
+      if (settled) return false;
+      settled = true;
       clearTimeout(timer);
       clearTimeout(grace);
-      if (settled) return;
-      settled = true;
+      const entry = pid === undefined ? undefined : runningHelpers.get(pid);
+      if (entry && entry.child === child) entry.givenUp = true;
+      return true;
+    };
+    const child = execFile(file, [...args], { encoding: 'utf8', env, maxBuffer }, (err, stdout, stderr) => {
+      if (!settle()) return;
       if (err) reject(Object.assign(expired ? timedOut() : err, { stdout, stderr }));
       else resolve({ stdout, stderr });
     });
     // Known from here on, before anything else can run; forgotten once Node has reaped it ('exit')
-    const pid = child.pid;
+    pid = child.pid;
     if (pid !== undefined) {
-      runningHelpers.add(pid);
-      child.once('exit', () => runningHelpers.delete(pid));
+      const own = pid;
+      runningHelpers.set(own, { child, file, givenUp: false });
+      child.once('exit', () => {
+        // Only its own entry: between the reaping and this event other callbacks can run, and a
+        // helper started in them can have the PID already (safety review, 07.12.2026)
+        if (runningHelpers.get(own)?.child === child) runningHelpers.delete(own);
+      });
     }
     // `kill` goes to the handle of this child, and does nothing once Node has reaped it: never to a
     // process that got its PID since
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       expired = true;
       child.kill('SIGTERM');
+      // a SIGTERM that failed (EPERM) has settled the call already
+      if (settled) return;
       grace = setTimeout(() => {
         // a stopped helper acts on SIGTERM only once it runs again
         child.kill('SIGKILL');
-        if (settled) return;
-        settled = true;
-        reject(timedOut());
+        if (settle()) reject(timedOut());
       }, killGraceMs);
     }, timeoutMs);
   });
@@ -361,16 +393,31 @@ async function readWithPs(psBin: string, timeoutMs: number): Promise<RawProcessI
   return rows;
 }
 
-/** ps-list's own `ps` calls cannot be ended from here: at the timeout the scan stops waiting for them. */
+/** A ps-list call the scan gave up on while it still runs. */
+let psListGivenUp: Promise<unknown> | undefined;
+
+/**
+ * ps-list's own `ps` calls cannot be ended from here: at the timeout the scan stops waiting for
+ * them, and ps-list is not called again before that call has ended. Started again for every scan,
+ * stuck calls piled up (safety review, 07.12.2026).
+ */
 async function readWithPsList(timeoutMs: number): Promise<RawProcessInfo[]> {
+  if (psListGivenUp) throw new Error(EARLIER_CALL_RUNS);
   const psListMod = await import('ps-list');
-  const psList = psListMod.default;
+  const call = psListMod.default();
   let timer: NodeJS.Timeout | undefined;
   const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs / 1000} s`)), timeoutMs);
+    timer = setTimeout(() => {
+      psListGivenUp = call;
+      const forget = (): void => {
+        if (psListGivenUp === call) psListGivenUp = undefined;
+      };
+      call.then(forget, forget);
+      reject(new Error(`timed out after ${timeoutMs / 1000} s`));
+    }, timeoutMs);
   });
   try {
-    const list = await Promise.race([psList(), expired]);
+    const list = await Promise.race([call, expired]);
     return list.map((proc) => ({
       pid: proc.pid,
       ppid: proc.ppid,

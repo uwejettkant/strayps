@@ -12,8 +12,9 @@ import { makeTmpDir } from './harness.js';
  * - `hangs`: sleeps, as `ps` does reading the command line of a process stuck in the kernel.
  * - `ignores-sigterm`: sleeps and ignores SIGTERM, as a stopped process does until it runs again.
  * - `leaves-pipe-open`: sleeps, and a process it started keeps its output open for 3 s after it ends.
+ * - `floods`: prints 1.1 MB.
  */
-export type FakePsMode = 'answers' | 'hangs' | 'ignores-sigterm' | 'leaves-pipe-open';
+export type FakePsMode = 'answers' | 'hangs' | 'ignores-sigterm' | 'leaves-pipe-open' | 'floods';
 
 export interface FakePs {
   /** Absolute path of the stand-in. */
@@ -24,24 +25,30 @@ export interface FakePs {
   setTable: (main: string, comm: string) => void;
   /** PIDs of the calls since the last `setMode`, as the stand-in wrote them itself once it was ready. */
   pids: () => number[];
+  /** `LC_NUMERIC|LC_ALL|LC_CTYPE` as the last call saw them, `unset` for one that was not set. */
+  lastLocale: () => string;
 }
 
 export function makeFakePs(): FakePs {
   const dir = makeTmpDir('strayps-fake-ps-');
   const bin = path.join(dir, 'ps');
   const pidFile = path.join(dir, 'pids');
+  // Nothing but shell builtins until it is ready: each fork before that took time from the short
+  // timeouts of the tests, under load enough to end it before it ran
   fs.writeFileSync(
     bin,
     [
       '#!/bin/sh',
-      'dir=$(dirname "$0")',
-      'mode=$(cat "$dir/mode")',
-      // before the PID is written: a SIGTERM after that is ignored for sure
+      'dir=${0%/*}',
+      'read -r mode < "$dir/mode"',
       "[ \"$mode\" = ignores-sigterm ] && trap '' TERM",
+      'printf \'%s|%s|%s\\n\' "${LC_NUMERIC-unset}" "${LC_ALL-unset}" "${LC_CTYPE-unset}" > "$dir/locale"',
+      // last: a SIGTERM after this is ignored for sure
       'echo $$ >> "$dir/pids"',
       'case "$mode" in',
-      '  hangs|ignores-sigterm) exec sleep 10 ;;',
-      '  leaves-pipe-open) sleep 3 & exec sleep 10 ;;',
+      '  hangs|ignores-sigterm) exec sleep 5 ;;',
+      '  leaves-pipe-open) sleep 3 & exec sleep 5 ;;',
+      '  floods) exec head -c 1100000 /dev/zero ;;',
       'esac',
       'case "$4" in',
       '  pid,comm) cat "$dir/comm.txt" ;;',
@@ -52,7 +59,7 @@ export function makeFakePs(): FakePs {
     { mode: 0o755 },
   );
   const setMode = (mode: FakePsMode): void => {
-    fs.writeFileSync(path.join(dir, 'mode'), mode);
+    fs.writeFileSync(path.join(dir, 'mode'), `${mode}\n`);
     fs.rmSync(pidFile, { force: true });
   };
   const setTable = (main: string, comm: string): void => {
@@ -67,7 +74,8 @@ export function makeFakePs(): FakePs {
   setMode('answers');
   const pids = (): number[] =>
     fs.existsSync(pidFile) ? fs.readFileSync(pidFile, 'utf-8').trim().split('\n').filter(Boolean).map(Number) : [];
-  return { bin, setMode, setTable, pids };
+  const lastLocale = (): string => fs.readFileSync(path.join(dir, 'locale'), 'utf-8').trim();
+  return { bin, setMode, setTable, pids, lastLocale };
 }
 
 /** True once no process has this PID any more (signal 0 only checks; the kill guard lets it pass). */

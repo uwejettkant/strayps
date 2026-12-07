@@ -476,10 +476,10 @@ describe('MonitorSession', () => {
     expect(session.getKillPlan(300)?.listOutdated).toBe(false);
 
     ps.setMode('hangs');
-    timeoutMs = 300;
+    timeoutMs = 500;
     await monitor.scan();
     expect(session.getSnapshot().events[0].message).toBe(
-      'Process scan failed: process table could not be read (ps: timed out after 0.3 s)',
+      'Process scan failed: process table could not be read (ps: timed out after 0.5 s)',
     );
     expect(session.getSnapshot().processes.map((p) => p.pid).sort()).toEqual([300, 301]);
     expect(session.getKillPlan(300)?.listOutdated).toBe(true);

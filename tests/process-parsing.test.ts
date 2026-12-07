@@ -303,14 +303,23 @@ describe('the helper programs of a scan', () => {
     // as outdated (audit 5.10, 30.11.2026)
     const ps = makeFakePs();
     ps.setTable(MAIN, COMM);
-    expect((await readProcessTable(processTableSources(ps.bin, 2000), SELF)).map((row) => row.pid)).toEqual([SELF]);
+    const lcAllBefore = process.env.LC_ALL;
+    process.env.LC_ALL = 'de_DE.UTF-8';
+    try {
+      expect((await readProcessTable(processTableSources(ps.bin, 5000), SELF)).map((row) => row.pid)).toEqual([SELF]);
+    } finally {
+      if (lcAllBefore === undefined) delete process.env.LC_ALL;
+      else process.env.LC_ALL = lcAllBefore;
+    }
+    // numbers as "0.0", not "0,0" (de_DE dropped those lines); the character set stays the user's
+    expect(ps.lastLocale()).toBe('C|unset|de_DE.UTF-8');
 
     ps.setMode('hangs');
     const started = performance.now();
-    await expect(readProcessTable(processTableSources(ps.bin, 300), SELF)).rejects.toThrow(
-      'process table could not be read (ps: timed out after 0.3 s)',
+    await expect(readProcessTable(processTableSources(ps.bin, 500), SELF)).rejects.toThrow(
+      'process table could not be read (ps: timed out after 0.5 s)',
     );
-    expect(performance.now() - started).toBeLessThan(2000);
+    expect(performance.now() - started).toBeLessThan(2500);
     // both calls, for the table and for the program names
     expect(ps.pids()).toHaveLength(2);
     for (const pid of ps.pids()) expect(await goneWithin(pid, 2000)).toBe(true);
@@ -321,10 +330,10 @@ describe('the helper programs of a scan', () => {
     const ps = makeFakePs();
     ps.setMode('ignores-sigterm');
     const started = performance.now();
-    await expect(runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 300, killGraceMs: 200 })).rejects.toThrow(
-      'timed out after 0.3 s',
+    await expect(runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 500, killGraceMs: 200 })).rejects.toThrow(
+      'timed out after 0.5 s',
     );
-    expect(performance.now() - started).toBeLessThan(2000);
+    expect(performance.now() - started).toBeLessThan(2500);
     expect(ps.pids()).toHaveLength(1);
     expect(await goneWithin(ps.pids()[0], 2000)).toBe(true);
   });
@@ -333,11 +342,35 @@ describe('the helper programs of a scan', () => {
     const ps = makeFakePs();
     ps.setMode('leaves-pipe-open');
     const started = performance.now();
-    await expect(runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 300, killGraceMs: 200 })).rejects.toThrow(
-      'timed out after 0.3 s',
+    await expect(runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 500, killGraceMs: 200 })).rejects.toThrow(
+      'timed out after 0.5 s',
     );
     // the process it started keeps the output open for 3 s
-    expect(performance.now() - started).toBeLessThan(2000);
+    expect(performance.now() - started).toBeLessThan(2500);
+    expect(ps.pids()).toHaveLength(1);
+  });
+
+  it('starts no helper again while one it gave up on still runs: helpers stuck for good never pile up', async () => {
+    // A helper stuck in the kernel ends on no signal. Started again for every scan and stuck again,
+    // they piled up until the user's process limit was reached (safety review, 07.12.2026). Here the
+    // helper is given up on right as it gets SIGKILL, and asked for again before it has ended
+    const ps = makeFakePs();
+    ps.setMode('ignores-sigterm');
+    let stuck = 0;
+    const first = runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 500, killGraceMs: 200 });
+    const again = first.catch(() => {
+      [stuck] = ps.pids();
+      ps.setMode('answers');
+      return runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 2000 });
+    });
+    await expect(first).rejects.toThrow('timed out after 0.5 s');
+    await expect(again).rejects.toThrow('an earlier call did not end after its timeout');
+    expect(stuck).toBeGreaterThan(0);
+    expect(ps.pids()).toEqual([]);
+
+    // once it has ended, the program runs again
+    await vi.waitFor(() => expect(isScanHelper(stuck)).toBe(false));
+    await expect(runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 2000 })).resolves.toEqual({ stdout: '', stderr: '' });
     expect(ps.pids()).toHaveLength(1);
   });
 
@@ -356,6 +389,16 @@ describe('the helper programs of a scan', () => {
     await vi.waitFor(() => expect(isScanHelper(pid)).toBe(false));
   });
 
+  it('keeps the limit of 1 MiB of output that execFile has, unless the caller sets another', async () => {
+    const ps = makeFakePs();
+    ps.setMode('floods');
+    await expect(runHelper(ps.bin, [], { timeoutMs: 5000 })).rejects.toMatchObject({
+      code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+    });
+    const { stdout } = await runHelper(ps.bin, [], { timeoutMs: 5000, maxBuffer: 2 * 1024 * 1024 });
+    expect(stdout).toHaveLength(1_100_000);
+  });
+
   it('falls back to ps-list only where ps has no fixed path: ps-list runs ps from PATH', () => {
     // Under npx and npm scripts a repository's node_modules/.bin comes first in PATH, and a program
     // called ps there would be read as the process table (review, 20.11.2026; audit 5.10, 30.11.2026)
@@ -364,18 +407,23 @@ describe('the helper programs of a scan', () => {
     expect(processTableSources('ps').map((source) => source.name)).toEqual(['ps', 'ps-list']);
   });
 
-  it('stops waiting for ps-list too, where it is the fallback', async () => {
-    // its own ps calls cannot be ended from here; the scan only stops waiting for them
+  it('stops waiting for ps-list too, where it is the fallback, and starts no second call while the first runs', async () => {
+    // its own ps calls cannot be ended from here: started again for every scan, they piled up
+    // (safety review, 07.12.2026)
     const ps = makeFakePs();
     ps.setMode('hangs');
     const pathBefore = process.env.PATH;
     process.env.PATH = `${path.dirname(ps.bin)}:${pathBefore ?? ''}`;
     try {
-      const [, psList] = processTableSources('ps', 300);
+      const [, psList] = processTableSources('ps', 500);
       const started = performance.now();
-      await expect(psList.read()).rejects.toThrow('timed out after 0.3 s');
-      expect(performance.now() - started).toBeLessThan(2000);
-      expect(ps.pids().length).toBeGreaterThan(0);
+      await expect(psList.read()).rejects.toThrow('timed out after 0.5 s');
+      expect(performance.now() - started).toBeLessThan(2500);
+      const calls = ps.pids().length;
+      expect(calls).toBeGreaterThan(0);
+
+      await expect(psList.read()).rejects.toThrow('an earlier call did not end after its timeout');
+      expect(ps.pids()).toHaveLength(calls);
     } finally {
       if (pathBefore === undefined) delete process.env.PATH;
       else process.env.PATH = pathBefore;

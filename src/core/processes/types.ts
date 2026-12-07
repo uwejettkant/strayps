@@ -127,8 +127,9 @@ export interface PauseOutcome {
   belowEnding: number[];
   /**
    * Confirmed, or started by a confirmed agent while the question was open, and still there, but
-   * SIGSTOP failed (not permitted, or it exited just then): not held. A failed SIGSTOP left the
-   * process out of every list (audit P25, maintainer decision 30.11.2026).
+   * SIGSTOP failed (not permitted, or it exited just then), or was not sent because the PID is a
+   * helper program of strayps' own scan now: not held. A failed SIGSTOP left the process out of
+   * every list (audit P25, maintainer decision 30.11.2026).
    */
   notHeld: number[];
 }
