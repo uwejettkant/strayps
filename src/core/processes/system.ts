@@ -282,13 +282,29 @@ export interface HelperOptions {
 }
 
 /**
- * Runs a helper program of a scan (`ps`, `lsof`, `footprint`) and gives its output. It never waits
- * longer than `timeoutMs` and the grace period: at the timeout the helper gets SIGTERM, after the
- * grace period SIGKILL, and the call rejects then also when the helper has not ended (stuck in the
- * kernel) or a process it started keeps its output open. A `ps` without a timeout froze the scan
- * silently, and the list it kept never counted as outdated (audit 5.10, 30.11.2026). On a failure
- * the error carries what the helper printed (`stdout`, `stderr`), as the promise form of execFile
- * does: lsof prints the PIDs it could read before it fails.
+ * The PIDs of the helper programs strayps runs right now, from their start until Node has reaped
+ * them: until then no other process can have the PID.
+ */
+const runningHelpers = new Set<number>();
+
+/**
+ * True while `pid` is a helper program strayps runs for a scan. A helper can get the PID of a
+ * process that ended since the last list; pause held it then, and the scan waited for it until
+ * resume or exit (safety review of H1, 06.12.2026).
+ */
+export function isScanHelper(pid: number): boolean {
+  return runningHelpers.has(pid);
+}
+
+/**
+ * Runs a helper program of a scan (`ps`, `lsof`, `footprint`) and gives its output, known by its
+ * PID while it runs (`isScanHelper`). It never waits longer than `timeoutMs` and the grace period:
+ * at the timeout the helper gets SIGTERM, after the grace period SIGKILL, and the call rejects then
+ * also when the helper has not ended (stuck in the kernel) or a process it started keeps its output
+ * open. A `ps` without a timeout froze the scan silently, and the list it kept never counted as
+ * outdated (audit 5.10, 30.11.2026). On a failure the error carries what the helper printed
+ * (`stdout`, `stderr`), as the promise form of execFile does: lsof prints the PIDs it could read
+ * before it fails.
  */
 export function runHelper(
   file: string,
@@ -310,6 +326,12 @@ export function runHelper(
       if (err) reject(Object.assign(expired ? timedOut() : err, { stdout, stderr }));
       else resolve({ stdout, stderr });
     });
+    // Known from here on, before anything else can run; forgotten once Node has reaped it ('exit')
+    const pid = child.pid;
+    if (pid !== undefined) {
+      runningHelpers.add(pid);
+      child.once('exit', () => runningHelpers.delete(pid));
+    }
     // `kill` goes to the handle of this child, and does nothing once Node has reaped it: never to a
     // process that got its PID since
     const timer = setTimeout(() => {

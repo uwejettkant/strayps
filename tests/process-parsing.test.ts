@@ -1,10 +1,11 @@
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parseLsofCwdOutput, resolveProcessCwds } from '../src/core/processes/cwd.js';
 import { parseFootprintJson } from '../src/core/processes/memory.js';
 import { programIdentity, programNames } from '../src/core/processes/program-names.js';
 import {
   formatElapsedTime,
+  isScanHelper,
   parseCpuTime,
   parseElapsedTime,
   parseProcStatCpuTime,
@@ -338,6 +339,21 @@ describe('the helper programs of a scan', () => {
     // the process it started keeps the output open for 3 s
     expect(performance.now() - started).toBeLessThan(2000);
     expect(ps.pids()).toHaveLength(1);
+  });
+
+  it('knows the PID of each helper while it runs, and forgets it once the helper has ended', async () => {
+    // pause never holds one (safety review of H1, 06.12.2026); once it has ended, its PID can name
+    // any other process
+    const ps = makeFakePs();
+    ps.setMode('hangs');
+    const running = runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 1000, killGraceMs: 200 });
+    await vi.waitFor(() => expect(ps.pids()).toHaveLength(1));
+    const [pid] = ps.pids();
+    expect(isScanHelper(pid)).toBe(true);
+    expect(isScanHelper(process.pid)).toBe(false);
+
+    await expect(running).rejects.toThrow('timed out after 1 s');
+    await vi.waitFor(() => expect(isScanHelper(pid)).toBe(false));
   });
 
   it('falls back to ps-list only where ps has no fixed path: ps-list runs ps from PATH', () => {

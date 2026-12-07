@@ -24,6 +24,7 @@ import {
   defaultProcessKiller,
   defaultProcessLister,
   defaultProcessTree,
+  isScanHelper,
   parseElapsedTime,
 } from './processes/system.js';
 import { ProcessTerminator } from './processes/terminator.js';
@@ -100,6 +101,12 @@ export interface ProcessMonitorOptions {
    * jumps (NTP, VM sync) never make a held process look replaced. Defaults to `performance.now`.
    */
   monotonicNow?: () => number;
+  /**
+   * True while the PID is a helper program strayps runs for a scan (ps, lsof, footprint): pause
+   * never holds one. Defaults to the helpers this strayps runs right now, also with a custom
+   * `processLister`: a refusal can never reach a process.
+   */
+  isScanHelper?: (pid: number) => boolean;
 }
 
 /**
@@ -241,6 +248,7 @@ export class ProcessMonitor extends EventEmitter {
       getLastScan: () => this.lastScan,
       getLastSelfAncestors: () => this.lastSelfAncestors,
       getAgentNames: () => this.agentNames,
+      isScanHelper: options.isScanHelper ?? isScanHelper,
       isTerminating: (pid) => this.terminator.isTerminating(pid),
       endingAbove: (tree, pid, agent) => this.terminator.endingAbove(tree, pid, agent),
       onHeldPidContinued: (event) => this.emit('held-pid-continued', event),

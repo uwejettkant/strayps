@@ -79,6 +79,10 @@ export interface Harness {
   refused: Set<number>;
   /** false: every scan fails as when ps cannot run (the table stays as it is). */
   setTableReadable: (readable: boolean) => void;
+  /** false: the look pause takes right after holding the agents fails, and it uses the last scan. */
+  setTreeReadable: (readable: boolean) => void;
+  /** PIDs that are helper programs strayps runs for a scan right now (ps, lsof, footprint). */
+  scanHelpers: Set<number>;
 }
 
 export interface HarnessOptions {
@@ -111,7 +115,9 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   const procs: RawProcessInfo[] = [...(options.procs ?? [])];
   const stubborn = new Set<number>();
   const refused = new Set<number>();
+  const scanHelpers = new Set<number>();
   let readable = true;
+  let treeReadable = true;
 
   const monitor = new ProcessMonitor({
     rootDir,
@@ -137,7 +143,8 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     },
     processAlive: (pid) => procs.some((p) => p.pid === pid),
     // what pause sees when it looks again right after holding the agents
-    processTree: () => procs.map((p) => ({ ...p })),
+    processTree: () => (treeReadable ? procs.map((p) => ({ ...p })) : undefined),
+    isScanHelper: (pid) => scanHelpers.has(pid),
     // the table's RSS stands in for the footprint; RSS-only display is tested in process-bookkeeping
     memoryReader: async (pids) =>
       new Map(procs.filter((p) => pids.includes(p.pid) && p.rssKb !== undefined).map((p) => [p.pid, p.rssKb! * 1024])),
@@ -154,6 +161,8 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     stubborn,
     refused,
     setTableReadable: (value) => (readable = value),
+    setTreeReadable: (value) => (treeReadable = value),
+    scanHelpers,
   };
 }
 

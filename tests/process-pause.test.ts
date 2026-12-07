@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProcessMonitor } from '../src/core/process-monitor.js';
+import { PS_MAIN_ARGS, runHelper } from '../src/core/processes/system.js';
 import type { PauseOutcome, RawProcessInfo } from '../src/core/processes/types.js';
+import { makeFakePs } from './helpers/fake-ps.js';
 import { agent, mcp, OTHER, REPO, setup, VSCODE_HELPER } from './helpers/processes.js';
 
 afterEach(() => {
@@ -192,6 +194,30 @@ describe('ProcessMonitor pause and exit', () => {
     expect([141, 140, 100].map((pid) => internals.hold(pid, 1200, 0))).toEqual([false, false, false]);
     expect(kills.map((k) => k.pid).sort((a, b) => a - b)).toEqual([160, 200, 201]);
     monitor.resumePaused();
+  });
+
+  it('never holds a helper program strayps runs for a scan, by the PID it has while it runs', async () => {
+    // A helper (ps, lsof, footprint) can get the PID of a process that ended since the last scan.
+    // Held, it never answers, and the scan waits for it until resume or exit (safety review of
+    // H1, 06.12.2026). A real helper, started the way a scan starts one; the monitor knows it by
+    // default. Only the fake killer below is ever asked to signal it.
+    const ps = makeFakePs();
+    ps.setMode('hangs');
+    const running = runHelper(ps.bin, PS_MAIN_ARGS, { timeoutMs: 1500, killGraceMs: 200 });
+    await vi.waitFor(() => expect(ps.pids()).toHaveLength(1));
+    const [helper] = ps.pids();
+    // the last scan saw a tool call of the agent under that PID; ps cannot answer pause's own look
+    const { monitor, kills } = setup(
+      [agent(100, REPO, { cpu: 1 }), { pid: helper, ppid: 100, name: 'sh', cmd: 'sh -c make', etime: '00:01' }],
+      { processTree: () => undefined },
+    );
+    await monitor.scan();
+    expect(monitor.getPauseTargets().map((t) => t.pid)).toEqual([100, helper]);
+
+    expect(monitor.pauseTargets()).toMatchObject({ pids: [100], alsoHeld: [], notHeld: [helper] });
+    expect(kills).toEqual([{ pid: 100, signal: 'SIGSTOP' }]);
+    monitor.resumePaused();
+    await expect(running).rejects.toThrow('timed out after 1.5 s');
   });
 
   it('keeps holding processes when the system wall clock jumps forward relative to monotonic ps etime', async () => {

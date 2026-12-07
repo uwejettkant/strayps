@@ -875,6 +875,62 @@ describe('MonitorSession', () => {
     h.session.resume();
   });
 
+  it('pause never holds a helper program of a scan (ps, lsof, footprint) under a PID the question showed', async () => {
+    // A helper can get the PID of a process that has ended since the last list. Without an age
+    // from ps, pause stopped it, and the scan waited for it until resume or exit (safety review of
+    // H1, 06.12.2026)
+    const h = createHarness({
+      procs: [
+        { pid: 100, name: 'claude', cmd: 'claude', cpu: 5, etime: '10:00' },
+        { pid: 101, ppid: 100, name: 'node', cmd: 'node some-mcp-server', cwd: '/', etime: '10:00' },
+      ],
+    });
+    h.procs[0].cwd = h.dir;
+    await h.monitor.scan();
+    const asked = h.session.getPauseTargets();
+    expect(asked.map((t) => t.pid).sort()).toEqual([100, 101]);
+    // 101 has ended, and the ps of the scan running now got its PID
+    h.procs[1] = { pid: 101, ppid: 999_999, name: '/bin/ps', cmd: '/bin/ps -A -ww -o pid,comm', etime: '00:00' };
+    h.scanHelpers.add(101);
+
+    expect(h.session.pause(asked)).toEqual({
+      pids: [100],
+      gone: [],
+      notAsked: [],
+      alsoHeld: [],
+      belowEnding: [],
+      notHeld: [101],
+    });
+    expect(h.kills).toEqual([{ pid: 100, signal: 'SIGSTOP' }]);
+    h.session.resume();
+  });
+
+  it('pause never holds a helper program of a scan that it finds below a held agent in the last scan', async () => {
+    const h = createHarness({ procs: [{ pid: 100, name: 'claude', cmd: 'claude', cpu: 5, etime: '10:00' }] });
+    h.procs[0].cwd = h.dir;
+    await h.monitor.scan();
+    const asked = h.session.getPauseTargets();
+    // while the person reads the question, the agent starts a tool call, and the next scan sees it
+    h.procs.push({ pid: 105, ppid: 100, name: 'sh', cmd: 'sh -c npm test', etime: '00:01' });
+    await h.monitor.scan();
+    // the call ends, a helper of the scan running now gets its PID, and pause cannot read the table
+    // again: it goes by the last scan, where 105 is still the tool call
+    h.procs[1] = { pid: 105, ppid: 999_999, name: '/usr/sbin/lsof', cmd: '/usr/sbin/lsof -a -d cwd -p 100 -Fn', etime: '00:00' };
+    h.scanHelpers.add(105);
+    h.setTreeReadable(false);
+
+    expect(h.session.pause(asked)).toEqual({
+      pids: [100],
+      gone: [],
+      notAsked: [],
+      alsoHeld: [],
+      belowEnding: [],
+      notHeld: [105],
+    });
+    expect(h.kills).toEqual([{ pid: 100, signal: 'SIGSTOP' }]);
+    h.session.resume();
+  });
+
   it('pause names a PID that names another process now as gone, also when that process refuses to be held', async () => {
     // it was in both lists, "had exited or is another process now" and "could not be held"
     // (safety review, 30.11.2026)
