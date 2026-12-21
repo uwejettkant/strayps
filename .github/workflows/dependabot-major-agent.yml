@@ -18,6 +18,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      pull-requests: read
     outputs:
       valid: ${{ steps.pr.outputs.valid }}
       number: ${{ steps.pr.outputs.number }}
@@ -196,7 +197,7 @@ jobs:
           fi
 
           git add -A -- ':!.gemini' ':!gemini-artifacts'
-          git diff --cached --binary > "${RUNNER_TEMP}/gemini-fix.patch"
+          git diff --cached --binary --no-renames > "${RUNNER_TEMP}/gemini-fix.patch"
           echo "outcome=patched" >> "$GITHUB_OUTPUT"
 
       - name: Upload verified patch artifact
@@ -274,6 +275,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "fix: resolve breaking changes for dependency update"
+
+          gh pr merge --disable-auto "$PR_NUMBER" --repo "$GH_REPO" 2>/dev/null || true
 
           AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
