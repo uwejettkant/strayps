@@ -88,7 +88,11 @@ function hostnameOf(hostHeader: string): string {
   return colon === -1 ? value : value.slice(0, colon);
 }
 
-export function createDashboardApp(deps: DashboardServerDeps) {
+export function createDashboardApp(deps: DashboardServerDeps): {
+  app: Hono;
+  getStatusSnapshot: () => StatusSnapshot;
+  session: MonitorSession;
+} {
   const { rootDir, configManager, processMonitor } = deps;
   const session = deps.session ?? new MonitorSession({ rootDir, configManager, processMonitor });
   const allowedHosts = new Set(LOOPBACK_HOSTS);
@@ -264,7 +268,7 @@ function closeServer(server: Server): Promise<void> {
  * `error` event on the returned server; use `listenDashboardServer` to await readiness and get
  * automatic fallback to the next free port.
  */
-export function startDashboardServer(options: StartServerOptions) {
+export function startDashboardServer(options: StartServerOptions): RunningDashboardServer {
   const { app, session } = createDashboardApp(options);
   const port = options.port ?? DEFAULT_PORT;
   const hostname = options.hostname ?? DEFAULT_HOSTNAME;
