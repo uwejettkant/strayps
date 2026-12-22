@@ -843,6 +843,16 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
       { pid: 171, ppid: 170, name: 'node', cmd: 'node /opt/other/main.js', etime: '00:01' },
       { pid: 172, ppid: 171, name: 'npm', cmd: 'npm exec -y mcp-server-fetch', etime: '00:00' },
       { pid: 173, ppid: 172, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-fetch', etime: '00:00' },
+      // and when npm exec sets its process title with a URL (macOS comm === cmd) and non-mcp package name
+      { pid: 174, ppid: 100, name: 'node', cmd: 'node /opt/third/main.js', etime: '00:01' },
+      {
+        pid: 175,
+        ppid: 174,
+        name: 'npm exec local-runner --url http://127.0.0.1:9222',
+        cmd: 'npm exec local-runner --url http://127.0.0.1:9222',
+        etime: '00:00',
+      },
+      { pid: 176, ppid: 175, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '00:00' },
       // an agent named in the `agents` setting
       { pid: 160, ppid: 100, name: 'vibe', cmd: 'vibe', etime: '00:01' },
     ];
@@ -852,7 +862,7 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
     const outcome = monitor.pauseTargets(asked);
     expect(outcome.pids).toEqual([100, 170]);
     expect(outcome.alsoHeld).toEqual([170]);
-    expect(outcome.notAsked.sort((a, b) => a - b)).toEqual([120, 130, 160, 171, 180]);
+    expect(outcome.notAsked.sort((a, b) => a - b)).toEqual([120, 130, 160, 171, 174, 180]);
     expect(kills.map((k) => k.pid)).toEqual([100, 170]);
     monitor.resumePaused();
   });
