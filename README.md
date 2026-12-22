@@ -7,7 +7,7 @@
 **See every AI coding agent and MCP server running on your machine, find the ones left behind, and end them one session at a time. Local only: no account, no telemetry.**
 
 [![npm](https://img.shields.io/npm/v/strayps?style=flat-square&color=5BE49B&labelColor=0D120F&logo=npm)](https://www.npmjs.com/package/strayps)
-![package size](https://img.shields.io/badge/package-114.3%20kB-5BE49B?style=flat-square&labelColor=0D120F)
+![package size](https://img.shields.io/badge/package-114.6%20kB-5BE49B?style=flat-square&labelColor=0D120F)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-5BE49B?style=flat-square&logo=typescript&labelColor=0D120F)](https://github.com/uwejettkant/strayps/blob/main/tsconfig.json)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20%20LTS-5BE49B?style=flat-square&logo=node.js&labelColor=0D120F)](https://github.com/uwejettkant/strayps/blob/main/package.json)
 [![Local](https://img.shields.io/badge/privacy-local%20only%20%C2%B7%20no%20account%20%C2%B7%20no%20telemetry-5BE49B?style=flat-square&labelColor=0D120F)](#security-model)
@@ -281,7 +281,7 @@ git clone https://github.com/uwejettkant/strayps.git
 cd strayps
 npm install
 
-npm run check     # Typecheck, 495 automated tests (Vitest), build — the gate before every commit
+npm run check     # Typecheck, 509 automated tests (Vitest), build — the gate before every commit
 npm test          # Tests only
 npm run build     # Bundle library, binary and .d.ts types via tsup
 npm run demo      # Simulated session, ends and pauses nothing real

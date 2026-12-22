@@ -929,6 +929,15 @@ describe('editors, desktop apps and terminals, by their program file', () => {
     expect(app('/usr/local/bin/node', 'node /Users/x/WebstormProjects/my-agent/cli.js')).toBe(false);
     expect(app('vibe', 'vibe --open /Applications/Cursor.app/Contents/MacOS/Cursor')).toBe(false);
     expect(app('node', 'node /x/node_modules/.bin/tsx watch --term xterm')).toBe(false);
+    // Process titles containing app bundles, editor names, remote server paths or helper names in arguments
+    expect(app('npm exec tool --open /Applications/Cursor.app/Contents/MacOS/Cursor')).toBe(false);
+    expect(app('npm exec tool --dir /work/code')).toBe(false);
+    expect(app('npm exec @org/vim')).toBe(false);
+    expect(app('npm exec tool --dir /home/dev/.vscode-server/bin/x')).toBe(false);
+    expect(app('npm exec foo --file /x/Cursor Helper (Renderer)')).toBe(false);
+    // Counter-direction: process titles of tmux and sshd themselves still match
+    expect(app('tmux: server (/tmp/tmux-1000/default)')).toBe(true);
+    expect(app('sshd: dev@pts/0')).toBe(true);
   });
 });
 
@@ -1588,5 +1597,139 @@ describe('working directories while lsof gives no answer', () => {
     const read = (await monitor.scan(t0 + STALE_QUIET_SEC * 1000 + 2_000)).find((p) => p.pid === 93)!;
     expect(read.status).toBe('STALE');
     expect(read.reason).toContain('MCP process without a working directory');
+  });
+});
+
+describe('npm exec wrapper whose ps comm is the npm process title', () => {
+  // npm (and npx, which delegates to npm exec) sets its process title, and macOS `ps -o comm`
+  // then prints that title instead of the program path (`name === cmd`). Seen on 22.12.2026 with
+  // the Claude Code extension in VS Code, whose MCP servers run under `npm exec`.
+  const NPM_TITLES = [
+    'npm exec chrome-devtools-mcp@1.6.0 --browser-url http://127.0.0.1:9222',
+    'npm exec @playwright/mcp@0.0.78 --cdp-endpoint http://127.0.0.1:9222',
+    'npm exec @modelcontextprotocol/server-filesystem .',
+    'npm exec some-mcp-server --config /etc/x.json',
+  ];
+
+  const session = (wrapperName: string, wrapperCmd: string) =>
+    setup([
+      agent(100, OTHER, { etime: '18:00:00', cpu: 1, cpuTimeSec: 100 }),
+      { pid: 200, ppid: 100, name: wrapperName, cmd: wrapperCmd, cwd: OTHER, etime: '18:00:00', cpuTimeSec: 1 },
+      mcp(201, 200, { cwd: OTHER, etime: '18:00:00', cpuTimeSec: 1 }),
+    ]);
+
+  /** Scans while the agent keeps working (15 s of CPU time per step) and returns the last list. */
+  async function scanWhileAgentWorks(run: ReturnType<typeof session>) {
+    const t0 = 2_000_000;
+    let list = await run.monitor.scan(t0);
+    for (const [step, offsetSec] of [46, STALE_QUIET_SEC, STALE_QUIET_SEC + 3600].entries()) {
+      run.procs.find((p) => p.pid === 100)!.cpuTimeSec = 100 + (step + 1) * 15;
+      list = await run.monitor.scan(t0 + offsetSec * 1000);
+    }
+    return list;
+  }
+
+  it.each(NPM_TITLES)('does not take the wrapper "%s" for an agent and attaches its MCP server to the real agent', async (title) => {
+    const list = await session(title, title).monitor.scan(1_000_000);
+    expect(list.find((p) => p.pid === 200)).toBeUndefined();
+    expect(list.find((p) => p.pid === 201)).toMatchObject({ category: 'mcp', agentPid: 100 });
+  });
+
+  it('keeps the MCP server below such a wrapper in STANDBY while its agent is in use, and turns STALE with it when idle', async () => {
+    const run = session(NPM_TITLES[0], NPM_TITLES[0]);
+    const list = await scanWhileAgentWorks(run);
+    expect(list.find((p) => p.pid === 100)!.status).not.toBe('STALE');
+    expect(list.find((p) => p.pid === 200)).toBeUndefined();
+    expect(list.find((p) => p.pid === 201)!.status).toBe('STANDBY');
+    expect(list.filter((p) => p.status === 'STALE').map((p) => p.pid)).toEqual([]);
+
+    // Counter-direction: once the real agent sits idle for the quiet window, agent and server turn STALE together
+    const staleList = await run.monitor.scan(2_000_000 + (STALE_QUIET_SEC * 2 + 3600) * 1000);
+    expect(staleList.find((p) => p.pid === 100)!.status).toBe('STALE');
+    expect(staleList.find((p) => p.pid === 201)!.status).toBe('STALE');
+  });
+
+  it('handles Linux 15-byte truncated comm for short and long scoped npm exec wrappers', async () => {
+    const cases: Array<[string, string]> = [
+      ['npm exec @a/b', 'npm exec @a/b'],
+      ['npm exec @a/b', 'npm exec @a/b --stdio'],
+      ['npm exec @foo/b', 'npm exec @foo/bar --stdio'],
+    ];
+    for (const [comm, cmd] of cases) {
+      const run = session(comm, cmd);
+      const list = await scanWhileAgentWorks(run);
+      expect(list.find((p) => p.pid === 200), `${comm} | ${cmd}`).toBeUndefined();
+      expect(list.find((p) => p.pid === 201), `${comm} | ${cmd}`).toMatchObject({
+        category: 'mcp',
+        agentPid: 100,
+        status: 'STANDBY',
+      });
+    }
+  });
+
+  it('still finds an unknown Rule-3 agent through an npm exec wrapper even when the title names an editor or app path', async () => {
+    const terminalTab: RawProcessInfo[] = [
+      { pid: 70, ppid: 1, name: '/Applications/Warp.app/Contents/MacOS/stable', cmd: '/Applications/Warp.app/Contents/MacOS/stable' },
+      { pid: 71, ppid: 70, name: '-zsh', cmd: '-zsh' },
+    ];
+    const titleWithAppArg = 'npm exec some-mcp-server --open /Applications/Cursor.app/Contents/MacOS/Cursor';
+    const titleWithEditorDir = 'npm exec some-mcp-server --dir /work/code';
+    const { monitor } = setup([
+      ...terminalTab,
+      { pid: 80, ppid: 71, name: 'tool-agent', cmd: '/Users/dev/.local/bin/tool-agent', cwd: REPO, cpu: 1, etime: '20:00' },
+      { pid: 81, ppid: 80, name: titleWithAppArg, cmd: titleWithAppArg, cwd: REPO, etime: '20:00' },
+      mcp(82, 81, { cwd: REPO, etime: '20:00' }),
+      { pid: 83, ppid: 80, name: titleWithEditorDir, cmd: titleWithEditorDir, cwd: REPO, etime: '20:00' },
+      mcp(84, 83, { cwd: REPO, etime: '20:00' }),
+    ]);
+    const t0 = 3_000_000;
+    for (const offsetMs of [0, 46_000, 3_600_000]) {
+      const byPid = new Map((await monitor.scan(t0 + offsetMs)).map((p) => [p.pid, p]));
+      expect([...byPid.keys()].sort((a, b) => a - b), `+${offsetMs}ms`).toEqual([80, 82, 84]);
+      expect(byPid.get(80)).toMatchObject({ category: 'agent', detectedBy: 'mcp-client', pauseTarget: true });
+      expect(byPid.get(82)).toMatchObject({ category: 'mcp', agentPid: 80, pauseTarget: true });
+      expect(byPid.get(84)).toMatchObject({ category: 'mcp', agentPid: 80, pauseTarget: true });
+    }
+  });
+
+  it('skips npm wrappers with process titles in addWhatAgentsStarted and never promotes title arguments to agents or MCP servers', async () => {
+    const terminalTab: RawProcessInfo[] = [
+      { pid: 70, ppid: 1, name: '/Applications/Warp.app/Contents/MacOS/stable', cmd: '/Applications/Warp.app/Contents/MacOS/stable' },
+      { pid: 71, ppid: 70, name: '-zsh', cmd: '-zsh' },
+    ];
+    const runDevTitle = 'npm run dev -- --host http://127.0.0.1:5173';
+    const mcpFlagTitle = 'npm run dev -- --mcp-debug';
+    const cowsayTitle = 'npm exec cowsay https://mcp.example.com/sse';
+    const claudeScopeTitle = 'npm exec @scope/claude';
+    const claudePathTitle = 'npm run lint /Users/dev/Projekte/claude-code/x.ts';
+    const { monitor } = setup([
+      ...terminalTab,
+      // Agent -> npm run wrapper with URL in title -> vite dev server: wrapper is not listed as child
+      agent(100, REPO, { ppid: 71, cpu: 1, etime: '10:00' }),
+      { pid: 101, ppid: 100, name: runDevTitle, cmd: runDevTitle, cwd: REPO, etime: '10:00' },
+      { pid: 102, ppid: 101, name: 'node', cmd: 'node node_modules/.bin/vite --host http://127.0.0.1:5173', cwd: REPO, etime: '10:00' },
+      // User-started npm processes with mcp/claude words in title arguments: none listed at all
+      { pid: 201, ppid: 71, name: mcpFlagTitle, cmd: mcpFlagTitle, cwd: REPO, etime: '10:00' },
+      { pid: 202, ppid: 71, name: cowsayTitle, cmd: cowsayTitle, cwd: REPO, etime: '10:00' },
+      { pid: 203, ppid: 71, name: claudeScopeTitle, cmd: claudeScopeTitle, cwd: REPO, etime: '10:00' },
+      { pid: 204, ppid: 71, name: claudePathTitle, cmd: claudePathTitle, cwd: REPO, etime: '10:00' },
+    ]);
+    const t0 = 4_000_000;
+    for (const offsetMs of [0, 46_000, 3_600_000]) {
+      const byPid = new Map((await monitor.scan(t0 + offsetMs)).map((p) => [p.pid, p]));
+      expect([...byPid.keys()].sort((a, b) => a - b), `+${offsetMs}ms`).toEqual([100, 102]);
+      expect(byPid.get(102)).toMatchObject({ category: 'child', agentPid: 100, status: 'ACTIVE' });
+    }
+  });
+
+  // Control, already green before the fix: the same trees with the short name `npm` in comm
+  it.each(NPM_TITLES)('control: with comm "npm" the wrapper "%s" is no agent and its server stays STANDBY', async (title) => {
+    const first = await session('npm', title).monitor.scan(1_000_000);
+    expect(first.find((p) => p.pid === 200)).toBeUndefined();
+    expect(first.find((p) => p.pid === 201)).toMatchObject({ category: 'mcp', agentPid: 100 });
+
+    const list = await scanWhileAgentWorks(session('npm', title));
+    expect(list.find((p) => p.pid === 201)!.status).toBe('STANDBY');
+    expect(list.filter((p) => p.status === 'STALE').map((p) => p.pid)).toEqual([]);
   });
 });

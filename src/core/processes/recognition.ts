@@ -8,6 +8,7 @@ import {
   interpreterScript,
   isClaudeCodeInstall,
   mcpIdentityParts,
+  parseProcessCommand,
   programIdentity,
   programNames,
 } from './program-names.js';
@@ -112,22 +113,24 @@ const APP_BUNDLE_IN_CMD = new RegExp(`^(?:\\/[^/\\s]+)*\\/${APP_BUNDLE_BODY}`, '
  * decision, 22.11.2026).
  */
 export function isAppOrTerminal(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): boolean {
-  const name = raw.name ?? '';
+  const rawName = (raw.name ?? '').trim();
   const cmd = (raw.cmd ?? '').trim();
-  const args = cmd.split(/\s+/).filter(Boolean);
+  const { file: nameFile, args } = parseProcessCommand(raw);
   const first = args[0] ?? '';
 
   // Claude Code's native binary lives under .../claude-code/.../claude.app/Contents/MacOS/claude:
   // that is the coding agent, never Claude Desktop (/Applications/Claude.app).
-  if (!/\/claude-code\//i.test(name) && APP_BUNDLE_IN_NAME.test(name)) return true;
+  if (nameFile && !/\/claude-code\//i.test(nameFile) && APP_BUNDLE_IN_NAME.test(nameFile)) return true;
   if (!/\/claude-code\//i.test(first) && APP_BUNDLE_IN_CMD.test(cmd)) return true;
 
-  if (APP_HELPER_NAME.test(baseName(name))) return true;
-  for (const file of [name, first]) {
+  // Anchored with ^...$, so a process title like "npm exec ... /x/Cursor Helper (Renderer)" never matches.
+  if (APP_HELPER_NAME.test(nameFile ? baseName(nameFile) : rawName)) return true;
+  for (const file of [nameFile, first]) {
+    if (!file) continue;
     if (APP_PROGRAM_NAMES.has(baseName(file).replace(/:.*$/, ''))) return true;
     if (REMOTE_EDITOR_SERVER.test(file)) return true;
   }
-  if (INTERPRETER.test(baseName(first)) || INTERPRETER.test(baseName(name))) {
+  if (INTERPRETER.test(baseName(first)) || (nameFile && INTERPRETER.test(baseName(nameFile)))) {
     const script = interpreterScript(args);
     if (script && REMOTE_EDITOR_SERVER.test(script.path)) return true;
   }

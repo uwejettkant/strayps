@@ -2,7 +2,13 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { parseLsofCwdOutput, resolveCwdsViaLsof, resolveProcessCwds } from '../src/core/processes/cwd.js';
 import { parseFootprintJson } from '../src/core/processes/memory.js';
-import { programIdentity, programNames } from '../src/core/processes/program-names.js';
+import {
+  isClaudeCodeInstall,
+  mcpIdentityParts,
+  programCommand,
+  programIdentity,
+  programNames,
+} from '../src/core/processes/program-names.js';
 import {
   formatElapsedTime,
   isScanHelper,
@@ -203,6 +209,100 @@ describe('program names from a command line', () => {
     // a host is told by the program file: a tmux session named after an IDE is still tmux
     expect(programIdentity({ name: 'tmux', cmd: 'tmux new -s antigravity' })).not.toMatch(/antigravity/);
     expect(programIdentity({ name: 'node', cmd: 'node /x/server.js --editor windsurf' })).toBe('node node /x/server.js');
+  });
+
+  it('reads npm as the sole program when ps comm is an npm process title (macOS full title and Linux 15-byte comm)', () => {
+    // npm (and npx, which rewrites argv to npm exec) sets process.title to "npm <args>".
+    // macOS ps -o comm prints that title verbatim; Linux ps -o comm truncates it to 15 bytes.
+    const titles = [
+      'npm exec chrome-devtools-mcp@1.6.0 --browser-url http://127.0.0.1:9222',
+      'npm exec @playwright/mcp@0.0.78 --cdp-endpoint http://127.0.0.1:9222',
+      'npm exec @modelcontextprotocol/server-filesystem .',
+      'npm exec some-mcp-server --config /etc/x.json',
+      'npm exec some-mcp-server@latest',
+      'npm exec @scope/claude',
+      'npm exec tool --dir /work/claude',
+      'npm exec @scope/node foo.js',
+    ];
+    for (const title of titles) {
+      expect(programNames({ name: title, cmd: title }), title).toEqual(['npm']);
+    }
+    // Linux 15-byte comm: short scoped package fits verbatim, longer ones are truncated mid-token
+    expect(programNames({ name: 'npm exec @a/b', cmd: 'npm exec @a/b' })).toEqual(['npm']);
+    expect(programNames({ name: 'npm exec @a/b', cmd: 'npm exec @a/b --stdio' })).toEqual(['npm']);
+    expect(programNames({ name: 'npm exec @foo/b', cmd: 'npm exec @foo/bar --stdio' })).toEqual(['npm']);
+    expect(
+      programNames({
+        name: 'npm exec chrome',
+        cmd: 'npm exec chrome-devtools-mcp@1.6.0 --browser-url http://127.0.0.1:9222',
+      }),
+    ).toEqual(['npm']);
+    // Even without cmd, a title containing a path separator never yields its trailing segment as a program name
+    expect(programNames({ name: 'npm exec @a/b', cmd: undefined })).toEqual(['npm']);
+    expect(programNames({ name: 'npm exec tool --pattern a\\claude', cmd: undefined })).toEqual(['npm']);
+    // Counter-direction: real spaced executable paths (macOS /Applications, Application Support, relative ./ and ../) still resolve
+    expect(
+      programNames({
+        name: '/Users/dev/Library/Application Support/fnm/node-versions/v22.12.0/installation/bin/node',
+        cmd: '/Users/dev/Library/Application Support/fnm/node-versions/v22.12.0/installation/bin/node /opt/app/cli.js',
+      }),
+    ).toEqual(['node', 'cli']);
+    expect(programNames({ name: './my tools/claude', cmd: './my tools/claude --model x' })).toEqual(['claude']);
+    expect(programNames({ name: '../my tools/claude', cmd: '../my tools/claude --model x' })).toEqual(['claude']);
+  });
+
+  it('keeps process-title arguments out of programIdentity, mcpIdentityParts, isClaudeCodeInstall and programCommand', () => {
+    // programIdentity must not leak arguments from a process title into host patterns
+    expect(
+      programIdentity({ name: 'npm exec tool --open-in windsurf', cmd: 'npm exec tool --open-in windsurf' }),
+    ).toBe('npm');
+    expect(programIdentity({ name: 'sshd: cursor@pts/0', cmd: 'sshd: cursor@pts/0' })).toBe('sshd:');
+
+    // mcpIdentityParts must inspect the launched package, not trailing args in a process title
+    expect(
+      mcpIdentityParts({ name: 'npm run dev -- --mcp-debug', cmd: 'npm run dev -- --mcp-debug' }),
+    ).toEqual(['npm']);
+    expect(
+      mcpIdentityParts({
+        name: 'npm exec cowsay https://mcp.example.com/sse',
+        cmd: 'npm exec cowsay https://mcp.example.com/sse',
+      }),
+    ).toEqual(['npm', 'cowsay']);
+    expect(
+      mcpIdentityParts({
+        name: 'npm exec @playwright/mcp@0.0.78 --cdp-endpoint http://127.0.0.1:9222',
+        cmd: 'npm exec @playwright/mcp@0.0.78 --cdp-endpoint http://127.0.0.1:9222',
+      }),
+    ).toEqual(['npm', '@playwright/mcp@0.0.78']);
+
+    // isClaudeCodeInstall must not match a path argument inside a process title
+    expect(
+      isClaudeCodeInstall({
+        name: 'npm run lint /Users/dev/Projekte/claude-code/x.ts',
+        cmd: 'npm run lint /Users/dev/Projekte/claude-code/x.ts',
+      }),
+    ).toBe(false);
+    expect(
+      isClaudeCodeInstall({
+        name: 'npm exec cat /Users/dev/.vscode/extensions/anthropic.claude-code/README.md',
+        cmd: 'npm exec cat /Users/dev/.vscode/extensions/anthropic.claude-code/README.md',
+      }),
+    ).toBe(false);
+    // Counter-direction: real spaced macOS Claude Code install still matches
+    expect(
+      isClaudeCodeInstall({
+        name: '/Users/dev/Library/Application Support/Claude/claude-code/2.1.308/claude.app/Contents/MacOS/claude',
+        cmd: '/Users/dev/Library/Application Support/Claude/claude-code/2.1.308/claude.app/Contents/MacOS/claude --model x',
+      }),
+    ).toBe(true);
+
+    // programCommand must not take the trailing segment of a title argument for a dev server
+    expect(
+      programCommand({
+        name: 'npm exec some-mcp --cwd /work/vite',
+        cmd: 'npm exec some-mcp --cwd /work/vite',
+      }),
+    ).toEqual({ file: 'npm', program: 'npm', subcommand: 'exec' });
   });
 });
 

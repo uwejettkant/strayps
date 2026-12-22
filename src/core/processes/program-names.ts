@@ -116,6 +116,40 @@ function executablePathInCmd(name: string, cmd: string): string {
   return first;
 }
 
+/**
+ * True when `ps -o comm` (`name`) is a process title (such as npm's `npm exec ...` or `npm run ...`,
+ * or `tmux: server` / `sshd: dev@pts/0`) rather than an executable path or short binary filename.
+ *
+ * On macOS `ps -o comm` prints the whole title (`name === cmd`); on Linux it truncates to 15 bytes
+ * (so short scoped packages like `npm exec @a/b` or `npm exec @foo/b` still contain `/`). A real
+ * executable path with spaces starts with `/`, `./` or `../`; a bare binary filename with spaces
+ * (e.g. `Code Helper (Plugin)`) never contains `/` or `\` and is not a prefix of a full-path `cmd`.
+ */
+function isProcessTitle(name: string, cmd?: string): boolean {
+  const trimmedName = name.trim();
+  if (!trimmedName || !/\s/.test(trimmedName)) return false;
+  if (trimmedName.startsWith('/') || trimmedName.startsWith('./') || trimmedName.startsWith('../')) {
+    return false;
+  }
+  if (trimmedName.includes('/') || trimmedName.includes('\\')) return true;
+  const trimmedCmd = (cmd ?? '').trim();
+  return trimmedCmd.length > 0 && trimmedCmd.startsWith(trimmedName);
+}
+
+/**
+ * Splits `cmd` into `[executable, ...rest]` while preserving spaces inside the executable path,
+ * and returns the non-title executable name (`file`) from `ps -o comm` (`''` when `comm` is a
+ * process title, so callers never mistake title arguments for a path or program name).
+ */
+export function parseProcessCommand(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): { file: string; args: string[] } {
+  const name = (raw.name ?? '').trim();
+  const cmd = (raw.cmd ?? '').trim();
+  const title = isProcessTitle(name, cmd);
+  const file = title ? '' : name;
+  const effectiveCmd = cmd || (title ? name : '');
+  return { file, args: splitCommandArgs(file, effectiveCmd) };
+}
+
 /** Splits `cmd` into `[executable, ...rest]` while preserving spaces inside the executable path. */
 function splitCommandArgs(name: string, cmd: string): string[] {
   const trimmed = cmd.trim();
@@ -184,10 +218,10 @@ function joinSpacedScript(args: string[], startIndex: number): { path: string; m
  */
 export function programNames(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): string[] {
   const names = new Set<string>();
-  const executable = baseName(raw.name);
+  const { file, args } = parseProcessCommand(raw);
+  const executable = file ? baseName(file) : '';
   if (executable) names.add(stripScriptExtension(executable));
 
-  const args = splitCommandArgs(raw.name, raw.cmd ?? '');
   const first = args.length > 0 ? baseName(args[0]) : '';
   if (first) names.add(stripScriptExtension(first));
 
@@ -301,10 +335,13 @@ function isPackageLauncher(name: string): boolean {
  * arguments, was taken for the IDE and so for no agent at all (scenario pass, 20.11.2026).
  */
 export function programIdentity(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): string {
-  const args = splitCommandArgs(raw.name, raw.cmd ?? '');
-  // On macOS `name` is the full path of the executable (ps comm), spaces included
-  const parts = [raw.name, args[0] ?? ''];
-  if (INTERPRETER.test(baseName(args[0] ?? '')) || INTERPRETER.test(baseName(raw.name))) {
+  const { file, args } = parseProcessCommand(raw);
+  // On macOS `file` is the full path of the executable (ps comm), spaces included; omitted when
+  // `name` is a process title so title arguments never leak into host patterns.
+  const parts: string[] = [];
+  if (file) parts.push(file);
+  if (args[0]) parts.push(args[0]);
+  if (INTERPRETER.test(baseName(args[0] ?? '')) || (file && INTERPRETER.test(baseName(file)))) {
     const script = interpreterScript(args);
     if (script) parts.push(script.path);
   }
@@ -317,11 +354,11 @@ export function programIdentity(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): stri
  * `deno run`, `bun run`, ...). Never trailing arguments or inline shell strings.
  */
 export function mcpIdentityParts(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): string[] {
-  const args = splitCommandArgs(raw.name, raw.cmd ?? '');
+  const { file, args } = parseProcessCommand(raw);
   const first = args[0] ?? '';
   const firstBase = baseName(first);
   const parts: string[] = [];
-  if (raw.name) parts.push(raw.name);
+  if (file) parts.push(file);
   if (first) parts.push(first);
 
   let resolvedLauncher = false;
@@ -350,8 +387,8 @@ export function mcpIdentityParts(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): str
  * never checked.
  */
 export function isClaudeCodeInstall(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): boolean {
-  if (CLAUDE_CODE_INSTALL.test(raw.name)) return true;
-  const args = splitCommandArgs(raw.name, raw.cmd ?? '');
+  const { file, args } = parseProcessCommand(raw);
+  if (file && CLAUDE_CODE_INSTALL.test(file)) return true;
   const first = args[0] ?? '';
   if (first && CLAUDE_CODE_INSTALL.test(first)) return true;
   const firstBase = baseName(first);
@@ -369,7 +406,7 @@ export function isClaudeCodeInstall(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): 
 export function programCommand(
   raw: Pick<RawProcessInfo, 'name' | 'cmd'>,
 ): { file: string; program: string; subcommand?: string } | undefined {
-  const args = splitCommandArgs(raw.name, raw.cmd ?? '');
+  const { file: rawFile, args } = parseProcessCommand(raw);
   const firstBase = baseName(args[0] ?? '');
   if (INTERPRETER.test(firstBase)) {
     const script = interpreterScript(args);
@@ -381,7 +418,7 @@ export function programCommand(
       subcommand: args[script.index + 1]?.toLowerCase(),
     };
   }
-  const file = firstBase || baseName(raw.name);
+  const file = firstBase || (rawFile ? baseName(rawFile) : '');
   if (!file) return undefined;
   return {
     file,
