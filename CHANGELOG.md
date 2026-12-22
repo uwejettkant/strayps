@@ -4,6 +4,17 @@ All notable changes to `strayps` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-22
+
+### Fixed
+
+- **Process title handling for `npm exec` / `npx` wrappers:** `npm` (and `npx`, which delegates to `npm exec`) sets `process.title` to `npm <args>`, which macOS `ps -o comm` prints verbatim (`name === cmd`) and Linux truncates to 15 bytes. Titles containing `/` (scoped packages such as `@playwright/mcp` or `@a/b`, URLs, or path arguments) were previously mistaken for executable paths, turning `npm exec` wrappers into Rule-3 `agent` rows and dragging their MCP servers into `STALE` even while the real agent stayed active. Process titles are now detected centrally (`parseProcessCommand`) so title arguments never leak into `programNames`, `programIdentity`, `mcpIdentityParts`, `isClaudeCodeInstall`, `programCommand`, `isAppOrTerminal`, `addWhatAgentsStarted`, or `pause` follow-up scans (#41).
+- **TypeScript `node10` consumer declarations:** Added explicit return types to `createDashboardApp` and `startDashboardServer` in `src/server.ts` so `dist/server.d.ts` no longer emits `import("hono/types")` with `hono@5.0.2`, keeping CommonJS/`node10` TypeScript consumers green.
+
+### Changed
+
+- **Dependencies:** Updated `hono` from `4.13.23` to `5.0.2` (#37).
+
 ## [0.1.1] - 2026-12-07
 
 First release built and staged through GitHub Actions via npm Trusted Publishing (OIDC) with cryptographic build provenance.
