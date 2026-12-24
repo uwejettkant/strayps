@@ -1817,6 +1817,10 @@ describe('orphans behind a launcher', () => {
       // an agent the `agents` setting names like a launcher is an agent all the same
       { pid: 150, ppid: 1, pgid: 50, name: 'yarn', cmd: 'yarn my-agent', cwd: OTHER, ...hour },
       server(151, 150, hour),
+      // a remote editor server whose start script is gone: an orphan by its group, but it runs, and its servers wait for it
+      { pid: 160, ppid: 1, pgid: 50, name: '/home/dev/.vscode-server/bin/abc/node', cmd: '/home/dev/.vscode-server/bin/abc/node /home/dev/.vscode-server/bin/abc/out/server-main.js', ...hour },
+      wrapper(161, 160, hour),
+      server(162, 161, hour),
     ]);
     monitor.setAgentNames(['yarn']);
     const t0 = 5_000_000;
@@ -1829,6 +1833,7 @@ describe('orphans behind a launcher', () => {
         [131, undefined, undefined],
         [142, 140, undefined],
         [151, 150, undefined],
+        [162, undefined, 'VS Code'],
       ] as const) {
         expect(byPid.get(pid), `PID ${pid} at +${offsetSec}s`).toMatchObject({ status: 'STANDBY', category: 'mcp' });
         expect(byPid.get(pid)?.agentPid, `agent of PID ${pid}`).toBe(agentPid);
@@ -1887,7 +1892,15 @@ describe('orphans behind a launcher', () => {
     for (const rootDir of [REPO, null]) {
       for (const ageSec of [60, 6 * 3600 - 300, 7 * 3600]) {
         const { monitor, procs } = setup(
-          [init, wrapper(200, 1, { cwd: OTHER }), server(201, 200, { cwd: OTHER }), server(202, 1, { cwd: OTHER }), server(203, 1)],
+          [
+            init,
+            wrapper(200, 1, { cwd: OTHER }),
+            server(201, 200, { cwd: OTHER }),
+            server(202, 1, { cwd: OTHER }),
+            server(203, 1),
+            // in the current repository: that protects its agents, not what they left behind
+            server(204, 1, { cwd: REPO }),
+          ],
           { rootDir },
         );
         for (const watchedSec of [0, 46, STALE_QUIET_SEC - 1, STALE_QUIET_SEC, STALE_QUIET_SEC + 3600]) {
@@ -1898,6 +1911,7 @@ describe('orphans behind a launcher', () => {
             [201, 'FROZEN', true],
             [202, 'FROZEN', true],
             [203, 'FROZEN', true],
+            [204, 'FROZEN', true],
           ]);
         }
       }
@@ -1935,8 +1949,22 @@ describe('orphans behind a launcher', () => {
     }
   });
 
+  it('does not report a known orphan again when it turns STALE after it was busy for a while', async () => {
+    const { monitor, procs } = setup([init, server(202, 1, { cwd: OTHER, etime: '07:00:00', cpuTimeSec: 1 })]);
+    const alerts: string[] = [];
+    monitor.on('process-frozen', (p) => alerts.push(p.status));
+    const statuses: string[] = [];
+    // 20 s of work, then one tick in ten minutes: CPU time in that scan keeps it out of FROZEN, not out of STALE
+    for (const [sec, cpuTimeSec] of [[0, 1], [30, 21], [30 + STALE_QUIET_SEC, 21.01]]) {
+      procs[1].cpuTimeSec = cpuTimeSec;
+      statuses.push((await monitor.scan(5_000_000 + sec * 1000))[0].status);
+    }
+    expect(statuses).toEqual(['FROZEN', 'ACTIVE', 'STALE']);
+    expect(alerts).toEqual(['FROZEN']);
+  });
+
   it('reports a new orphan under the PID of one it reported before', async () => {
-    const { monitor, procs } = setup([init, server(202, 1, { etime: '02:00:00' })]);
+    const { monitor, procs, alive } = setup([init, server(202, 1, { etime: '02:00:00' })], { killGraceMs: 0 });
     const alerts: number[] = [];
     monitor.on('process-frozen', (p) => alerts.push(p.pid));
     await monitor.scan(5_000_000);
@@ -1949,6 +1977,20 @@ describe('orphans behind a launcher', () => {
     procs[1] = { ...procs[1], etime: '00:52', cpu: 0 };
     await monitor.scan(5_062_000);
     expect(alerts).toEqual([202, 202]);
+
+    // that one exits, and its PID goes to the next orphan a while later
+    alive.delete(202);
+    await monitor.scan(5_064_000);
+    alive.add(202);
+    await monitor.scan(5_124_000);
+    expect(alerts).toEqual([202, 202, 202]);
+    // the same after strayps ended it (without a grace period here: its PID is free at once)
+    expect(monitor.killProcess(202)).toBe(true);
+    alive.delete(202);
+    await monitor.scan(5_126_000);
+    alive.add(202);
+    await monitor.scan(5_186_000);
+    expect(alerts).toEqual([202, 202, 202, 202]);
   });
 
   it('Linux: a launcher systemd --user adopted leaves its server behind as an orphan, one it started as a service does not', async () => {
@@ -1963,6 +2005,9 @@ describe('orphans behind a launcher', () => {
       server(803, 800, { cpu: 2 }),
       wrapper(810, 770, { pgid: 810, name: 'npm exec @playw' }),
       server(811, 810, { pgid: 810 }),
+      // in the group of systemd --user itself: started by it, not adopted
+      wrapper(820, 770, { pgid: 770, name: 'npm exec @playw' }),
+      server(821, 820, { pgid: 770 }),
     ]);
     const byPid = new Map((await monitor.scan(5_000_000)).map((p) => [p.pid, p]));
     expect(byPid.get(801)).toMatchObject({ status: 'FROZEN', host: 'detached' });
@@ -1970,5 +2015,6 @@ describe('orphans behind a launcher', () => {
     expect(byPid.get(802)).toMatchObject({ status: 'IDLE', host: 'detached' });
     expect(byPid.get(803)).toMatchObject({ status: 'ACTIVE', host: 'detached' });
     expect(byPid.get(811)).toMatchObject({ status: 'STANDBY', host: undefined });
+    expect(byPid.get(821)).toMatchObject({ status: 'STANDBY', host: undefined });
   });
 });

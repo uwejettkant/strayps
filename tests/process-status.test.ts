@@ -138,7 +138,11 @@ describe('process status rules', () => {
     expect(classifyStatus({ ...behind, category: 'agent' }, limits).status).not.toBe('FROZEN');
     expect(classifyStatus({ ...behind, elapsedSec: limits.mcpSilenceTimeoutSec }, limits).status).toBe('FROZEN');
     expect(classifyStatus({ ...behind, elapsedSec: limits.mcpSilenceTimeoutSec - 1 }, limits).status).toBe('IDLE');
-    expect(classifyStatus({ ...behind, hasCpuActivity: true }, limits).status).toBe('ACTIVE');
+    // at work it is not FROZEN, and its reason still names the launcher
+    expect(classifyStatus({ ...behind, hasCpuActivity: true, silenceSec: 0 }, limits)).toEqual({
+      status: 'ACTIVE',
+      reason: 'Running for 1m 0s, the launcher that started it (npm, PID 200) lost its parent',
+    });
     expect(classifyStatus({ ...behind, paused: true }, limits).status).toBe('IDLE');
   });
 
@@ -159,6 +163,23 @@ describe('process status rules', () => {
         'Session in /work/other, running for 7h 0m, idle: no new process and 1.00 s CPU time in the last 10m, its parent is gone (PPID 1)',
     });
     expect(classifyStatus({ ...orphan, hasCpuActivity: true, usedInWindowSec: STALE_CPU_BUDGET_SEC }, limits).status).toBe('ACTIVE');
+    // whatever else the reason says about one at work, it names the parent that is gone
+    const atWork = { ...orphan, hasCpuActivity: true, silenceSec: 0 };
+    const nowhere = { ...atWork, cwd: undefined, displayCwd: undefined };
+    const reasons: Array<[string, ProcessFacts]> = [
+      ['Session in /work/other (open for', { ...atWork, elapsedSec: 60 }],
+      ['watching for 10m', { ...atWork, usedInWindowSec: undefined }],
+      ['in use: 8.00 s CPU time', { ...atWork, usedInWindowSec: STALE_CPU_BUDGET_SEC }],
+      ['in use: started a process 1m ago', { ...atWork, sinceNewChildMs: 60_000 }],
+      ['its CPU time cannot be read', { ...atWork, cpuTimeSec: undefined, usedInWindowSec: undefined }],
+      ['MCP process without a working directory', nowhere],
+      ['Running for', { ...nowhere, elapsedSec: 60 }],
+    ];
+    for (const [what, process] of reasons) {
+      const { reason } = classifyStatus(process, limits);
+      expect(reason).toContain(what);
+      expect(reason, what).toContain(', its parent is gone (PPID 1)');
+    }
 
     // no orphan: it leads its own process group, or it is an agent
     expect(classifyStatus({ ...orphan, pgid: orphan.pid }, limits).status).toBe('STALE');
@@ -172,6 +193,14 @@ describe('process status rules', () => {
     expect(classifyStatus(unwatched, limits)).toMatchObject({ status: 'IDLE', staleUnknown: true });
     // CPU time used just now does not settle it: idle agents tick too
     expect(classifyStatus({ ...unwatched, hasCpuActivity: true }, limits)).toMatchObject({ status: 'ACTIVE', staleUnknown: true });
+    // nor does a process it started: the window is not over yet
+    expect(classifyStatus({ ...unwatched, sinceNewChildMs: 5_000 }, limits)).toMatchObject({ status: 'IDLE', staleUnknown: true });
+    // the age rules judge a dev server in another repository like anything else there
+    const devServer = facts({ usedInWindowSec: undefined, category: 'child', cmd: 'node node_modules/.bin/vite' });
+    expect(classifyStatus(devServer, limits)).toMatchObject({ status: 'IDLE', staleUnknown: true });
+    // and an orphan in a scan in which it is not FROZEN
+    const orphanAtWork = facts({ usedInWindowSec: undefined, category: 'mcp', ppid: 1, pgid: 300, hasCpuActivity: true });
+    expect(classifyStatus(orphanAtWork, limits)).toMatchObject({ status: 'ACTIVE', staleUnknown: true });
     // an MCP server that works nowhere, below a shell nobody may use any more
     const server = facts({ usedInWindowSec: undefined, category: 'mcp', cwd: undefined, displayCwd: undefined });
     expect(classifyStatus(server, limits)).toMatchObject({ status: 'STANDBY', staleUnknown: true });
@@ -191,6 +220,8 @@ describe('process status rules', () => {
       ['a server waiting for its agent', { ...unwatched, category: 'mcp', parentAgentStatus: 'IDLE' }],
       ['a server waiting for its app', { ...unwatched, category: 'mcp', host: 'VS Code' }],
       ['a server whose directory was not read', { ...server, cwdUnreadable: true }],
+      ['a server of the current repository without a directory', { ...server, belongsToWatchedRepo: true }],
+      ['an agent without a directory', { ...server, category: 'agent' }],
       ['a dev server', { ...server, name: 'node', cmd: 'node /x/ui-mcp/node_modules/.bin/vite' }],
     ];
     for (const [what, process] of settled) {

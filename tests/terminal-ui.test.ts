@@ -1218,8 +1218,8 @@ describe('strayps status', () => {
 
   it('names the configured age, not the default', async () => {
     const snapshot = await statusOf(async () => oldTable.slice(2));
-    const config = { ...snapshot.config, limits: { ...snapshot.config.limits, staleSessionHours: 1.5 } };
-    expect(summary({ ...snapshot, config })[1]).toBe('  Stale:       not known for 1 process older than 1.5 h.');
+    const config = { ...snapshot.config, limits: { ...snapshot.config.limits, staleSessionHours: 2 } };
+    expect(summary({ ...snapshot, config })[1]).toBe('  Stale:       not known for 1 process older than 2 h.');
   });
 
   it('sends nobody from a running watch to strayps watch: its status command counts what is stale by now', async () => {
