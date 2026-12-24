@@ -2182,6 +2182,26 @@ describe('orphans behind a launcher', () => {
     expect(alerts).toEqual([7200, 50]);
   });
 
+  it('knows nothing of a new process under the PID of an orphan: it gets its own 45 s and its own report', async () => {
+    const { monitor, procs, alive } = setup([init, tab, agent(100, OTHER, { ppid: 71, pgid: 50, ...hour }), server(202, 1, hour)]);
+    const alerts: number[] = [];
+    monitor.on('process-frozen', (p) => alerts.push(p.elapsedSec));
+    const t0 = 5_000_000;
+    const statusAt = async (sec: number) =>
+      (await monitor.scan(t0 + sec * 1000)).find((p) => p.pid === 202)?.status;
+    expect(await statusAt(0)).toBe('FROZEN');
+    // between two scans it ended, and its PID went to a server of the agent that still runs
+    procs[3] = server(202, 100, { etime: '00:01' });
+    expect(await statusAt(2)).toBe('STANDBY');
+    // ten minutes later that agent is gone, too
+    alive.delete(100);
+    procs[3] = server(202, 1, { etime: '10:01' });
+    expect(await statusAt(602)).toBe('IDLE');
+    expect(alerts).toEqual([3600]);
+    expect(await statusAt(647)).toBe('FROZEN');
+    expect(alerts).toEqual([3600, 601]);
+  });
+
   it('Linux: a launcher systemd --user adopted leaves its server behind as an orphan, one it started as a service does not', async () => {
     const { monitor } = setup([
       { pid: 770, ppid: 1, pgid: 770, name: 'systemd', cmd: '/usr/lib/systemd/systemd --user', etime: '5-00:00:00' },

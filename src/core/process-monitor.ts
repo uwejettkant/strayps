@@ -680,7 +680,7 @@ export class ProcessMonitor extends EventEmitter {
     const adoptedBySubreaper = Boolean(parent && isSystemdUser(parent));
     const grandparent = raw.ppid ? tree.parentOf(raw.ppid) : undefined;
     const lostParent = via !== undefined || lostItsParent(raw, adoptedBySubreaper);
-    const orphanedSince = lostParent ? this.orphanedSince(raw, activity.existing !== undefined, now) : undefined;
+    const orphanedSince = this.orphanedSince(raw, lostParent, activity.existing !== undefined, now);
     const hasLiveParentChain = Boolean(
       !lostParent &&
         raw.ppid &&
@@ -780,7 +780,17 @@ export class ProcessMonitor extends EventEmitter {
    * An `npm exec` wrapper is listed only once the server below it has ended, so the last scan's table
    * tells whether it had its parent until then: it outlives that server by 15 to 45 ms (measured).
    */
-  private orphanedSince(raw: RawProcessInfo, wasListed: boolean, now: number): number | undefined {
+  private orphanedSince(
+    raw: RawProcessInfo,
+    lostParent: boolean,
+    wasListed: boolean,
+    now: number,
+  ): number | undefined {
+    if (!lostParent) {
+      // It may have the PID of an orphan that was reported: once orphaned itself, it never would be
+      this.orphans.delete(raw.pid);
+      return undefined;
+    }
     const known = wasListed ? this.orphans.get(raw.pid) : undefined;
     if (known) return known.since;
     const parentBefore = this.lastScan.tree.parentOf(raw.pid);
