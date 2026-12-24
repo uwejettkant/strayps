@@ -83,6 +83,8 @@ Each row shows the process, what kind it is (`agent`, `mcp` or `child`), its wor
 | `STALE` | Older than 6 hours, and in ten minutes of watching it started no new process (a working agent runs tools: a shell, `git`, tests) and used less than 8 seconds of CPU time: a session outside the current repository, which is any session when there is none (with its idle MCP servers and child processes), or an MCP server that neither an active agent nor a running app holds |
 | `FROZEN` | Its parent is gone (reparented to PID 1, or to `systemd --user` on Linux; an app that macOS launchd or Linux `systemd --user` started itself leads its own process group and does not count), or it was started through a launcher (`npm exec`, `npx`, `uvx`, a shell) or another MCP server whose parent is gone. It used no CPU time since the last scan and is at least 45 seconds old; beyond that its age does not matter. The activity log reports it once |
 
+`strayps status` scans once. That is enough to see what is `FROZEN`, but not what is `STALE`, which takes the ten minutes of watching: it says for how many processes older than 6 hours this is not known, and `strayps watch` tells.
+
 These are observations, not verdicts: nothing is labeled safe to kill, and there is no bulk cleanup. An idle session at an editor window you will come back to tomorrow looks the same as a forgotten one, and without a current repository that includes the session you are working in. You end a process with `kill <pid>` in the terminal, after a confirmation: SIGTERM first, SIGKILL only if it has not exited 3 seconds later. Stopping strayps right after a kill does not cut that short: it waits out the rest of the 3 seconds, and ends as soon as the process is gone.
 
 Ending an agent ends its session: the confirmation lists every monitored process the agent started, one line each, and the RAM they hold together, and they end with it. Otherwise they would stay behind as orphans. That includes its MCP servers, what it runs inside its directory (a dev server, a browser), and an agent it started in the same directory, with that agent's servers; an agent it started in any other directory (another repository, a subdirectory, or when both run in your home directory), and a program it started outside its directory, are sessions of their own and keep running. An agent working in your home directory or in `/`, or one whose directory strayps cannot read, says nothing about where its work is: then a program it started ends with it only when that program also works in one of those places, or strayps finds no directory for it (it runs as another user, for example); one in a folder of its own keeps running, with what it runs. When `lsof` gives no answer (it did not end within 1.5 seconds, or one from an earlier scan still runs), a process listed before keeps the directory read last, and a program an agent started since then, other than an MCP server, has none read at all: it keeps running when you end that agent, with what it runs, and the log says once that directories could not be read. Only what the confirmation listed is ended: a server the agent starts while the question is open keeps running, and a PID that meanwhile belongs to another process is not touched; the log says so. If the list does not fit your terminal, the answer is not taken: make the terminal taller and ask again. Other sessions, editors and their MCP servers are never part of it. To end only one MCP server, `kill` its own PID. strayps never ends a process it runs under: when an agent started strayps (as a tool, or in its terminal), `kill` on that agent, or on an agent above it, is refused without a question; end it from a terminal of its own.
@@ -172,7 +174,7 @@ strayps init --global                              # the same for the global fil
 
 | Setting | Default | What it does |
 | :--- | :--- | :--- |
-| `limits.mcpSilenceTimeoutSec` | `45` | Seconds without CPU activity before an orphaned process (its parent is gone) counts as frozen |
+| `limits.mcpSilenceTimeoutSec` | `45` | Age in seconds from which an orphaned process (its parent is gone) that uses no CPU time counts as frozen |
 | `limits.staleSessionHours` | `6` | Hours after which a session outside the current repository (any session when there is none) counts as stale, if in ten minutes of watching it also started no new process and used less than 8 s of CPU time |
 | `agents` | none | More program names to treat as coding agents, e.g. `vibe`. Not needed for agents that start MCP servers, nor for Claude Code, Codex and Aider ([how agents are recognized](#which-processes-count-as-agents)) |
 
@@ -281,7 +283,7 @@ git clone https://github.com/uwejettkant/strayps.git
 cd strayps
 npm install
 
-npm run check     # Typecheck, 519 automated tests (Vitest), build — the gate before every commit
+npm run check     # Typecheck, 523 automated tests (Vitest), build — the gate before every commit
 npm test          # Tests only
 npm run build     # Bundle library, binary and .d.ts types via tsup
 npm run demo      # Simulated session, ends and pauses nothing real

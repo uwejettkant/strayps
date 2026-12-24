@@ -69,6 +69,11 @@ export interface MonitoredProcess {
    */
   status: ProcessHealthStatus;
   reason: string;
+  /**
+   * Old enough to be called STALE, but not watched long enough yet to tell whether it is idle
+   * (`STALE_QUIET_SEC`). One scan, as `strayps status` makes it, never gets further.
+   */
+  staleUnknown?: true;
   /** True if the process runs inside the watched repository or descends from a process that does. */
   inWatchedRepo: boolean;
   /**

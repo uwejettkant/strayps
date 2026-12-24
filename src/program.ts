@@ -378,7 +378,8 @@ async function runStatus(dir: string): Promise<void> {
 export function statusOutput(snapshot: StatusSnapshot, palette: Palette, width: number): string {
   const failure = statusScanFailure(snapshot);
   if (failure) throw new CliError(failure);
-  return `\n${palette.accent('strayps status')}\n${formatStatusReport(snapshot, palette, width).join('\n')}\n\n`;
+  const report = formatStatusReport(snapshot, palette, width, { oneScan: true });
+  return `\n${palette.accent('strayps status')}\n${report.join('\n')}\n\n`;
 }
 
 /**

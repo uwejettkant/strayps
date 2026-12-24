@@ -20,7 +20,9 @@ import {
 } from '../src/ui/format.js';
 import { ConfigManager } from '../src/core/config.js';
 import { ProcessMonitor } from '../src/core/process-monitor.js';
-import { MonitorSession } from '../src/core/session.js';
+import { STALE_QUIET_SEC } from '../src/core/processes/classify.js';
+import type { RawProcessInfo } from '../src/core/processes/types.js';
+import { MonitorSession, type StatusSnapshot } from '../src/core/session.js';
 import { CliError, statusOutput, stopWaiting, terminationWaitLine } from '../src/program.js';
 import { PlainReporter } from '../src/ui/plain.js';
 import { type FrameView, renderFrame, TerminalUI } from '../src/ui/terminal.js';
@@ -1167,15 +1169,74 @@ describe('plain output', () => {
 });
 
 describe('strayps status', () => {
-  const statusOf = async (lister: () => Promise<[]>) => {
+  const scanned = async (lister: () => Promise<RawProcessInfo[]>, watchedSec = 0) => {
     const configManager = new ConfigManager(null, undefined, { readOnly: true, globalConfigPath: null });
     const processMonitor = new ProcessMonitor({ rootDir: null, selfPid: 999_999, processLister: lister, processKiller: () => false });
     const session = new MonitorSession({ rootDir: null, configManager, processMonitor });
-    await processMonitor.scan();
+    await processMonitor.scan(5_000_000);
+    if (watchedSec > 0) await processMonitor.scan(5_000_000 + watchedSec * 1000);
+    return session;
+  };
+  const statusOf = async (lister: () => Promise<RawProcessInfo[]>) => {
+    const session = await scanned(lister);
     const snapshot = session.getSnapshot();
     session.dispose();
     return snapshot;
   };
+  /** What `strayps status` says between the repository and the table. */
+  const summary = (snapshot: StatusSnapshot) => {
+    const lines = statusOutput(snapshot, createPalette(false), 120).split('\n').slice(4);
+    return lines.slice(0, lines.indexOf(''));
+  };
+
+  // 23.12.2026: `strayps watch` called processes STALE of which `strayps status` said "0 stale/frozen"
+  const old = { cwd: '/work/other', cpu: 0, cpuTimeSec: 1, rssKb: 10_240, etime: '07:00:00' };
+  const oldTable: RawProcessInfo[] = [
+    { pid: 100, ppid: 90, pgid: 100, name: 'claude', cmd: 'claude', ...old },
+    // waits for its agent: it turns stale with it, never by itself
+    { pid: 101, ppid: 100, pgid: 100, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', ...old },
+    { pid: 200, ppid: 91, pgid: 200, name: 'codex', cmd: 'codex', ...old },
+    // orphaned: that is known at once
+    { pid: 300, ppid: 1, pgid: 50, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-fetch', ...old },
+  ];
+
+  it('says for how many processes one scan cannot tell whether they are stale, instead of "0 stale"', async () => {
+    expect(summary(await statusOf(async () => oldTable))).toEqual([
+      '  Processes:   4 monitored (~40.0 MB) · 1 frozen (~10.0 MB)',
+      '  Stale:       not known for 2 processes older than 6 h.',
+      '               strayps watch tells after 10 minutes which of them are idle.',
+    ]);
+    expect(summary(await statusOf(async () => oldTable.slice(2))).slice(1)).toEqual([
+      '  Stale:       not known for 1 process older than 6 h.',
+      '               strayps watch tells after 10 minutes whether it is idle.',
+    ]);
+    // nothing is old enough to be stale: then "stale/frozen" is what one scan can count
+    expect(summary(await statusOf(async () => oldTable.map((p) => ({ ...p, etime: '01:00:00' }))))).toEqual([
+      '  Processes:   4 monitored (~40.0 MB) · 1 stale/frozen (~10.0 MB)',
+    ]);
+  });
+
+  it('names the configured age, not the default', async () => {
+    const snapshot = await statusOf(async () => oldTable.slice(2));
+    const config = { ...snapshot.config, limits: { ...snapshot.config.limits, staleSessionHours: 1.5 } };
+    expect(summary({ ...snapshot, config })[1]).toBe('  Stale:       not known for 1 process older than 1.5 h.');
+  });
+
+  it('sends nobody from a running watch to strayps watch: its status command counts what is stale by now', async () => {
+    for (const [watchedSec, count] of [[0, '1 stale/frozen (~10.0 MB)'], [STALE_QUIET_SEC, '4 stale/frozen (~40.0 MB)']] as const) {
+      const session = await scanned(async () => oldTable, watchedSec);
+      const lines: string[] = [];
+      const input = new PassThrough();
+      const reporter = new PlainReporter({ session, write: (line) => lines.push(line), input, onExit: vi.fn() });
+      reporter.start();
+      input.write('status\n');
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(lines).toContain(`  Processes:   4 monitored (~40.0 MB) · ${count}`);
+      expect(lines.join('\n')).not.toContain('Stale:');
+      reporter.stop();
+      session.dispose();
+    }
+  });
 
   it('fails when the process table cannot be read, instead of reporting a machine without agents', async () => {
     // It printed "No agent or MCP processes found." and exited with 0 (audit 2.A, 30.11.2026)

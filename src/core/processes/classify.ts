@@ -88,11 +88,15 @@ export function formatDuration(sec: number): string {
   return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
 }
 
+export interface Classification {
+  status: ProcessHealthStatus;
+  reason: string;
+  /** See `MonitoredProcess.staleUnknown`. */
+  staleUnknown?: true;
+}
+
 /** Decides in the order of the table in the skill; the first rule that matches wins. */
-export function classifyStatus(
-  facts: ProcessFacts,
-  limits: ClassifyLimits,
-): { status: ProcessHealthStatus; reason: string } {
+export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Classification {
   const { category, detectedBy, cpuTimeSec, usedInWindowSec, sinceNewChildMs, hasCpuActivity } = facts;
   const { elapsedSec, formattedUptime, displayCwd, belongsToWatchedRepo, host, silenceSec } = facts;
   const startedProcessRecently = sinceNewChildMs !== undefined && sinceNewChildMs < limits.staleQuietSec * 1000;
@@ -138,6 +142,12 @@ export function classifyStatus(
     category === 'mcp' && facts.parentAgentStatus === undefined && heldByRunningApp;
   const keptAliveByOwner = heldByActiveAgent || heldDirectlyByRunningApp;
 
+  // Detached MCP process without a repository cwd. Not read is not none: it may work in a
+  // repository (maintainer decision, 07.12.2026)
+  const isMcpWithoutCwd = category === 'mcp' && !belongsToWatchedRepo && !facts.cwd && !facts.cwdUnreadable;
+  // What the two age rules are about; whether it is idle takes the whole quiet window to tell
+  const judgedByAge = (isOtherRepo || isMcpWithoutCwd) && isStaleByAge && !keptAliveByOwner;
+
   let status: ProcessHealthStatus = hasCpuActivity ? 'ACTIVE' : 'IDLE';
   // The default when no rule below says more: where the process works, never a claim that it
   // is in the watched repository when it is not
@@ -159,13 +169,13 @@ export function classifyStatus(
     // (23.12.2026).
     status = 'FROZEN';
     reason = `Orphaned: ${orphanNote(facts)}, running for ${formattedUptime}`;
-  } else if (isOtherRepo && isStaleByAge && !keptAliveByOwner && quietLongEnough) {
+  } else if (isOtherRepo && judgedByAge && quietLongEnough) {
     // Age alone called sessions stale that were still in use at an open editor:
     // a session in another repository is stale only when it is old AND has used no CPU time
     // for a measured window.
     status = 'STALE';
     reason = `Session in ${displayCwd}, running for ${formattedUptime}, ${idleNote}${hostNote}`;
-  } else if (isOtherRepo && isStaleByAge && !keptAliveByOwner) {
+  } else if (isOtherRepo && judgedByAge) {
     reason =
       cpuTimeSec === undefined
         ? `Session in ${displayCwd}, running for ${formattedUptime}${hostNote}; its CPU time cannot be read, so it is never called stale`
@@ -174,17 +184,7 @@ export function classifyStatus(
           : startedProcessRecently
             ? `Session in ${displayCwd}, running for ${formattedUptime}${hostNote}; in use: started a process ${formatDuration(Math.floor(sinceNewChildMs! / 1000))} ago`
             : `Session in ${displayCwd}, running for ${formattedUptime}${hostNote}; in use: ${formatCpu(usedInWindowSec)} CPU time in the last ${formatDuration(limits.staleQuietSec)}`;
-  } else if (
-    !belongsToWatchedRepo &&
-    !facts.cwd &&
-    // not read is not none: it may work in a repository (maintainer decision, 07.12.2026)
-    !facts.cwdUnreadable &&
-    isStaleByAge &&
-    quietLongEnough &&
-    category === 'mcp' &&
-    !keptAliveByOwner
-  ) {
-    // Detached MCP process without a repository cwd, older than staleSessionHours
+  } else if (judgedByAge && quietLongEnough) {
     status = 'STALE';
     reason = `MCP process without a working directory, running for ${formattedUptime}, ${idleNote}${hostNote}`;
   } else if (category === 'mcp' && !hasCpuActivity && facts.hasLiveParentChain) {
@@ -214,7 +214,13 @@ export function classifyStatus(
     if (status === 'FROZEN' || status === 'STALE') status = 'IDLE';
     reason = 'Paused by strayps; resume continues it';
   }
-  return { status, reason };
+
+  // Only what more watching can settle: not what a rule before the age rules decided, and not a
+  // process whose CPU time cannot be read, which is never called stale
+  const decidedBeforeAge = status === 'FROZEN' || facts.paused || (isDevServer && !isOtherRepo);
+  const staleUnknown =
+    judgedByAge && !decidedBeforeAge && cpuTimeSec !== undefined && usedInWindowSec === undefined;
+  return { status, reason, ...(staleUnknown ? { staleUnknown } : {}) };
 }
 
 /**

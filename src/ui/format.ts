@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { STALE_QUIET_SEC } from '../core/processes/classify.js';
 import { formatMemory, sumMemory } from '../core/processes/memory.js';
 import type { MonitoredProcess } from '../core/processes/types.js';
 import { NO_REPOSITORY_HINT, NO_REPOSITORY_NOTICE } from '../core/repository.js';
@@ -243,22 +244,38 @@ export function statusScanFailure(snapshot: StatusSnapshot): string | undefined 
   return snapshot.events.find((event) => event.type === 'scan-error')?.message;
 }
 
-/** A compact multi-line status report (metrics + processes) for non-interactive output. */
+/**
+ * A compact multi-line status report (metrics + processes) for non-interactive output. `oneScan`:
+ * for `strayps status`, which cannot tell whether an old process is stale. It said "0 stale/frozen"
+ * about processes `strayps watch` called STALE (23.12.2026).
+ */
 export function formatStatusReport(
   snapshot: StatusSnapshot,
   palette: Palette,
   width: number = 120,
+  { oneScan = false }: { oneScan?: boolean } = {},
 ): string[] {
   const totals = processTotals(snapshot.processes, 1);
+  const unknown = oneScan ? snapshot.processes.filter((p) => p.staleUnknown).length : 0;
+  const counted = unknown > 0 ? 'frozen' : 'stale/frozen';
   const repo =
     snapshot.rootDir === null
       ? [`  Repo:        none. ${NO_REPOSITORY_NOTICE}`, `               ${NO_REPOSITORY_HINT}`]
       : [`  Repo:        ${sanitize(tildify(snapshot.rootDir))}`];
   const lines = [
     ...repo,
-    `  Processes:   ${totals.count} monitored (${totals.total}) · ${totals.staleCount} stale/frozen (${totals.stale})`,
+    `  Processes:   ${totals.count} monitored (${totals.total}) · ${totals.staleCount} ${counted} (${totals.stale})`,
+    ...(unknown > 0 ? staleUnknownLines(unknown, snapshot.config.limits.staleSessionHours) : []),
     '',
     ...formatProcessTable(snapshot.processes, palette, width, snapshot.rootDir !== null),
   ];
   return lines;
+}
+
+function staleUnknownLines(count: number, staleSessionHours: number): string[] {
+  const [processes, what] = count === 1 ? ['process', 'whether it is idle'] : ['processes', 'which of them are idle'];
+  return [
+    `  Stale:       not known for ${count} ${processes} older than ${staleSessionHours} h.`,
+    `               strayps watch tells after ${STALE_QUIET_SEC / 60} minutes ${what}.`,
+  ];
 }

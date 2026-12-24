@@ -167,6 +167,37 @@ describe('process status rules', () => {
     expect(agent.reason).not.toContain('parent is gone');
   });
 
+  it('marks what only watching can tell: old enough to be called STALE, but not watched for the whole window', () => {
+    const unwatched = facts({ usedInWindowSec: undefined });
+    expect(classifyStatus(unwatched, limits)).toMatchObject({ status: 'IDLE', staleUnknown: true });
+    // CPU time used just now does not settle it: idle agents tick too
+    expect(classifyStatus({ ...unwatched, hasCpuActivity: true }, limits)).toMatchObject({ status: 'ACTIVE', staleUnknown: true });
+    // an MCP server that works nowhere, below a shell nobody may use any more
+    const server = facts({ usedInWindowSec: undefined, category: 'mcp', cwd: undefined, displayCwd: undefined });
+    expect(classifyStatus(server, limits)).toMatchObject({ status: 'STANDBY', staleUnknown: true });
+
+    // once it was watched for the window, its status says it
+    expect(classifyStatus(facts(), limits)).toMatchObject({ status: 'STALE' });
+    expect(classifyStatus(facts(), limits).staleUnknown).toBeUndefined();
+    expect(classifyStatus({ ...server, usedInWindowSec: 0 }, limits).staleUnknown).toBeUndefined();
+
+    // what no watching would call stale
+    const settled: Array<[string, ProcessFacts]> = [
+      ['younger than the limit', { ...unwatched, elapsedSec: limits.staleSessionSec - 1 }],
+      ['of the current repository', { ...unwatched, belongsToWatchedRepo: true }],
+      ['CPU time that cannot be read', { ...unwatched, cpuTimeSec: undefined }],
+      ['held by strayps', { ...unwatched, paused: true }],
+      ['an orphan', { ...unwatched, category: 'mcp', ppid: 1, pgid: 300 }],
+      ['a server waiting for its agent', { ...unwatched, category: 'mcp', parentAgentStatus: 'IDLE' }],
+      ['a server waiting for its app', { ...unwatched, category: 'mcp', host: 'VS Code' }],
+      ['a server whose directory was not read', { ...server, cwdUnreadable: true }],
+      ['a dev server', { ...server, name: 'node', cmd: 'node /x/ui-mcp/node_modules/.bin/vite' }],
+    ];
+    for (const [what, process] of settled) {
+      expect(classifyStatus(process, limits).staleUnknown, what).toBeUndefined();
+    }
+  });
+
   it('uses the configured thresholds, never the defaults', () => {
     // a lower age setting makes a 2 h session old enough, a higher one keeps a 7 h session young
     const hourly: ClassifyLimits = { ...limits, staleSessionSec: 3600 };

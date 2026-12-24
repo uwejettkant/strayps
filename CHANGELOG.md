@@ -12,6 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Old orphans:** a process whose parent is gone, older than `limits.staleSessionHours` and working outside the current repository, was `IDLE` for ten minutes and then `STALE`, and nothing said that its parent was gone. It is `FROZEN` from the first scan on now, also in `strayps status`.
 - **One alert per orphan:** an orphan that uses a little CPU time now and then left `FROZEN` for one scan each time and was logged as a new critical alert with the next one. It is logged once now.
 - **Entry points of containers:** what PID 1 of a container started itself (it is in the process group of PID 1) is no longer taken for an orphan.
+- **`strayps status` and stale processes:** one scan cannot tell whether an old process is idle, but `status` counted "0 stale/frozen" while `strayps watch` called the same processes `STALE`. It now says for how many processes older than `limits.staleSessionHours` this is not known, and counts only what is frozen until then.
+- **Description of `limits.mcpSilenceTimeoutSec`:** it is the age from which an orphaned process that uses no CPU time counts as frozen, not a time without CPU activity. The behavior is unchanged.
 
 ## [0.1.2] - 2026-12-22
 

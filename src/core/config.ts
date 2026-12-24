@@ -107,7 +107,7 @@ const CONFIG_SCHEMA: ConfigFileSchema = {
 
 /** What each setting does. Shown by `strayps config`; the README table mirrors it. */
 export const CONFIG_KEY_INFO: Record<ConfigKey, string> = {
-  'limits.mcpSilenceTimeoutSec': 'seconds without CPU activity before an orphaned process (its parent is gone) counts as frozen',
+  'limits.mcpSilenceTimeoutSec': 'age in seconds from which an orphaned process (its parent is gone) that uses no CPU time counts as frozen',
   'limits.staleSessionHours': 'hours after which a session outside the current repository (any session when there is none) counts as stale, if it is also idle for ten minutes (no new process, under 8 s CPU time)',
   agents:
     'more program names to treat as coding agents (exact name, e.g. vibe); agents that start MCP servers are found without this',

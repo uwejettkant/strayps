@@ -701,7 +701,7 @@ export class ProcessMonitor extends EventEmitter {
           !this.terminator.endingAbove(tree, raw.pid, agentPid)));
     const paused = this.pauseController.stillHeld(raw, scan, scan.heldAfterList(raw.pid));
 
-    const { status, reason } = classifyStatus(
+    const { status, reason, staleUnknown } = classifyStatus(
       {
         pid: raw.pid,
         ppid: raw.ppid,
@@ -757,6 +757,7 @@ export class ProcessMonitor extends EventEmitter {
       silenceSec,
       status,
       reason,
+      ...(staleUnknown ? { staleUnknown } : {}),
       inWatchedRepo: belongsToWatchedRepo,
       pauseTarget,
       paused,
