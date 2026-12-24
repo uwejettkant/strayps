@@ -5,7 +5,7 @@ import type { CwdLookup } from '../src/core/processes/cwd.js';
 import { STALE_QUIET_SEC } from '../src/core/processes/classify.js';
 import { isAppOrTerminal } from '../src/core/processes/recognition.js';
 import type { RawProcessInfo } from '../src/core/processes/types.js';
-import { agent, mcp, OTHER, REPO, setup } from './helpers/processes.js';
+import { agent, mcp, OTHER, REPO, setup, VSCODE_HELPER } from './helpers/processes.js';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -1731,5 +1731,168 @@ describe('npm exec wrapper whose ps comm is the npm process title', () => {
     const list = await scanWhileAgentWorks(session('npm', title));
     expect(list.find((p) => p.pid === 201)!.status).toBe('STANDBY');
     expect(list.filter((p) => p.status === 'STALE').map((p) => p.pid)).toEqual([]);
+  });
+});
+
+describe('orphans behind a launcher', () => {
+  // As on a real machine: PID 1 is in the table, and what an agent or app started keeps the process
+  // group it was started in (50 here, its leader is gone) instead of leading one of its own.
+  const init: RawProcessInfo = { pid: 1, ppid: 0, pgid: 1, name: '/sbin/launchd', cmd: '/sbin/launchd', etime: '20-00:00:00' };
+  const NPX = 'npm exec @playwright/mcp@0.0.78 --cdp-endpoint http://127.0.0.1:9222';
+  const wrapper = (pid: number, ppid: number, extra: Partial<RawProcessInfo> = {}): RawProcessInfo => ({
+    pid,
+    ppid,
+    pgid: 50,
+    name: NPX,
+    cmd: NPX,
+    cpu: 0,
+    etime: '01:00',
+    ...extra,
+  });
+  const server = (pid: number, ppid: number, extra: Partial<RawProcessInfo> = {}): RawProcessInfo =>
+    mcp(pid, ppid, { pgid: 50, etime: '01:00', cpuTimeSec: 0.4, ...extra });
+  const OFFSETS_SEC = [0, 46, STALE_QUIET_SEC, STALE_QUIET_SEC + 3600];
+
+  it('calls an MCP server FROZEN when the launcher above it lost its parent, through any number of launchers', async () => {
+    // Real run on 23.12.2026: an agent had started the same server twice, directly and through
+    // `npm exec`, and was killed. The direct one became FROZEN; the other stayed STANDBY ("PPID 98490
+    // alive ... waiting for tool call"), because only its wrapper had moved to PID 1.
+    const { monitor } = setup([
+      init,
+      wrapper(200, 1),
+      server(201, 200),
+      server(202, 1),
+      // sh -> npm exec -> sh -> server
+      { pid: 210, ppid: 1, pgid: 50, name: 'sh', cmd: 'sh -c "npx some-mcp-server --token s3cr3t"', etime: '01:00' },
+      wrapper(211, 210),
+      { pid: 212, ppid: 211, pgid: 50, name: 'sh', cmd: 'sh -c some-mcp-server', etime: '01:00' },
+      server(213, 212),
+      // uvx names the server it runs, so the launcher itself is listed too
+      { pid: 220, ppid: 1, pgid: 50, name: 'uv', cmd: 'uv tool run mcp-server-fetch', etime: '01:00' },
+      { pid: 221, ppid: 220, pgid: 50, name: 'python3', cmd: 'python3 /x/bin/mcp-server-fetch', etime: '01:00' },
+      // a server another MCP server started is left behind with it
+      server(230, 1, { cmd: 'node /x/node_modules/.bin/mcp-proxy' }),
+      server(231, 230),
+    ]);
+    const t0 = 5_000_000;
+    for (const offsetSec of OFFSETS_SEC) {
+      const list = await monitor.scan(t0 + offsetSec * 1000);
+      expect(list.map((p) => [p.pid, p.status, p.host]).sort(), `+${offsetSec}s`).toEqual(
+        [201, 202, 213, 220, 221, 230, 231].map((pid) => [pid, 'FROZEN', 'detached']),
+      );
+      const reasons = new Map(list.map((p) => [p.pid, p.reason]));
+      expect(reasons.get(201)).toBe('Orphaned: the launcher that started it (npm, PID 200) lost its parent, running for 1m 0s');
+      // the topmost launcher is the one without a parent; only its name is shown, never its arguments
+      expect(reasons.get(213)).toBe('Orphaned: the launcher that started it (sh, PID 210) lost its parent, running for 1m 0s');
+      expect(reasons.get(221)).toContain('the launcher that started it (uv, PID 220) lost its parent');
+      expect(reasons.get(231)).toContain('the MCP server that started it (PID 230) lost its parent');
+      expect(reasons.get(202)).toContain('its parent is gone (PPID 1)');
+    }
+    expect(monitor.getFrozenProcesses()).toHaveLength(7);
+  });
+
+  it('keeps an MCP server behind a launcher in STANDBY while its agent or app runs, or without evidence that the launcher is an orphan', async () => {
+    const hour = { etime: '01:00:00' };
+    const { monitor } = setup([
+      init,
+      // the agent outlived its terminal: an orphan by its parent, but alive, and the server waits for it
+      agent(100, OTHER, { ppid: 1, pgid: 50, ...hour }),
+      wrapper(101, 100, hour),
+      server(102, 101, hour),
+      // an editor, started from the Dock
+      { pid: 110, ppid: 1, pgid: 110, name: '/Applications/Visual Studio Code.app/Contents/MacOS/Code', cmd: '/Applications/Visual Studio Code.app/Contents/MacOS/Code', ...hour },
+      { pid: 111, ppid: 110, pgid: 110, name: VSCODE_HELPER, cmd: VSCODE_HELPER, ...hour },
+      wrapper(112, 111, { pgid: 110, ...hour }),
+      server(113, 112, { pgid: 110, ...hour }),
+      // launchd started this wrapper itself: it leads its own process group
+      wrapper(120, 1, { pgid: 120, ...hour }),
+      server(121, 120, { pgid: 120, ...hour }),
+      // the lister read no process group: no evidence
+      wrapper(130, 1, { pgid: undefined, ...hour }),
+      server(131, 130, hour),
+      // an agent nobody listed, itself without a parent: found by its server, and still its client
+      { pid: 140, ppid: 1, pgid: 50, name: 'tool-agent', cmd: '/x/bin/tool-agent', cwd: OTHER, ...hour },
+      wrapper(141, 140, hour),
+      server(142, 141, hour),
+      // an agent the `agents` setting names like a launcher is an agent all the same
+      { pid: 150, ppid: 1, pgid: 50, name: 'yarn', cmd: 'yarn my-agent', cwd: OTHER, ...hour },
+      server(151, 150, hour),
+    ]);
+    monitor.setAgentNames(['yarn']);
+    const t0 = 5_000_000;
+    for (const offsetSec of OFFSETS_SEC) {
+      const byPid = new Map((await monitor.scan(t0 + offsetSec * 1000)).map((p) => [p.pid, p]));
+      for (const [pid, agentPid, host] of [
+        [102, 100, undefined],
+        [113, undefined, 'VS Code'],
+        [121, undefined, undefined],
+        [131, undefined, undefined],
+        [142, 140, undefined],
+        [151, 150, undefined],
+      ] as const) {
+        expect(byPid.get(pid), `PID ${pid} at +${offsetSec}s`).toMatchObject({ status: 'STANDBY', category: 'mcp' });
+        expect(byPid.get(pid)?.agentPid, `agent of PID ${pid}`).toBe(agentPid);
+        expect(byPid.get(pid)?.host, `host of PID ${pid}`).toBe(host);
+      }
+      expect(monitor.getFrozenProcesses()).toEqual([]);
+    }
+  });
+
+  it('does not call what PID 1 itself started an orphan: in a container that is the program, not an init that adopts', async () => {
+    const { monitor } = setup([
+      // docker run ... npx some-mcp-server: PID 1 leads group 1, and what it starts stays in it
+      wrapper(1, 0, { pgid: 1 }),
+      { pid: 7, ppid: 1, pgid: 1, name: 'sh', cmd: 'sh -c some-mcp-server', etime: '01:00' },
+      server(8, 7, { pgid: 1 }),
+      server(9, 1, { pgid: 1 }),
+      // left behind by a shell that ran in the same container and is gone (group 50)
+      wrapper(60, 1),
+      server(61, 60),
+      server(62, 1),
+    ]);
+    for (const offsetSec of OFFSETS_SEC) {
+      const list = await monitor.scan(5_000_000 + offsetSec * 1000);
+      const status = new Map(list.map((p) => [p.pid, p.status]));
+      expect([8, 9].map((pid) => status.get(pid)), `+${offsetSec}s`).toEqual(['STANDBY', 'STANDBY']);
+      expect([61, 62].map((pid) => status.get(pid)), `+${offsetSec}s`).toEqual(['FROZEN', 'FROZEN']);
+    }
+  });
+
+  it('turns the server behind npm exec FROZEN on the scan after its agent died', async () => {
+    const { monitor, procs, alive } = setup([
+      init,
+      agent(100, OTHER, { ppid: 50, pgid: 50, etime: '20:00' }),
+      wrapper(200, 100, { cwd: OTHER, etime: '20:00' }),
+      server(201, 200, { cwd: OTHER, etime: '20:00' }),
+    ]);
+    const t0 = 5_000_000;
+    const before = (await monitor.scan(t0)).find((p) => p.pid === 201)!;
+    expect(before).toMatchObject({ status: 'STANDBY', agentPid: 100 });
+
+    alive.delete(100);
+    procs.find((p) => p.pid === 200)!.ppid = 1;
+    const after = await monitor.scan(t0 + 2_000);
+    expect(after.map((p) => [p.pid, p.status, p.host, p.agentPid])).toEqual([[201, 'FROZEN', 'detached', undefined]]);
+  });
+
+  it('Linux: a launcher systemd --user adopted leaves its server behind as an orphan, one it started as a service does not', async () => {
+    const { monitor } = setup([
+      { pid: 770, ppid: 1, pgid: 770, name: 'systemd', cmd: '/usr/lib/systemd/systemd --user', etime: '5-00:00:00' },
+      // Linux cuts comm to 15 bytes
+      wrapper(800, 770, { name: 'npm exec @playw' }),
+      server(801, 800),
+      // younger than the silence timeout: not FROZEN yet, but not said to wait under a living parent either
+      server(802, 800, { etime: '00:30' }),
+      // it still works
+      server(803, 800, { cpu: 2 }),
+      wrapper(810, 770, { pgid: 810, name: 'npm exec @playw' }),
+      server(811, 810, { pgid: 810 }),
+    ]);
+    const byPid = new Map((await monitor.scan(5_000_000)).map((p) => [p.pid, p]));
+    expect(byPid.get(801)).toMatchObject({ status: 'FROZEN', host: 'detached' });
+    expect(byPid.get(801)?.reason).toContain('the launcher that started it (npm, PID 800) lost its parent');
+    expect(byPid.get(802)).toMatchObject({ status: 'IDLE', host: 'detached' });
+    expect(byPid.get(803)).toMatchObject({ status: 'ACTIVE', host: 'detached' });
+    expect(byPid.get(811)).toMatchObject({ status: 'STANDBY', host: undefined });
   });
 });

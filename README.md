@@ -81,7 +81,7 @@ Each row shows the process, what kind it is (`agent`, `mcp` or `child`), its wor
 | `IDLE` | It used none; an agent of the current repository (the one strayps was started in) is only ever `ACTIVE` or `IDLE`. Without a current repository no agent is kept from the rows below |
 | `STANDBY` | An MCP server whose parent is alive, waiting for its next tool call. An MCP server of an editor or desktop app that is still running, or of an agent that is still in use, stays `STANDBY`, however long it waits |
 | `STALE` | Older than 6 hours, and in ten minutes of watching it started no new process (a working agent runs tools: a shell, `git`, tests) and used less than 8 seconds of CPU time: a session outside the current repository, which is any session when there is none (with its idle MCP servers and child processes), or an MCP server that neither an active agent nor a running app holds |
-| `FROZEN` | Its parent is gone (reparented to PID 1, or to `systemd --user` on Linux; an app that macOS launchd or Linux `systemd --user` started itself leads its own process group and does not count), it is at least 45 seconds old and used no CPU time since the last scan |
+| `FROZEN` | Its parent is gone (reparented to PID 1, or to `systemd --user` on Linux; an app that macOS launchd or Linux `systemd --user` started itself leads its own process group and does not count), or it was started through a launcher (`npm exec`, `npx`, `uvx`, a shell) or another MCP server whose parent is gone. It is at least 45 seconds old and used no CPU time since the last scan |
 
 These are observations, not verdicts: nothing is labeled safe to kill, and there is no bulk cleanup. An idle session at an editor window you will come back to tomorrow looks the same as a forgotten one, and without a current repository that includes the session you are working in. You end a process with `kill <pid>` in the terminal, after a confirmation: SIGTERM first, SIGKILL only if it has not exited 3 seconds later. Stopping strayps right after a kill does not cut that short: it waits out the rest of the 3 seconds, and ends as soon as the process is gone.
 
@@ -281,7 +281,7 @@ git clone https://github.com/uwejettkant/strayps.git
 cd strayps
 npm install
 
-npm run check     # Typecheck, 509 automated tests (Vitest), build — the gate before every commit
+npm run check     # Typecheck, 515 automated tests (Vitest), build — the gate before every commit
 npm test          # Tests only
 npm run build     # Bundle library, binary and .d.ts types via tsup
 npm run demo      # Simulated session, ends and pauses nothing real

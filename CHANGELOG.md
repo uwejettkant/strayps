@@ -4,6 +4,13 @@ All notable changes to `strayps` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **MCP servers left behind under `npm exec` / `npx` / `uvx`:** when an agent dies, only the wrapper it started moves to PID 1 (or `systemd --user`), so the server below it stayed `STANDBY` ("waiting for tool call") for good. A process is now called `FROZEN` as well when the launcher or MCP server it was started through has lost its parent; its row says `DETACHED`, and the reason names that launcher. Nothing changes while the agent or app that started it still runs.
+- **Entry points of containers:** what PID 1 of a container started itself (it is in the process group of PID 1) is no longer taken for an orphan.
+
 ## [0.1.2] - 2026-12-22
 
 ### Fixed

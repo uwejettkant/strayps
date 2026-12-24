@@ -4,7 +4,7 @@
 // behind them: skill process-classification, section 2.
 
 import { programCommand } from './program-names.js';
-import { NON_APP_HOSTS } from './recognition.js';
+import { lostItsParent, NON_APP_HOSTS, type OrphanedVia } from './recognition.js';
 import type { AgentDetection, ProcessCategory, ProcessHealthStatus } from './types.js';
 
 /**
@@ -42,11 +42,14 @@ export interface ProcessFacts {
   host?: string;
   /**
    * Its parent is in the process table, and so is the parent's parent unless that is PID 1 or
-   * unknown (the table as `ps` read it, not only what strayps lists).
+   * unknown (the table as `ps` read it, not only what strayps lists). Never for an orphan behind a
+   * launcher (`orphanedVia`).
    */
   hasLiveParentChain: boolean;
   /** Direct parent is Linux `systemd --user` (a child subreaper that adopts user-session orphans). */
   adoptedBySubreaper?: boolean;
+  /** Its own parent runs, but only as a launcher or MCP server that lost its parent. */
+  orphanedVia?: OrphanedVia;
   elapsedSec: number;
   formattedUptime: string;
   /**
@@ -102,16 +105,9 @@ export function classifyStatus(
   const hostNote = host && host !== 'detached' ? `, attached to ${host}` : '';
 
   const isStaleByAge = elapsedSec >= limits.staleSessionSec;
-  // PPID 1 alone does not mean the parent is gone: on macOS launchd is the parent of every app
-  // started from the Dock or Finder, and makes each one the leader of its own process group.
-  // On Linux, `systemd --user` acts as a subreaper for user sessions and adopts orphans the same
-  // way (keeping their old process group while real user services lead their own group).
-  // Without a known group there is no evidence, so nothing is called orphaned.
   const isOrphaned =
-    (facts.ppid === 1 || Boolean(facts.adoptedBySubreaper)) &&
-    facts.pgid !== undefined &&
-    facts.pgid !== facts.pid &&
-    category !== 'agent';
+    category !== 'agent' &&
+    (facts.orphanedVia !== undefined || lostItsParent(facts, Boolean(facts.adoptedBySubreaper)));
   const isDevServer = isDevServerProcess(facts.name, facts.cmd);
 
   // An idle MCP server of an open editor or desktop app waits for its next tool call; it was
@@ -183,8 +179,7 @@ export function classifyStatus(
     reason = `MCP process without a working directory, running for ${formattedUptime}, ${idleNote}${hostNote}`;
   } else if (isOrphaned && !hasCpuActivity && elapsedSec >= limits.mcpSilenceTimeoutSec) {
     status = 'FROZEN';
-    const parentNote = facts.ppid === 1 ? 'PPID 1' : 'reparented to systemd --user';
-    reason = `Orphaned: its parent is gone (${parentNote}), running for ${formattedUptime}`;
+    reason = `Orphaned: ${orphanNote(facts)}, running for ${formattedUptime}`;
   } else if (category === 'mcp' && !hasCpuActivity && facts.hasLiveParentChain) {
     // MCP child server whose parent is alive: 0% CPU is normal standby behavior
     // while it waits for stdin tool requests, regardless of session age.
@@ -213,6 +208,16 @@ export function classifyStatus(
     reason = 'Paused by strayps; resume continues it';
   }
   return { status, reason };
+}
+
+/**
+ * Whose parent is gone. A launcher is named by its program only: the list seldom shows it, and its
+ * command line can hold a token.
+ */
+function orphanNote({ ppid, orphanedVia: via }: ProcessFacts): string {
+  if (!via) return `its parent is gone (${ppid === 1 ? 'PPID 1' : 'reparented to systemd --user'})`;
+  const above = via.launcher ? `launcher that started it (${via.launcher}, ` : 'MCP server that started it (';
+  return `the ${above}PID ${via.pid}) lost its parent`;
 }
 
 /**

@@ -254,6 +254,53 @@ export function isSystemdUser(raw: Pick<RawProcessInfo, 'ppid' | 'name' | 'cmd'>
 }
 
 /**
+ * True when the parent of a process is gone: PID 1 or Linux's `systemd --user` took it over, and it
+ * is still in the process group it was started in. PPID 1 alone does not mean that: on macOS
+ * launchd is the parent of every app started from the Dock or Finder, and makes each one the leader
+ * of its own process group, as `systemd --user` does with the services it starts. In a container
+ * PID 1 is often the program itself, and what it starts stays in its group. Without a known group
+ * there is no evidence, so nothing is called orphaned.
+ */
+export function lostItsParent(
+  { pid, ppid, pgid }: Pick<RawProcessInfo, 'pid' | 'ppid' | 'pgid'>,
+  adoptedBySubreaper: boolean,
+): boolean {
+  return (ppid === 1 || adoptedBySubreaper) && pgid !== undefined && pgid !== pid && pgid !== ppid;
+}
+
+/** The process above an orphan that lost its parent (see `orphanedVia`). */
+export interface OrphanedVia {
+  pid: number;
+  /** Its program name when it is a launcher (npm, uv, sh, ...); undefined for an MCP server. */
+  launcher?: string;
+}
+
+/**
+ * The launcher (npm exec, uvx, a shell) or MCP server above `raw` that lost its parent and leaves
+ * `raw` behind with it. An agent that dies takes neither its `npm exec` wrapper along nor the server
+ * below it, and only the wrapper moves to PID 1: that server stayed STANDBY, "waiting for tool
+ * call", for good (seen on 23.12.2026). Undefined as soon as anything else lies in between, such as
+ * an agent or an app: that one started it and still runs.
+ */
+export function orphanedVia(
+  raw: RawProcessInfo,
+  tree: ProcessTree,
+  categoryOf: (pid: number) => ProcessCategory | undefined,
+): OrphanedVia | undefined {
+  for (const cur of tree.ancestors(raw.pid)) {
+    const above = tree.get(cur);
+    const category = categoryOf(cur);
+    // Also one the `agents` setting names like a launcher (yarn): an agent is never passed
+    if (!above || category === 'agent') return undefined;
+    const launcher = programNames(above).find((name) => LAUNCHER_NAMES.has(name));
+    if (launcher === undefined && category !== 'mcp') return undefined;
+    const parent = above.ppid ? tree.get(above.ppid) : undefined;
+    if (lostItsParent(above, Boolean(parent && isSystemdUser(parent)))) return { pid: cur, launcher };
+  }
+  return undefined;
+}
+
+/**
  * The application a process tree hangs off (VS Code, Claude Desktop, a terminal, ...), from the
  * nearest ancestor that is one; 'detached' for a process whose parent is PID 1, or an orphan
  * adopted by Linux `systemd --user` (its process group no longer matches its PID).

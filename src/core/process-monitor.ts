@@ -15,6 +15,7 @@ import {
   IGNORED_SYSTEM_PATTERNS,
   isSystemdUser,
   LAUNCHER_NAMES,
+  orphanedVia,
   recognizeProcess,
 } from './processes/recognition.js';
 import {
@@ -662,7 +663,10 @@ export class ProcessMonitor extends EventEmitter {
     // wherever its own working directory is (many MCP servers run in "/" or their install dir).
     const belongsToWatchedRepo = this.isInsideRoot(rawCwd) || hasRepoAncestor(raw.pid);
 
-    const host = detectHost(raw, tree);
+    // Behind a launcher that lost its parent it is as detached as that launcher
+    const via =
+      category === 'agent' ? undefined : orphanedVia(raw, tree, (pid) => scan.candidateByPid.get(pid)?.category);
+    const host = via ? 'detached' : detectHost(raw, tree);
 
     // Check whether this process (or its parent wrapper) has a living parent agent.
     // An orphan adopted by Linux `systemd --user` (pgid !== pid) has lost its real parent even
@@ -673,6 +677,7 @@ export class ProcessMonitor extends EventEmitter {
     const grandparent = raw.ppid ? tree.parentOf(raw.ppid) : undefined;
     const hasLiveParentChain = Boolean(
       !orphanedUnderSubreaper &&
+        !via &&
         raw.ppid &&
         tree.has(raw.ppid) &&
         (!grandparent || grandparent === 1 || tree.has(grandparent)),
@@ -710,6 +715,7 @@ export class ProcessMonitor extends EventEmitter {
         host,
         hasLiveParentChain,
         adoptedBySubreaper,
+        orphanedVia: via,
         elapsedSec,
         formattedUptime,
         hasCpuActivity: activity.hasCpuActivity,
