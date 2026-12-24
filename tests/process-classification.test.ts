@@ -1753,6 +1753,14 @@ describe('orphans behind a launcher', () => {
     mcp(pid, ppid, { pgid: 50, etime: '01:00', cpuTimeSec: 0.4, ...extra });
   const OFFSETS_SEC = [0, 46, STALE_QUIET_SEC, STALE_QUIET_SEC + 3600];
   const hour = { etime: '01:00:00' };
+  /** The shared monitor with a monotonic clock that shows the time each scan is given. */
+  const watched = (...[procs, options]: Parameters<typeof setup>): ReturnType<typeof setup> => {
+    let clock = 0;
+    const world = setup(procs, { ...options, monotonicNow: () => clock });
+    const scan = world.monitor.scan.bind(world.monitor);
+    world.monitor.scan = (now = clock) => scan((clock = now));
+    return world;
+  };
   /** The shell of a terminal tab, for an agent that runs in it. */
   const tab: RawProcessInfo = { pid: 71, ppid: 1, pgid: 71, name: 'zsh', cmd: '-zsh', etime: '02:00:00' };
 
@@ -1760,7 +1768,7 @@ describe('orphans behind a launcher', () => {
     // Real run on 23.12.2026: an agent had started the same server twice, directly and through
     // `npm exec`, and was killed. The direct one became FROZEN; the other stayed STANDBY ("PPID 98490
     // alive ... waiting for tool call"), because only its wrapper had moved to PID 1.
-    const { monitor } = setup([
+    const { monitor } = watched([
       init,
       wrapper(200, 1),
       server(201, 200),
@@ -1792,7 +1800,7 @@ describe('orphans behind a launcher', () => {
 
   it('keeps an MCP server behind a launcher in STANDBY while its agent or app runs, or without evidence that the launcher is an orphan', async () => {
     const hour = { etime: '01:00:00' };
-    const { monitor } = setup([
+    const { monitor } = watched([
       init,
       // the agent outlived its terminal: an orphan by its parent, but alive, and the server waits for it
       agent(100, OTHER, { ppid: 1, pgid: 50, ...hour }),
@@ -1854,7 +1862,7 @@ describe('orphans behind a launcher', () => {
     // Safety review of 24.12.2026: a busy proxy, put in the background by a script, and every server
     // behind it was FROZEN while it waited for the next request of the proxy
     for (const busy of [true, false]) {
-      const { monitor, procs } = setup([
+      const { monitor, procs } = watched([
         init,
         server(230, 1, { cmd: 'node /x/node_modules/.bin/mcp-proxy', cpu: busy ? 2 : 0 }),
         server(231, 230),
@@ -1873,11 +1881,11 @@ describe('orphans behind a launcher', () => {
     }
   });
 
-  it('does not call an orphan FROZEN while it is in use, such as a server a script put in the background', async () => {
+  it('does not call an orphan FROZEN once it was seen at work, such as a server a script put in the background', async () => {
     // Safety review of 24.12.2026: `npx some-mcp-server --port 3000 &` in a script, used over HTTP.
     // The age rules had said "in use: ..." of it; with the orphan rule before them it was FROZEN.
     for (const ageSec of [3600, 7 * 3600]) {
-      const { monitor, procs } = setup([init, wrapper(200, 1, { cwd: OTHER }), server(201, 200, { cwd: OTHER }), server(202, 1)]);
+      const { monitor, procs } = watched([init, wrapper(200, 1, { cwd: OTHER }), server(201, 200, { cwd: OTHER }), server(202, 1)]);
       const t0 = 5_000_000;
       const scanAt = async (sec: number) => {
         for (const proc of procs) if (proc.pid !== 1) proc.etime = etime(ageSec + sec);
@@ -1888,12 +1896,18 @@ describe('orphans behind a launcher', () => {
         const isUsedNow = sec % 20 === 10;
         if (isUsedNow) for (const proc of procs.slice(2)) proc.cpuTimeSec = proc.cpuTimeSec! + 0.5;
         const list = await scanAt(sec);
+        // the first 8 s of CPU time are the evidence: until then one look says no more than that its parent is gone
+        const isKnownAtWork = sec >= 310;
+        if (!isUsedNow || isKnownAtWork) {
+          expect(list.map((p) => [p.pid, p.status]), `${ageSec} s old, +${sec}s`).toEqual(
+            [201, 202].map((pid) => [pid, isUsedNow ? 'ACTIVE' : isKnownAtWork ? 'IDLE' : 'FROZEN']),
+          );
+        }
+        if (sec === 320) expect(list[1].reason).toContain('; 8.00 s CPU time in the last 5m · its parent is gone');
         if (sec < STALE_QUIET_SEC) continue;
-        expect(list.map((p) => [p.pid, p.status]), `${ageSec} s old, +${sec}s`).toEqual(
-          [201, 202].map((pid) => [pid, isUsedNow ? 'ACTIVE' : 'IDLE']),
-        );
-        expect(list[0].reason).toMatch(/^Running for .*; in use: 15\.\d\d s CPU time in the last 10m · the launcher that started it \(npm, PID 200\) lost its parent$/);
-        expect(list[1].reason).toMatch(/^Running for .*; in use: 15\.\d\d s CPU time in the last 10m · its parent is gone \(PPID 1\)$/);
+        // what was measured, not "in use": a server that spins because its client is gone looks the same
+        expect(list[0].reason).toMatch(/^Running for [^;]*; 15\.\d\d s CPU time in the last 10m · the launcher that started it \(npm, PID 200\) lost its parent$/);
+        expect(list[1].reason).toMatch(/^Running for [^;]*; 15\.\d\d s CPU time in the last 10m · its parent is gone \(PPID 1\)$/);
       }
       // nobody has used it for ten minutes: left behind after all
       await scanAt(3 * STALE_QUIET_SEC - 10);
@@ -1901,10 +1915,96 @@ describe('orphans behind a launcher', () => {
     }
   });
 
+  it('counts only what a server did since its agent went: before that it worked for the agent', async () => {
+    // Safety review of 24.12.2026: an agent died at work, and its servers counted as used for up to ten more minutes
+    for (const ageSec of [3600, 7 * 3600]) {
+      const browser: RawProcessInfo = { pid: 300, ppid: 203, pgid: 50, name: 'chrome', cmd: '/x/chrome --headless', etime: '02:00' };
+      const { monitor, procs, alive } = watched([
+        init,
+        tab,
+        agent(100, OTHER, { ppid: 71, pgid: 50, cpuTimeSec: 50 }),
+        wrapper(200, 100, { cwd: OTHER }),
+        server(201, 200, { cwd: OTHER }),
+        server(202, 100, { cwd: OTHER }),
+        server(203, 100, { cwd: OTHER }),
+        browser,
+      ]);
+      const alerts: Array<[number, string]> = [];
+      monitor.on('process-frozen', (p) => alerts.push([p.pid, p.status]));
+      const scanAt = async (sec: number) => {
+        for (const proc of procs) if (proc.pid !== 1 && proc.pid !== 300) proc.etime = etime(ageSec + sec);
+        const list = await monitor.scan(5_000_000 + sec * 1000);
+        return list.filter((p) => p.category === 'mcp').sort((a, b) => a.pid - b.pid);
+      };
+      const statuses = (list: Awaited<ReturnType<typeof scanAt>>) => list.map((p) => p.status);
+      alive.delete(300);
+      await scanAt(0);
+      // ten minutes of work for the agent: 12 s of CPU time each, and a browser at the end
+      for (const index of [2, 4, 5]) procs[index].cpuTimeSec = procs[index].cpuTimeSec! + 12;
+      await scanAt(STALE_QUIET_SEC - 120);
+      alive.add(300);
+      await scanAt(STALE_QUIET_SEC - 2);
+
+      const gone = STALE_QUIET_SEC;
+      alive.delete(100);
+      for (const index of [3, 5, 6]) procs[index].ppid = 1;
+      for (const sec of [0, 2, 44]) {
+        const list = await scanAt(gone + sec);
+        expect(statuses(list), `${ageSec} s old, +${sec}s`).toEqual(['IDLE', 'IDLE', 'IDLE']);
+        for (const p of list) expect(p.reason).toMatch(/^(Quiet: no CPU activity for \d+s|Idle MCP process waiting for requests) · /);
+      }
+      expect(alerts).toEqual([]);
+      // a tick after that says nothing about its age either
+      procs[5].cpuTimeSec = procs[5].cpuTimeSec! + 0.1;
+      const [, ticking] = await scanAt(gone + 45);
+      expect([ticking.status, ticking.reason]).toEqual([
+        'ACTIVE',
+        expect.stringMatching(/^Session in \/work\/other-repo \(open for [^)]*\) · its parent is gone \(PPID 1\)$/),
+      ]);
+      expect(statuses(await scanAt(gone + 47))).toEqual(['FROZEN', 'FROZEN', 'FROZEN']);
+      expect(alerts.sort()).toEqual([[201, 'FROZEN'], [202, 'FROZEN'], [203, 'FROZEN']]);
+
+      // someone does use two of them: that counts
+      procs[5].cpuTimeSec = procs[5].cpuTimeSec! + 8;
+      procs.push({ ...browser, pid: 301, etime: '00:01' });
+      alive.add(301);
+      await scanAt(gone + 60);
+      const used = await scanAt(gone + 62);
+      expect(statuses(used)).toEqual(['FROZEN', 'IDLE', 'IDLE']);
+      expect(used[1].reason).toContain('; 8.10 s CPU time in the last 1m · its parent is gone');
+      expect(used[2].reason).toContain('; started a process 2s ago · its parent is gone');
+      expect(alerts).toHaveLength(3);
+    }
+  });
+
+  it('does not lose count of the 45 s when the system clock is set back', async () => {
+    // Safety review of 24.12.2026: on Linux the age from ps does not follow that clock. A known orphan was
+    // IDLE again for as long as the clock had been set back.
+    let clock = 0;
+    const { monitor, procs, alive } = setup(
+      [init, tab, agent(100, OTHER, { ppid: 71, pgid: 50, ...hour }), server(202, 100, hour), server(203, 100, hour)],
+      { monotonicNow: () => clock },
+    );
+    const alerts: number[] = [];
+    monitor.on('process-frozen', (p) => alerts.push(p.pid));
+    const statusAt = async (sec: number, systemClockSec = sec) => {
+      clock = sec * 1000;
+      return (await monitor.scan(9_000_000 + systemClockSec * 1000)).filter((p) => p.pid > 200).map((p) => p.status);
+    };
+    await statusAt(0);
+    alive.delete(100);
+    for (const index of [3, 4]) procs[index] = { ...procs[index], ppid: 1 };
+    expect(await statusAt(2)).toEqual(['IDLE', 'IDLE']);
+    expect(await statusAt(40, 40 - 3600)).toEqual(['IDLE', 'IDLE']);
+    expect(await statusAt(47, 47 - 3600)).toEqual(['FROZEN', 'FROZEN']);
+    expect(await statusAt(200, 200 - 7200)).toEqual(['FROZEN', 'FROZEN']);
+    expect(alerts).toEqual([202, 203]);
+  });
+
   it('does not say that the parent of an orphan is alive while it is too young to be FROZEN', async () => {
     // 24.12.2026: in its first 45 s an orphan was STANDBY, "PPID 1 alive", because PID 1 is in the table
     const young = { etime: '00:30' };
-    const { monitor } = setup([init, wrapper(200, 1, young), server(201, 200, young), server(202, 1, young), server(203, 1, { pgid: 203, ...young })]);
+    const { monitor } = watched([init, wrapper(200, 1, young), server(201, 200, young), server(202, 1, young), server(203, 1, { pgid: 203, ...young })]);
     const byPid = new Map((await monitor.scan(5_000_000)).map((p) => [p.pid, p]));
     expect(byPid.get(201)).toMatchObject({
       status: 'IDLE',
@@ -1925,7 +2025,7 @@ describe('orphans behind a launcher', () => {
     // Under docker PID 1 leads group 1. Under `unshare --pid --fork` its group lies outside the PID
     // namespace, and Linux shows it as 0.
     for (const pgid of [1, 0]) {
-      const { monitor } = setup([
+      const { monitor } = watched([
         // docker run ... npx some-mcp-server: what PID 1 starts stays in its group
         wrapper(1, 0, { pgid }),
         { pid: 7, ppid: 1, pgid, name: 'sh', cmd: 'sh -c some-mcp-server', etime: '01:00' },
@@ -1948,7 +2048,7 @@ describe('orphans behind a launcher', () => {
   it('gives the servers of an agent that ended 45 s to end by themselves before it calls them FROZEN', async () => {
     // Safety review of 24.12.2026: judged by its age alone, a server was FROZEN with a critical alert
     // when a scan fell between the exit of its agent and its own, a moment later
-    const { monitor, procs, alive } = setup([
+    const { monitor, procs, alive } = watched([
       init,
       agent(100, OTHER, { ppid: 71, pgid: 50, ...hour }),
       wrapper(200, 100, hour),
@@ -1981,30 +2081,86 @@ describe('orphans behind a launcher', () => {
   it('gives an npm exec wrapper the same 45 s, which is listed only once the server below it has ended', async () => {
     // Measured on 24.12.2026: it outlives that server by 15 to 45 ms, so at a scan every 2 s about
     // one exit in a hundred was a critical alert about a process that no longer existed
-    const { monitor, procs, alive } = setup([
+    const shell = (ppid: number): RawProcessInfo => ({ pid: 199, ppid, pgid: 50, name: 'sh', cmd: 'sh -c "npx @playwright/mcp"', ...hour });
+    const session = agent(100, OTHER, { ppid: 71, pgid: 50, ...hour });
+    const cases: Array<[string, RawProcessInfo[], RawProcessInfo[], number[]]> = [
+      ['the agent started it', [session, wrapper(200, 100, hour), server(201, 200, hour)], [wrapper(200, 1, hour)], []],
+      // only the shell moves to PID 1: the parent of the wrapper itself is the same as before
+      ['the agent started it in a shell', [session, shell(100), wrapper(200, 199, hour), server(201, 200, hour)], [shell(1), wrapper(200, 199, hour)], []],
+      // reported with its server; that this one ends, by itself or by `kill`, is no news about the wrapper
+      ['left behind before, now its server ends', [wrapper(200, 1, hour), server(201, 200, hour)], [wrapper(200, 1, hour)], [201]],
+    ];
+    for (const [what, before, after, known] of cases) {
+      const { monitor, procs } = watched([init, tab, ...before]);
+      const alerts: number[] = [];
+      monitor.on('process-frozen', (p) => alerts.push(p.pid));
+      const statusAt = async (sec: number) => (await monitor.scan(5_000_000 + sec * 1000)).map((p) => [p.pid, p.status]);
+      await statusAt(0);
+      expect(alerts, what).toEqual(known);
+      procs.splice(2, procs.length, ...after);
+      expect(await statusAt(2), what).toEqual([[200, 'IDLE']]);
+      expect(await statusAt(46), what).toEqual([[200, 'IDLE']]);
+      expect(alerts, what).toEqual(known);
+      // it did not end: left behind on its own
+      expect(await statusAt(47), what).toEqual([[200, 'FROZEN']]);
+      expect(alerts, what).toEqual([...known, 200]);
+    }
+  });
+
+  it('does not call the servers of an old session STALE when their agent ends, in the 45 s they have to end by themselves', async () => {
+    // Safety review of 24.12.2026: kept alive by their agent until then, they were older than 6 h and idle
+    // for ten minutes, so a scan between its exit and theirs logged STALE for each of them
+    const old = { cwd: OTHER, etime: '07:00:00' };
+    const { monitor, procs, alive } = watched([
       init,
       tab,
-      agent(100, OTHER, { ppid: 71, pgid: 50, ...hour }),
-      wrapper(200, 100, hour),
-      server(201, 200, hour),
+      agent(100, OTHER, { ppid: 71, pgid: 50, etime: '07:00:00', cpuTimeSec: 50 }),
+      wrapper(200, 100, old),
+      server(201, 200, old),
+      server(202, 100, old),
+      // no agent waits for this one, only a shell: STALE before the tab is closed, and after it
+      { pid: 72, ppid: 71, pgid: 50, name: 'sh', cmd: 'sh start.sh', etime: '07:00:00' },
+      server(203, 72, old),
     ]);
+    const alerts: Array<[number, string]> = [];
+    const recovered: number[] = [];
+    monitor.on('process-frozen', (p) => alerts.push([p.pid, p.status]));
+    monitor.on('process-recovered', (p) => recovered.push(p.pid));
+    const t0 = 5_000_000 + STALE_QUIET_SEC * 1000;
+    const statusAt = async (sec: number) =>
+      (await monitor.scan(t0 + sec * 1000)).filter((p) => p.pid > 200).map((p) => [p.pid, p.status]).sort();
+    await statusAt(-STALE_QUIET_SEC);
+    procs[2].cpuTimeSec = 90; // the agent worked in these ten minutes
+    expect(await statusAt(0)).toEqual([[201, 'STANDBY'], [202, 'STANDBY'], [203, 'STALE']]);
+
+    for (const pid of [100, 71, 72]) alive.delete(pid);
+    for (const index of [3, 5, 7]) procs[index] = { ...procs[index], ppid: 1 };
+    for (const sec of [2, 46]) {
+      expect(await statusAt(sec), `+${sec}s`).toEqual([[201, 'IDLE'], [202, 'IDLE'], [203, 'STALE']]);
+    }
+    expect(monitor.getProcesses().find((p) => p.pid === 202)?.reason).toContain('its parent is gone (PPID 1)');
+    expect(alerts).toEqual([[203, 'STALE']]);
+    expect(await statusAt(47)).toEqual([[201, 'FROZEN'], [202, 'FROZEN'], [203, 'FROZEN']]);
+    expect(alerts.slice(1).sort()).toEqual([[201, 'FROZEN'], [202, 'FROZEN'], [203, 'FROZEN']]);
+    expect(recovered).toEqual([]);
+  });
+
+  it('knows an orphan again after a table that missed its launcher: its parent does not come back', async () => {
+    const { monitor, alive } = watched([init, wrapper(200, 1, hour), server(201, 200, hour)]);
     const alerts: number[] = [];
     monitor.on('process-frozen', (p) => alerts.push(p.pid));
-    const t0 = 5_000_000;
-    const statusAt = async (sec: number) => (await monitor.scan(t0 + sec * 1000)).map((p) => [p.pid, p.status]);
-    await statusAt(0);
-    alive.delete(100);
-    alive.delete(201);
-    procs[3] = { ...procs[3], ppid: 1 };
-    expect(await statusAt(2)).toEqual([[200, 'IDLE']]);
-    expect(await statusAt(46)).toEqual([[200, 'IDLE']]);
-    expect(alerts).toEqual([]);
-    expect(await statusAt(47)).toEqual([[200, 'FROZEN']]);
-    expect(alerts).toEqual([200]);
+    const statuses: string[] = [];
+    for (const [sec, isListed] of [[0, true], [2, false], [4, true], [60, true]] as const) {
+      if (isListed) alive.add(200);
+      else alive.delete(200);
+      statuses.push((await monitor.scan(5_000_000 + sec * 1000)).find((p) => p.pid === 201)!.status);
+    }
+    expect(statuses).toEqual(['FROZEN', 'IDLE', 'FROZEN', 'FROZEN']);
+    expect(alerts).toEqual([201]);
   });
 
   it('counts the 45 s once: a server does not start over when the launcher it came through ends too', async () => {
-    const { monitor, procs, alive } = setup([
+    const { monitor, procs, alive } = watched([
       init,
       tab,
       agent(100, OTHER, { ppid: 71, pgid: 50, ...hour }),
@@ -2044,7 +2200,7 @@ describe('orphans behind a launcher', () => {
     // whether it is still in use") and then STALE. That its parent is gone was said nowhere.
     for (const rootDir of [REPO, null]) {
       for (const ageSec of [60, 6 * 3600 - 300, 7 * 3600]) {
-        const { monitor, procs } = setup(
+        const { monitor, procs } = watched(
           [
             init,
             wrapper(200, 1, { cwd: OTHER }),
@@ -2075,7 +2231,7 @@ describe('orphans behind a launcher', () => {
     // Simulated on 23.12.2026: 0.01 s of CPU time every 10 s ended FROZEN for one scan each time, and
     // the activity log got a new critical alert with the next one, 140 in 23 minutes
     for (const ageSec of [60, 7 * 3600]) {
-      const { monitor, procs } = setup([init, server(202, 1, { cwd: OTHER }), agent(300, OTHER, { ppid: 71, pgid: 300, cpuTimeSec: 50 })]);
+      const { monitor, procs } = watched([init, server(202, 1, { cwd: OTHER }), agent(300, OTHER, { ppid: 71, pgid: 300, cpuTimeSec: 50 })]);
       const alerts: Array<[number, string]> = [];
       const recovered: number[] = [];
       monitor.on('process-frozen', (p) => alerts.push([p.pid, p.status]));
@@ -2103,7 +2259,7 @@ describe('orphans behind a launcher', () => {
   });
 
   it('does not report a known orphan again when it turns STALE after it was busy for a while', async () => {
-    const { monitor, procs } = setup([init, server(202, 1, { cwd: OTHER, etime: '07:00:00', cpuTimeSec: 1 })]);
+    const { monitor, procs } = watched([init, server(202, 1, { cwd: OTHER, etime: '07:00:00', cpuTimeSec: 1 })]);
     const alerts: string[] = [];
     monitor.on('process-frozen', (p) => alerts.push(p.status));
     const statuses: string[] = [];
@@ -2118,7 +2274,7 @@ describe('orphans behind a launcher', () => {
 
   it('reports a server again that was STALE with its agent, once the agent is gone and left it behind', async () => {
     const old = { cwd: OTHER, etime: '07:00:00' };
-    const { monitor, procs, alive } = setup([
+    const { monitor, procs, alive } = watched([
       init,
       agent(100, OTHER, { ppid: 71, pgid: 50, cpuTimeSec: 1, etime: '07:00:00' }),
       wrapper(200, 100, old),
@@ -2141,7 +2297,7 @@ describe('orphans behind a launcher', () => {
   });
 
   it('reports a new orphan under the PID of one it reported before', async () => {
-    const { monitor, procs, alive } = setup([init, server(202, 1, { etime: '02:00:00' })], { killGraceMs: 0 });
+    const { monitor, procs, alive } = watched([init, server(202, 1, { etime: '02:00:00' })], { killGraceMs: 0 });
     const alerts: number[] = [];
     monitor.on('process-frozen', (p) => alerts.push(p.pid));
     await monitor.scan(5_000_000);
@@ -2172,7 +2328,7 @@ describe('orphans behind a launcher', () => {
 
   it('reports the next orphan under a PID also when it is FROZEN in the first scan that sees it', async () => {
     // a minute without a scan (the machine slept): the first one is gone, and the next is old enough at once
-    const { monitor, procs } = setup([init, server(202, 1, { etime: '02:00:00' })]);
+    const { monitor, procs } = watched([init, server(202, 1, { etime: '02:00:00' })]);
     const alerts: number[] = [];
     monitor.on('process-frozen', (p) => alerts.push(p.elapsedSec));
     await monitor.scan(5_000_000);
@@ -2183,7 +2339,7 @@ describe('orphans behind a launcher', () => {
   });
 
   it('knows nothing of a new process under the PID of an orphan: it gets its own 45 s and its own report', async () => {
-    const { monitor, procs, alive } = setup([init, tab, agent(100, OTHER, { ppid: 71, pgid: 50, ...hour }), server(202, 1, hour)]);
+    const { monitor, procs, alive } = watched([init, tab, agent(100, OTHER, { ppid: 71, pgid: 50, ...hour }), server(202, 1, hour)]);
     const alerts: number[] = [];
     monitor.on('process-frozen', (p) => alerts.push(p.elapsedSec));
     const t0 = 5_000_000;
@@ -2203,7 +2359,7 @@ describe('orphans behind a launcher', () => {
   });
 
   it('Linux: a launcher systemd --user adopted leaves its server behind as an orphan, one it started as a service does not', async () => {
-    const { monitor } = setup([
+    const { monitor } = watched([
       { pid: 770, ppid: 1, pgid: 770, name: 'systemd', cmd: '/usr/lib/systemd/systemd --user', etime: '5-00:00:00' },
       // Linux cuts comm to 15 bytes
       wrapper(800, 770, { name: 'npm exec @playw' }),

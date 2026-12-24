@@ -81,7 +81,7 @@ Each row shows the process, what kind it is (`agent`, `mcp` or `child`), its wor
 | `IDLE` | It used none; an agent of the current repository (the one strayps was started in) is only ever `ACTIVE` or `IDLE`. Without a current repository no agent is kept from the rows below |
 | `STANDBY` | An MCP server whose parent is alive, waiting for its next tool call. An MCP server of an editor or desktop app that is still running, or of an agent that is still in use, stays `STANDBY`, however long it waits |
 | `STALE` | Older than 6 hours, and in ten minutes of watching it started no new process (a working agent runs tools: a shell, `git`, tests) and used less than 8 seconds of CPU time: a session outside the current repository, which is any session when there is none (with its idle MCP servers and child processes), or an MCP server that neither an active agent nor a running app holds |
-| `FROZEN` | Its parent is gone (reparented to PID 1, or to `systemd --user` on Linux; an app that macOS launchd or Linux `systemd --user` started itself leads its own process group and does not count), or it was started through a launcher (`npm exec`, `npx`, `uvx`, a shell) whose parent is gone. It used no CPU time since the last scan, is not in use as far as strayps has watched it (no new process and less than 8 seconds of CPU time in the last ten minutes), and its parent has been gone for 45 seconds; if strayps did not see the parent go, the process is at least 45 seconds old. Beyond that its age does not matter. The activity log reports it once |
+| `FROZEN` | Its parent is gone (reparented to PID 1, or to `systemd --user` on Linux; an app that macOS launchd or Linux `systemd --user` started itself leads its own process group and does not count), or it was started through a launcher (`npm exec`, `npx`, `uvx`, a shell) whose parent is gone. It used no CPU time since the last scan, strayps has not seen it at work without its parent (in the last ten minutes it started no process and used less than 8 seconds of CPU time), and its parent has been gone for 45 seconds; if strayps did not see the parent go, the process is at least 45 seconds old. Beyond that its age does not matter. The activity log reports it once |
 
 `strayps status` scans once. That is enough to see an idle process whose parent is gone, but not what is `STALE`, which takes the ten minutes of watching: it says for how many processes older than 6 hours this is not known, and `strayps watch` tells. On Linux a single scan has only the average CPU use since a process started, so an orphan that worked earlier can show up as `ACTIVE` there; from the second scan on, `strayps watch` measures.
 
@@ -283,7 +283,7 @@ git clone https://github.com/uwejettkant/strayps.git
 cd strayps
 npm install
 
-npm run check     # Typecheck, 532 automated tests (Vitest), build — the gate before every commit
+npm run check     # Typecheck, 537 automated tests (Vitest), build — the gate before every commit
 npm test          # Tests only
 npm run build     # Bundle library, binary and .d.ts types via tsup
 npm run demo      # Simulated session, ends and pauses nothing real

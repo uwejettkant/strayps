@@ -22,6 +22,16 @@ export const STALE_QUIET_SEC = 10 * 60;
  */
 export const STALE_CPU_BUDGET_SEC = 8;
 
+/** What an orphan did since the first scan that listed it without its parent. */
+export interface SinceOrphaned {
+  sec: number;
+  /** Strayps knew it before that scan: these seconds count against the silence timeout, else its age. */
+  seenBefore: boolean;
+  /** CPU time used since then; undefined when the lister cannot read it. */
+  usedCpuSec?: number;
+  startedProcess: boolean;
+}
+
 /** What a scan observed about one listed process. */
 export interface ProcessFacts {
   pid: number;
@@ -51,11 +61,10 @@ export interface ProcessFacts {
   adoptedBySubreaper?: boolean;
   /** Its own parent runs, but only as a launcher that lost its parent. */
   orphanedVia?: OrphanedVia;
-  /**
-   * Seconds since a scan saw it lose its parent, directly or through that launcher. Undefined when no
-   * scan ever saw it with one: its age is all there is to go by then.
-   */
-  orphanedForSec?: number;
+  /** Set when its parent is gone, directly or through that launcher. */
+  sinceOrphaned?: SinceOrphaned;
+  /** The last scan called it STALE. */
+  wasStale?: boolean;
   elapsedSec: number;
   formattedUptime: string;
   /**
@@ -90,6 +99,11 @@ export function formatCpu(sec: number): string {
   return `${sec.toFixed(2)} s`;
 }
 
+function cpuNote(usedSec: number | undefined, withinSec: number): string | undefined {
+  if (usedSec === undefined || usedSec < STALE_CPU_BUDGET_SEC) return undefined;
+  return `${formatCpu(usedSec)} CPU time in the last ${formatDuration(withinSec)}`;
+}
+
 export function formatDuration(sec: number): string {
   if (sec < 60) return `${sec}s`;
   if (sec < 3600) return `${Math.floor(sec / 60)}m`;
@@ -106,15 +120,23 @@ export interface Classification {
 /** Decides in the order of the table in the skill; the first rule that matches wins. */
 export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Classification {
   const { category, detectedBy, cpuTimeSec, usedInWindowSec, sinceNewChildMs, hasCpuActivity } = facts;
-  const { elapsedSec, formattedUptime, displayCwd, belongsToWatchedRepo, host, silenceSec } = facts;
-  // What shows that it is in use, if anything does
-  const useNote =
+  const { elapsedSec, formattedUptime, displayCwd, belongsToWatchedRepo, host, silenceSec, sinceOrphaned } = facts;
+  // What it did within the window that nothing idle does, if anything
+  const startedNote =
     sinceNewChildMs !== undefined && sinceNewChildMs < limits.staleQuietSec * 1000
-      ? `in use: started a process ${formatDuration(Math.floor(sinceNewChildMs / 1000))} ago`
-      : usedInWindowSec !== undefined && usedInWindowSec >= STALE_CPU_BUDGET_SEC
-        ? `in use: ${formatCpu(usedInWindowSec)} CPU time in the last ${formatDuration(limits.staleQuietSec)}`
-        : undefined;
-  const quietLongEnough = usedInWindowSec !== undefined && useNote === undefined;
+      ? `started a process ${formatDuration(Math.floor(sinceNewChildMs / 1000))} ago`
+      : undefined;
+  const workNote = startedNote ?? cpuNote(usedInWindowSec, limits.staleQuietSec);
+  const quietLongEnough = usedInWindowSec !== undefined && workNote === undefined;
+  // Of an orphan only what it did without its parent: a server whose agent died at work counted as
+  // used for up to ten more minutes (safety review, 24.12.2026)
+  const workNoteAlone =
+    sinceOrphaned &&
+    ((sinceOrphaned.startedProcess ? startedNote : undefined) ??
+      cpuNote(
+        Math.min(sinceOrphaned.usedCpuSec ?? 0, usedInWindowSec ?? Infinity),
+        Math.min(sinceOrphaned.sec, limits.staleQuietSec),
+      ));
   const idleNote = `idle: no new process and ${formatCpu(usedInWindowSec ?? 0)} CPU time in the last ${formatDuration(limits.staleQuietSec)}`;
 
   const isOtherRepo = typeof facts.cwd === 'string' && facts.cwd.length > 0 && !belongsToWatchedRepo;
@@ -148,7 +170,13 @@ export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Cla
     facts.parentAgentStatus !== 'FROZEN';
   const heldDirectlyByRunningApp =
     category === 'mcp' && facts.parentAgentStatus === undefined && heldByRunningApp;
-  const keptAliveByOwner = heldByActiveAgent || heldDirectlyByRunningApp;
+  // Nor is one whose owner went a moment ago: it has the silence timeout to end by itself. The servers
+  // of a session older than staleSessionHours were STALE, with an alert, in the scan that fell between
+  // its exit and theirs (safety review, 24.12.2026).
+  const orphanedSec = sinceOrphaned?.seenBefore ? sinceOrphaned.sec : undefined;
+  const lostOwnerJustNow =
+    isOrphaned && !facts.wasStale && orphanedSec !== undefined && orphanedSec < limits.mcpSilenceTimeoutSec;
+  const keptAliveByOwner = heldByActiveAgent || heldDirectlyByRunningApp || lostOwnerJustNow;
 
   // Detached MCP process without a repository cwd. Not read is not none: it may work in a
   // repository (maintainer decision, 07.12.2026)
@@ -172,16 +200,13 @@ export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Cla
     reason = belongsToWatchedRepo
       ? `Running dev server in current repository (${formattedUptime})`
       : `Running dev server (${formattedUptime})`;
-  } else if (isOrphaned && useNote) {
-    // Left by its parent, but not behind: a server a script put in the background, say, which its
-    // clients reach over HTTP. The orphan rule alone called it FROZEN between two requests (safety
-    // review, 24.12.2026).
-    reason = `Running for ${formattedUptime}; ${useNote}`;
-  } else if (
-    isOrphaned &&
-    !hasCpuActivity &&
-    (facts.orphanedForSec ?? elapsedSec) >= limits.mcpSilenceTimeoutSec
-  ) {
+  } else if (isOrphaned && workNoteAlone) {
+    // Left by its parent, but perhaps not behind: a server a script put in the background, say, which
+    // its clients reach over HTTP. The orphan rule alone called it FROZEN between two requests. Not
+    // "in use" either: a server that spins because its client is gone looks the same (safety review,
+    // 24.12.2026).
+    reason = `Running for ${formattedUptime}; ${workNoteAlone}`;
+  } else if (isOrphaned && !hasCpuActivity && (orphanedSec ?? elapsedSec) >= limits.mcpSilenceTimeoutSec) {
     // Before the age rules: a parent that is gone says more than any age. An orphan older than
     // staleSessionHours was IDLE for ten minutes and then STALE, without a word about its parent
     // (23.12.2026).
@@ -193,13 +218,13 @@ export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Cla
     // for a measured window.
     status = 'STALE';
     reason = `Session in ${displayCwd}, running for ${formattedUptime}, ${idleNote}${hostNote}`;
-  } else if (isOtherRepo && judgedByAge) {
+  } else if (isOtherRepo && judgedByAge && !isOrphaned) {
     reason =
       cpuTimeSec === undefined
         ? `Session in ${displayCwd}, running for ${formattedUptime}${hostNote}; its CPU time cannot be read, so it is never called stale`
         : usedInWindowSec === undefined
           ? `Session in ${displayCwd}, running for ${formattedUptime}${hostNote}; watching for ${formatDuration(limits.staleQuietSec)} whether it is still in use`
-          : `Session in ${displayCwd}, running for ${formattedUptime}${hostNote}; ${useNote}`;
+          : `Session in ${displayCwd}, running for ${formattedUptime}${hostNote}; in use: ${workNote}`;
   } else if (judgedByAge && quietLongEnough) {
     status = 'STALE';
     reason = `MCP process without a working directory, running for ${formattedUptime}, ${idleNote}${hostNote}`;
@@ -221,7 +246,7 @@ export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Cla
   } else if (category === 'mcp' && !hasCpuActivity) {
     reason = 'Idle MCP process waiting for requests';
   }
-  // In use, at work or an orphan for a moment only: its parent is gone all the same
+  // At work, or an orphan for a moment only: its parent is gone all the same
   if (isOrphaned && status !== 'FROZEN') reason += ` · ${orphanNote(facts)}`;
   if (detectedBy === 'mcp-client') {
     reason += ' · recognized as an agent by the MCP server it started';

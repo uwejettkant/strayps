@@ -4,6 +4,7 @@ import {
   type ClassifyLimits,
   formatDuration,
   type ProcessFacts,
+  type SinceOrphaned,
   STALE_CPU_BUDGET_SEC,
   STALE_QUIET_SEC,
 } from '../src/core/processes/classify.js';
@@ -33,6 +34,15 @@ const facts = (extra: Partial<ProcessFacts> = {}): ProcessFacts => ({
   usedInWindowSec: 1,
   silenceSec: 600,
   paused: false,
+  ...extra,
+});
+
+/** Without its parent since the scan that first listed it, and idle since then. */
+const since = (extra: Partial<SinceOrphaned> = {}): SinceOrphaned => ({
+  sec: 0,
+  seenBefore: false,
+  usedCpuSec: 0,
+  startedProcess: false,
   ...extra,
 });
 
@@ -122,6 +132,7 @@ describe('process status rules', () => {
       ppid: 200,
       pgid: 50,
       orphanedVia: { pid: 200, launcher: 'npm' },
+      sinceOrphaned: since(),
       hasLiveParentChain: false,
       cwd: undefined,
       displayCwd: undefined,
@@ -132,22 +143,10 @@ describe('process status rules', () => {
       status: 'FROZEN',
       reason: 'Orphaned: the launcher that started it (npm, PID 200) lost its parent, running for 1m 0s',
     });
-    // when strayps saw it lose its parent, that counts instead of its age
-    const lost = { ...behind, elapsedSec: 3600 };
-    expect(classifyStatus({ ...lost, orphanedForSec: limits.mcpSilenceTimeoutSec }, limits).status).toBe('FROZEN');
-    expect(classifyStatus({ ...lost, orphanedForSec: limits.mcpSilenceTimeoutSec - 1 }, limits).status).toBe('IDLE');
-    // in use it is not FROZEN, also in a scan in which it does nothing
-    for (const [what, use] of [
-      ['started a process 1m ago', { sinceNewChildMs: 60_000 }],
-      ['8.00 s CPU time in the last 10m', { usedInWindowSec: STALE_CPU_BUDGET_SEC }],
-    ] as const) {
-      expect(classifyStatus({ ...behind, ...use }, limits)).toEqual({
-        status: 'IDLE',
-        reason: `Running for 1m 0s; in use: ${what} · the launcher that started it (npm, PID 200) lost its parent`,
-      });
-    }
-    expect(classifyStatus({ ...behind, sinceNewChildMs: limits.staleQuietSec * 1000 }, limits).status).toBe('FROZEN');
-    expect(classifyStatus({ ...behind, usedInWindowSec: STALE_CPU_BUDGET_SEC - 0.01 }, limits).status).toBe('FROZEN');
+    // when strayps knew it before its parent went, the time since then counts instead of its age
+    const lost = (sec: number) => ({ ...behind, elapsedSec: 3600, sinceOrphaned: since({ sec, seenBefore: true }) });
+    expect(classifyStatus(lost(limits.mcpSilenceTimeoutSec), limits).status).toBe('FROZEN');
+    expect(classifyStatus(lost(limits.mcpSilenceTimeoutSec - 1), limits).status).toBe('IDLE');
     expect(classifyStatus({ ...behind, category: 'agent' }, limits).status).not.toBe('FROZEN');
     expect(classifyStatus({ ...behind, elapsedSec: limits.mcpSilenceTimeoutSec }, limits).status).toBe('FROZEN');
     expect(classifyStatus({ ...behind, elapsedSec: limits.mcpSilenceTimeoutSec - 1 }, limits).status).toBe('IDLE');
@@ -159,9 +158,42 @@ describe('process status rules', () => {
     expect(classifyStatus({ ...behind, paused: true }, limits).status).toBe('IDLE');
   });
 
+  it('does not call an orphan FROZEN that was at work since its parent went, and only within the window', () => {
+    // 20 s of CPU time and a new process in the last ten minutes: what of it came after its parent?
+    const left = (did: Partial<SinceOrphaned>, extra: Partial<ProcessFacts> = {}) =>
+      classifyStatus(
+        facts({
+          category: 'mcp',
+          ppid: 1,
+          pgid: 50,
+          usedInWindowSec: 20,
+          sinceNewChildMs: 60_000,
+          sinceOrphaned: since({ sec: 300, ...did }),
+          ...extra,
+        }),
+        limits,
+      );
+    // the reason says what was measured, not "in use": a server that spins because its client is gone looks the same
+    const atWork = (what: string) => ({ status: 'IDLE', reason: `Running for 7h 0m; ${what} · its parent is gone (PPID 1)` });
+    // also before it was watched for the whole window
+    for (const watched of [{}, { usedInWindowSec: undefined, sinceNewChildMs: undefined }]) {
+      expect(left({}, watched).status).toBe('FROZEN');
+      expect(left({ usedCpuSec: STALE_CPU_BUDGET_SEC - 0.01 }, watched).status).toBe('FROZEN');
+      expect(left({ usedCpuSec: undefined }, watched).status).toBe('FROZEN');
+      expect(left({ usedCpuSec: STALE_CPU_BUDGET_SEC }, watched)).toMatchObject(atWork('8.00 s CPU time in the last 5m'));
+    }
+    expect(left({ startedProcess: true })).toEqual(atWork('started a process 1m ago'));
+
+    const windowMs = limits.staleQuietSec * 1000;
+    const longAgo = { sec: 7200, usedCpuSec: 100, startedProcess: true };
+    expect(left(longAgo, { usedInWindowSec: 9, sinceNewChildMs: windowMs })).toEqual(atWork('9.00 s CPU time in the last 10m'));
+    expect(left(longAgo, { usedInWindowSec: 1, sinceNewChildMs: windowMs - 1 })).toEqual(atWork('started a process 9m ago'));
+    expect(left(longAgo, { usedInWindowSec: 1, sinceNewChildMs: windowMs }).status).toBe('FROZEN');
+  });
+
   it('says of an orphan that its parent is gone before it judges its age, and judges an agent by its age alone', () => {
     // 7 h old, in another repository, idle for the whole window: STALE for any other process
-    const orphan = facts({ category: 'mcp', ppid: 1, pgid: 300 });
+    const orphan = facts({ category: 'mcp', ppid: 1, pgid: 300, sinceOrphaned: since() });
     const frozen = { status: 'FROZEN', reason: 'Orphaned: its parent is gone (PPID 1), running for 7h 0m' };
     expect(classifyStatus(orphan, limits)).toEqual(frozen);
     // from the first scan on, before the window is measured
@@ -181,10 +213,11 @@ describe('process status rules', () => {
     const nowhere = { ...atWork, cwd: undefined, displayCwd: undefined };
     const reasons: Array<[string, ProcessFacts]> = [
       ['Session in /work/other (open for', { ...atWork, elapsedSec: 60 }],
-      ['watching for 10m', { ...atWork, usedInWindowSec: undefined }],
-      ['in use: 8.00 s CPU time', { ...atWork, usedInWindowSec: STALE_CPU_BUDGET_SEC }],
-      ['in use: started a process 1m ago', { ...atWork, sinceNewChildMs: 60_000 }],
-      ['its CPU time cannot be read', { ...atWork, cpuTimeSec: undefined, usedInWindowSec: undefined }],
+      ['Session in /work/other (open for', { ...atWork, usedInWindowSec: undefined }],
+      ['Running for 7h 0m; 8.00 s CPU time', { ...atWork, sinceOrphaned: since({ sec: 700, usedCpuSec: 8 }), usedInWindowSec: 8 }],
+      ['Session in /work/other (open for', { ...atWork, cpuTimeSec: undefined, usedInWindowSec: undefined }],
+      // that it used 20 s for a parent that has gone since: neither at work nor idle for ten minutes
+      ['Session in /work/other (open for', { ...atWork, usedInWindowSec: 20 }],
       ['MCP process without a working directory', nowhere],
       ['Running for', { ...nowhere, elapsedSec: 60 }],
       ['Active in current repository', { ...atWork, belongsToWatchedRepo: true }],
@@ -198,6 +231,21 @@ describe('process status rules', () => {
       expect(reason).toContain(what);
       expect(reason.endsWith(' · its parent is gone (PPID 1)'), reason).toBe(true);
     }
+
+    // its parent went a moment ago: until the limit it has time to end by itself, whatever its age
+    const lostFor = (sec: number) => ({ ...orphan, hasLiveParentChain: false, sinceOrphaned: since({ sec, seenBefore: true }) });
+    const justLost = lostFor(limits.mcpSilenceTimeoutSec - 1);
+    for (const process of [justLost, { ...justLost, hasCpuActivity: true }, { ...justLost, cwd: undefined, displayCwd: undefined }]) {
+      const { status, reason } = classifyStatus(process, limits);
+      expect(status).toBe(process.hasCpuActivity ? 'ACTIVE' : 'IDLE');
+      expect(reason).toContain('its parent is gone (PPID 1)');
+    }
+    // not what was STALE before that, nor an agent: nobody was waiting for those
+    expect(classifyStatus({ ...justLost, wasStale: true }, limits).status).toBe('STALE');
+    expect(classifyStatus({ ...justLost, category: 'agent' }, limits).status).toBe('STALE');
+    const lostLongAgo = lostFor(limits.mcpSilenceTimeoutSec);
+    expect(classifyStatus(lostLongAgo, limits)).toEqual(frozen);
+    expect(classifyStatus({ ...lostLongAgo, hasCpuActivity: true }, limits).status).toBe('STALE');
 
     // no orphan: it leads its own process group, or it is an agent
     expect(classifyStatus({ ...orphan, pgid: orphan.pid }, limits).status).toBe('STALE');

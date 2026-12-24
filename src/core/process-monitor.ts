@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isReusedPid, ProcessActivityTracker } from './processes/activity.js';
+import { isReusedPid, type MeasuredActivity, ProcessActivityTracker } from './processes/activity.js';
 import { classifyStatus, STALE_QUIET_SEC } from './processes/classify.js';
 import { formatReadableCmd } from './processes/command-line.js';
 import { type CwdLookup, homeDirectory, resolveProcessCwds } from './processes/cwd.js';
@@ -131,6 +131,19 @@ interface Candidates {
   byPid: Map<number, Candidate>;
 }
 
+/** A listed process whose parent is gone, as the first scan that listed it that way found it. */
+interface KnownOrphan {
+  /** That scan, on the monotonic clock: a system clock set back must not start its 45 s over. */
+  at: number;
+  /** The scan before it had this process in its table. */
+  seenBefore: boolean;
+  /** What it had done by then, it did for its parent: CPU time used, and when it last started a process. */
+  cpuTimeSec?: number;
+  lastNewChildAt?: number;
+  /** Reported as FROZEN. */
+  reported: boolean;
+}
+
 /** What one scan knows beyond a single process, built once per scan. */
 interface ScanContext extends ListTimes {
   now: number;
@@ -177,11 +190,8 @@ export class ProcessMonitor extends EventEmitter {
   /** Ancestors of strayps (wrappers, shell, launching agent) as of the last scan; never held. */
   private lastSelfAncestors: Set<number> = new Set();
   private alertedPids: Set<number> = new Set();
-  /**
-   * The listed processes whose parent is gone: when a scan saw them lose it (`orphanedSince`), and
-   * whether they were reported as FROZEN.
-   */
-  private orphans: Map<number, { since: number | undefined; reported: boolean }> = new Map();
+  /** The listed processes whose parent is gone (`knownOrphan`). */
+  private orphans: Map<number, KnownOrphan> = new Map();
   private scanInFlight: Promise<MonitoredProcess[]> | null = null;
   /**
    * The last scan could not read the process table, or ps gave no answer since when an age was read
@@ -680,7 +690,7 @@ export class ProcessMonitor extends EventEmitter {
     const adoptedBySubreaper = Boolean(parent && isSystemdUser(parent));
     const grandparent = raw.ppid ? tree.parentOf(raw.ppid) : undefined;
     const lostParent = via !== undefined || lostItsParent(raw, adoptedBySubreaper);
-    const orphanedSince = this.orphanedSince(raw, lostParent, activity.existing !== undefined, now);
+    const orphan = this.knownOrphan(raw, lostParent, activity, listedAt);
     const hasLiveParentChain = Boolean(
       !lostParent &&
         raw.ppid &&
@@ -722,7 +732,16 @@ export class ProcessMonitor extends EventEmitter {
         hasLiveParentChain,
         adoptedBySubreaper,
         orphanedVia: via,
-        orphanedForSec: orphanedSince === undefined ? undefined : Math.floor((now - orphanedSince) / 1000),
+        sinceOrphaned: orphan && {
+          sec: Math.floor((listedAt - orphan.at) / 1000),
+          seenBefore: orphan.seenBefore,
+          usedCpuSec:
+            activity.cpuTimeSec === undefined || orphan.cpuTimeSec === undefined
+              ? undefined
+              : activity.cpuTimeSec - orphan.cpuTimeSec,
+          startedProcess: activity.lastNewChildAt !== orphan.lastNewChildAt,
+        },
+        wasStale: activity.existing?.status === 'STALE',
         elapsedSec,
         formattedUptime,
         hasCpuActivity: activity.hasCpuActivity,
@@ -774,30 +793,29 @@ export class ProcessMonitor extends EventEmitter {
   }
 
   /**
-   * When a scan saw a listed process lose its parent; undefined when none ever saw it with one, and
-   * its age has to do. Judged by its age alone, a server was FROZEN, with a critical alert, when a
-   * scan fell between the exit of its agent and its own a moment later (safety review, 24.12.2026).
-   * An `npm exec` wrapper is listed only once the server below it has ended, so the last scan's table
-   * tells whether it had its parent until then: it outlives that server by 15 to 45 ms (measured).
+   * What is known of a process without its parent, from the first scan that listed it that way. Judged
+   * by its age alone, a server was FROZEN, with a critical alert, when a scan fell between the exit of
+   * its agent and its own a moment later (safety review, 24.12.2026); so the 45 s count from that scan
+   * for whatever the last one had in its table. The table, not only the list: an `npm exec` wrapper is
+   * listed only once the server below it has ended, which it outlives by 15 to 45 ms (measured). The
+   * record stays while the PID is the same process: a parent that is gone does not come back, and a
+   * table that missed the launcher once made the orphan news again.
    */
-  private orphanedSince(
+  private knownOrphan(
     raw: RawProcessInfo,
     lostParent: boolean,
-    wasListed: boolean,
-    now: number,
-  ): number | undefined {
-    if (!lostParent) {
-      // It may have the PID of an orphan that was reported: once orphaned itself, it never would be
-      this.orphans.delete(raw.pid);
-      return undefined;
-    }
-    const known = wasListed ? this.orphans.get(raw.pid) : undefined;
-    if (known) return known.since;
-    const parentBefore = this.lastScan.tree.parentOf(raw.pid);
-    const hadParent = wasListed || (parentBefore !== undefined && parentBefore !== raw.ppid);
-    const since = hadParent ? now : undefined;
-    this.orphans.set(raw.pid, { since, reported: false });
-    return since;
+    { existing, cpuTimeSec, lastNewChildAt }: MeasuredActivity,
+    listedAt: number,
+  ): KnownOrphan | undefined {
+    const seenBefore = this.tracked.has(raw.pid) ? existing !== undefined : this.lastScan.tree.has(raw.pid);
+    // A new process under the PID of an orphan was never reported, and has its own 45 s
+    if (!seenBefore) this.orphans.delete(raw.pid);
+    if (!lostParent) return undefined;
+    const known = this.orphans.get(raw.pid);
+    if (known) return known;
+    const orphan: KnownOrphan = { at: listedAt, seenBefore, cpuTimeSec, lastNewChildAt, reported: false };
+    this.orphans.set(raw.pid, orphan);
+    return orphan;
   }
 
   /**
