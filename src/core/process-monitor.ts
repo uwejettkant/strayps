@@ -177,8 +177,11 @@ export class ProcessMonitor extends EventEmitter {
   /** Ancestors of strayps (wrappers, shell, launching agent) as of the last scan; never held. */
   private lastSelfAncestors: Set<number> = new Set();
   private alertedPids: Set<number> = new Set();
-  /** Orphans reported as FROZEN, with their `firstSeenAt`: a new process under the PID is reported again. */
-  private reportedOrphans: Map<number, number> = new Map();
+  /**
+   * The listed processes whose parent is gone: when a scan saw them lose it (`orphanedSince`), and
+   * whether they were reported as FROZEN.
+   */
+  private orphans: Map<number, { since: number | undefined; reported: boolean }> = new Map();
   private scanInFlight: Promise<MonitoredProcess[]> | null = null;
   /**
    * The last scan could not read the process table, or ps gave no answer since when an age was read
@@ -676,9 +679,10 @@ export class ProcessMonitor extends EventEmitter {
     const parent = raw.ppid ? tree.get(raw.ppid) : undefined;
     const adoptedBySubreaper = Boolean(parent && isSystemdUser(parent));
     const grandparent = raw.ppid ? tree.parentOf(raw.ppid) : undefined;
+    const lostParent = via !== undefined || lostItsParent(raw, adoptedBySubreaper);
+    const orphanedSince = lostParent ? this.orphanedSince(raw, activity.existing !== undefined, now) : undefined;
     const hasLiveParentChain = Boolean(
-      !via &&
-        !lostItsParent(raw, adoptedBySubreaper) &&
+      !lostParent &&
         raw.ppid &&
         tree.has(raw.ppid) &&
         (!grandparent || grandparent === 1 || tree.has(grandparent)),
@@ -699,6 +703,7 @@ export class ProcessMonitor extends EventEmitter {
           !hostOnTheWay(tree, raw.pid, agentPid) &&
           !this.terminator.endingAbove(tree, raw.pid, agentPid)));
     const paused = this.pauseController.stillHeld(raw, scan, scan.heldAfterList(raw.pid));
+    const parentAgent = agentPid !== undefined ? scan.observedByPid.get(agentPid) : undefined;
 
     const { status, reason, staleUnknown } = classifyStatus(
       {
@@ -717,6 +722,7 @@ export class ProcessMonitor extends EventEmitter {
         hasLiveParentChain,
         adoptedBySubreaper,
         orphanedVia: via,
+        orphanedForSec: orphanedSince === undefined ? undefined : Math.floor((now - orphanedSince) / 1000),
         elapsedSec,
         formattedUptime,
         hasCpuActivity: activity.hasCpuActivity,
@@ -725,7 +731,8 @@ export class ProcessMonitor extends EventEmitter {
         sinceNewChildMs: activity.lastNewChildAt === undefined ? undefined : now - activity.lastNewChildAt,
         silenceSec,
         paused,
-        parentAgentStatus: agentPid !== undefined ? scan.observedByPid.get(agentPid)?.status : undefined,
+        parentAgentStatus: parentAgent?.status,
+        parentAgentStaleUnknown: parentAgent?.staleUnknown,
       },
       {
         staleSessionSec: this.staleSessionSec,
@@ -767,6 +774,23 @@ export class ProcessMonitor extends EventEmitter {
   }
 
   /**
+   * When a scan saw a listed process lose its parent; undefined when none ever saw it with one, and
+   * its age has to do. Judged by its age alone, a server was FROZEN, with a critical alert, when a
+   * scan fell between the exit of its agent and its own a moment later (safety review, 24.12.2026).
+   * An `npm exec` wrapper is listed only once the server below it has ended, so the last scan's table
+   * tells whether it had its parent until then: it outlives that server by 15 to 45 ms (measured).
+   */
+  private orphanedSince(raw: RawProcessInfo, wasListed: boolean, now: number): number | undefined {
+    const known = wasListed ? this.orphans.get(raw.pid) : undefined;
+    if (known) return known.since;
+    const parentBefore = this.lastScan.tree.parentOf(raw.pid);
+    const hadParent = wasListed || (parentBefore !== undefined && parentBefore !== raw.ppid);
+    const since = hadParent ? now : undefined;
+    this.orphans.set(raw.pid, { since, reported: false });
+    return since;
+  }
+
+  /**
    * Tells the front ends when a process turns STALE or FROZEN, and when it no longer is. An orphan is
    * told once: its parent does not come back, but each time it used a little CPU time it left FROZEN
    * for one scan and was a new critical alert in the next (140 in 23 minutes, simulated on
@@ -774,12 +798,12 @@ export class ProcessMonitor extends EventEmitter {
    * known as STALE that lost its parent.
    */
   private reportStatusChange(monitored: MonitoredProcess): void {
-    const { pid, status, firstSeenAt } = monitored;
+    const { pid, status } = monitored;
     if (status === 'FROZEN' || status === 'STALE') {
-      const toldAsOrphan = this.reportedOrphans.get(pid) === firstSeenAt;
-      const isNews = !toldAsOrphan && (status === 'FROZEN' || !this.alertedPids.has(pid));
+      const orphan = this.orphans.get(pid);
+      const isNews = !orphan?.reported && (status === 'FROZEN' || !this.alertedPids.has(pid));
       this.alertedPids.add(pid);
-      if (status === 'FROZEN') this.reportedOrphans.set(pid, firstSeenAt);
+      if (orphan && status === 'FROZEN') orphan.reported = true;
       if (isNews) this.emit('process-frozen', monitored);
     } else if (this.alertedPids.delete(pid)) {
       this.emit('process-recovered', monitored);
@@ -800,7 +824,7 @@ export class ProcessMonitor extends EventEmitter {
         this.tracked.delete(pid);
         if (gone(pid)) this.pauseController.forgetHold(pid);
         this.alertedPids.delete(pid);
-        this.reportedOrphans.delete(pid);
+        this.orphans.delete(pid);
         this.activity.forget(pid);
       }
     }
@@ -863,7 +887,7 @@ export class ProcessMonitor extends EventEmitter {
       this.pauseController.continueIfHeld(pid);
       this.tracked.delete(pid);
       this.alertedPids.delete(pid);
-      this.reportedOrphans.delete(pid);
+      this.orphans.delete(pid);
       // Out of `tracked`, the pruning after a scan never reaches these again: a new process under
       // this PID would inherit their history (external audit, 21.11.2026)
       this.activity.forget(pid);

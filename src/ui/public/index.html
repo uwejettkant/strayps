@@ -218,7 +218,7 @@
           : 'none seen · ' + mbOf(procs) + ' monitored';
       frozenEl.className = stale.length > 0 ? 'text-xs text-amber-400 font-semibold' : 'text-xs text-[#8FA197]';
       document.getElementById('metric-silence-limit').textContent =
-        'frozen: orphaned, older than ' + cfg.limits.mcpSilenceTimeoutSec + 's and idle · stale: ' +
+        'frozen: orphaned for ' + cfg.limits.mcpSilenceTimeoutSec + 's and idle · stale: ' +
         (state.rootDir ? 'other repo, ' : '') + 'older than ' +
         (cfg.limits.staleSessionHours || 6) + 'h and idle for 10m';
 

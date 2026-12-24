@@ -1193,7 +1193,7 @@ describe('strayps status', () => {
   const old = { cwd: '/work/other', cpu: 0, cpuTimeSec: 1, rssKb: 10_240, etime: '07:00:00' };
   const oldTable: RawProcessInfo[] = [
     { pid: 100, ppid: 90, pgid: 100, name: 'claude', cmd: 'claude', ...old },
-    // waits for its agent: it turns stale with it, never by itself
+    // waits for its agent, and turns stale with it
     { pid: 101, ppid: 100, pgid: 100, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', ...old },
     { pid: 200, ppid: 91, pgid: 200, name: 'codex', cmd: 'codex', ...old },
     // orphaned: that is known at once
@@ -1203,7 +1203,7 @@ describe('strayps status', () => {
   it('says for how many processes one scan cannot tell whether they are stale, instead of "0 stale"', async () => {
     expect(summary(await statusOf(async () => oldTable))).toEqual([
       '  Processes:   4 monitored (~40.0 MB) · 1 frozen (~10.0 MB)',
-      '  Stale:       not known for 2 processes older than 6 h.',
+      '  Stale:       not known for 3 processes older than 6 h.',
       '               strayps watch tells after 10 minutes which of them are idle.',
     ]);
     expect(summary(await statusOf(async () => oldTable.slice(2))).slice(1)).toEqual([

@@ -25,7 +25,10 @@ export {
 } from './config-file.js';
 
 export interface ConfigLimits {
-  /** Age in seconds from which an orphaned process (parent gone) that uses no CPU time counts as frozen. */
+  /**
+   * Seconds after which an idle process whose parent is gone counts as frozen: from the scan that saw
+   * the parent go, else from its start.
+   */
   mcpSilenceTimeoutSec: number;
   /** Hours after which a session outside the current repository (any, without one) counts as stale. */
   staleSessionHours: number;
@@ -107,7 +110,7 @@ const CONFIG_SCHEMA: ConfigFileSchema = {
 
 /** What each setting does. Shown by `strayps config`; the README table mirrors it. */
 export const CONFIG_KEY_INFO: Record<ConfigKey, string> = {
-  'limits.mcpSilenceTimeoutSec': 'age in seconds from which an orphaned process (its parent is gone) that uses no CPU time counts as frozen',
+  'limits.mcpSilenceTimeoutSec': 'seconds after which an idle process whose parent is gone counts as frozen: from the scan that saw the parent go, else from its start',
   'limits.staleSessionHours': 'hours after which a session outside the current repository (any session when there is none) counts as stale, if it is also idle for ten minutes (no new process, under 8 s CPU time)',
   agents:
     'more program names to treat as coding agents (exact name, e.g. vibe); agents that start MCP servers are found without this',

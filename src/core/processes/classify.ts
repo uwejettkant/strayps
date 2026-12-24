@@ -49,8 +49,13 @@ export interface ProcessFacts {
   hasLiveParentChain: boolean;
   /** Direct parent is Linux `systemd --user` (a child subreaper that adopts user-session orphans). */
   adoptedBySubreaper?: boolean;
-  /** Its own parent runs, but only as a launcher or MCP server that lost its parent. */
+  /** Its own parent runs, but only as a launcher that lost its parent. */
   orphanedVia?: OrphanedVia;
+  /**
+   * Seconds since a scan saw it lose its parent, directly or through that launcher. Undefined when no
+   * scan ever saw it with one: its age is all there is to go by then.
+   */
+  orphanedForSec?: number;
   elapsedSec: number;
   formattedUptime: string;
   /**
@@ -69,6 +74,8 @@ export interface ProcessFacts {
   paused: boolean;
   /** Status of the nearest monitored agent above this process in this scan, if any. */
   parentAgentStatus?: ProcessHealthStatus;
+  /** That agent may still turn out to be STALE (`MonitoredProcess.staleUnknown`). */
+  parentAgentStaleUnknown?: boolean;
 }
 
 /** The thresholds the rules use: always the configured values, never the defaults as literals. */
@@ -100,9 +107,14 @@ export interface Classification {
 export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Classification {
   const { category, detectedBy, cpuTimeSec, usedInWindowSec, sinceNewChildMs, hasCpuActivity } = facts;
   const { elapsedSec, formattedUptime, displayCwd, belongsToWatchedRepo, host, silenceSec } = facts;
-  const startedProcessRecently = sinceNewChildMs !== undefined && sinceNewChildMs < limits.staleQuietSec * 1000;
-  const quietLongEnough =
-    usedInWindowSec !== undefined && usedInWindowSec < STALE_CPU_BUDGET_SEC && !startedProcessRecently;
+  // What shows that it is in use, if anything does
+  const useNote =
+    sinceNewChildMs !== undefined && sinceNewChildMs < limits.staleQuietSec * 1000
+      ? `in use: started a process ${formatDuration(Math.floor(sinceNewChildMs / 1000))} ago`
+      : usedInWindowSec !== undefined && usedInWindowSec >= STALE_CPU_BUDGET_SEC
+        ? `in use: ${formatCpu(usedInWindowSec)} CPU time in the last ${formatDuration(limits.staleQuietSec)}`
+        : undefined;
+  const quietLongEnough = usedInWindowSec !== undefined && useNote === undefined;
   const idleNote = `idle: no new process and ${formatCpu(usedInWindowSec ?? 0)} CPU time in the last ${formatDuration(limits.staleQuietSec)}`;
 
   const isOtherRepo = typeof facts.cwd === 'string' && facts.cwd.length > 0 && !belongsToWatchedRepo;
@@ -142,7 +154,8 @@ export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Cla
   // repository (maintainer decision, 07.12.2026)
   const isMcpWithoutCwd = category === 'mcp' && !belongsToWatchedRepo && !facts.cwd && !facts.cwdUnreadable;
   // What the two age rules are about; whether it is idle takes the whole quiet window to tell
-  const judgedByAge = (isOtherRepo || isMcpWithoutCwd) && isStaleByAge && !keptAliveByOwner;
+  const isOldElsewhere = (isOtherRepo || isMcpWithoutCwd) && isStaleByAge;
+  const judgedByAge = isOldElsewhere && !keptAliveByOwner;
 
   let status: ProcessHealthStatus = hasCpuActivity ? 'ACTIVE' : 'IDLE';
   // The default when no rule below says more: where the process works, never a claim that it
@@ -159,7 +172,16 @@ export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Cla
     reason = belongsToWatchedRepo
       ? `Running dev server in current repository (${formattedUptime})`
       : `Running dev server (${formattedUptime})`;
-  } else if (isOrphaned && !hasCpuActivity && elapsedSec >= limits.mcpSilenceTimeoutSec) {
+  } else if (isOrphaned && useNote) {
+    // Left by its parent, but not behind: a server a script put in the background, say, which its
+    // clients reach over HTTP. The orphan rule alone called it FROZEN between two requests (safety
+    // review, 24.12.2026).
+    reason = `Running for ${formattedUptime}; ${useNote}`;
+  } else if (
+    isOrphaned &&
+    !hasCpuActivity &&
+    (facts.orphanedForSec ?? elapsedSec) >= limits.mcpSilenceTimeoutSec
+  ) {
     // Before the age rules: a parent that is gone says more than any age. An orphan older than
     // staleSessionHours was IDLE for ten minutes and then STALE, without a word about its parent
     // (23.12.2026).
@@ -177,9 +199,7 @@ export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Cla
         ? `Session in ${displayCwd}, running for ${formattedUptime}${hostNote}; its CPU time cannot be read, so it is never called stale`
         : usedInWindowSec === undefined
           ? `Session in ${displayCwd}, running for ${formattedUptime}${hostNote}; watching for ${formatDuration(limits.staleQuietSec)} whether it is still in use`
-          : startedProcessRecently
-            ? `Session in ${displayCwd}, running for ${formattedUptime}${hostNote}; in use: started a process ${formatDuration(Math.floor(sinceNewChildMs! / 1000))} ago`
-            : `Session in ${displayCwd}, running for ${formattedUptime}${hostNote}; in use: ${formatCpu(usedInWindowSec)} CPU time in the last ${formatDuration(limits.staleQuietSec)}`;
+          : `Session in ${displayCwd}, running for ${formattedUptime}${hostNote}; ${useNote}`;
   } else if (judgedByAge && quietLongEnough) {
     status = 'STALE';
     reason = `MCP process without a working directory, running for ${formattedUptime}, ${idleNote}${hostNote}`;
@@ -201,7 +221,7 @@ export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Cla
   } else if (category === 'mcp' && !hasCpuActivity) {
     reason = 'Idle MCP process waiting for requests';
   }
-  // At work, or too young for FROZEN: whatever the rule above says, its parent is gone all the same
+  // In use, at work or an orphan for a moment only: its parent is gone all the same
   if (isOrphaned && status !== 'FROZEN') reason += ` · ${orphanNote(facts)}`;
   if (detectedBy === 'mcp-client') {
     reason += ' · recognized as an agent by the MCP server it started';
@@ -214,10 +234,12 @@ export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Cla
   }
 
   // Only what more watching can settle: not what a rule before the age rules decided, and not a
-  // process whose CPU time cannot be read, which is never called stale
+  // process whose CPU time cannot be read, which is never called stale. What waits for an agent
+  // turns STALE with it: `status` counted that agent and left out its servers.
   const decidedBeforeAge = status === 'FROZEN' || facts.paused || (isDevServer && !isOtherRepo);
+  const mayTurnStale = judgedByAge || (isOldElsewhere && facts.parentAgentStaleUnknown);
   const staleUnknown =
-    judgedByAge && !decidedBeforeAge && cpuTimeSec !== undefined && usedInWindowSec === undefined;
+    mayTurnStale && !decidedBeforeAge && cpuTimeSec !== undefined && usedInWindowSec === undefined;
   return { status, reason, ...(staleUnknown ? { staleUnknown } : {}) };
 }
 
@@ -226,9 +248,9 @@ export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Cla
  * command line can hold a token.
  */
 function orphanNote({ ppid, orphanedVia: via }: ProcessFacts): string {
-  if (!via) return `its parent is gone (${ppid === 1 ? 'PPID 1' : 'reparented to systemd --user'})`;
-  const above = via.launcher ? `launcher that started it (${via.launcher}, ` : 'MCP server that started it (';
-  return `the ${above}PID ${via.pid}) lost its parent`;
+  return via
+    ? `the launcher that started it (${via.launcher}, PID ${via.pid}) lost its parent`
+    : `its parent is gone (${ppid === 1 ? 'PPID 1' : 'reparented to systemd --user'})`;
 }
 
 /**

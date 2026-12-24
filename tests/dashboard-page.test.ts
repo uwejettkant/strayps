@@ -259,7 +259,7 @@ describe('dashboard page', () => {
       expect(getElementById(id).innerHTML, id).toBe('');
     }
     const limit = getElementById('metric-silence-limit');
-    expect(limit.textContent).toContain('older than <i>45</i>s');
+    expect(limit.textContent).toContain('orphaned for <i>45</i>s');
     expect(limit.textContent).toContain('older than <u>6</u>h');
     expect(limit.innerHTML).toBe('');
   });
@@ -355,13 +355,13 @@ describe('dashboard page', () => {
     expect(markup.match(/DETACHED/g)).toHaveLength(1);
     // every session is judged by the same rules then, not only those in another repository
     expect(getElementById('metric-silence-limit').textContent).toBe(
-      'frozen: orphaned, older than 45s and idle · stale: older than 6h and idle for 10m',
+      'frozen: orphaned for 45s and idle · stale: older than 6h and idle for 10m',
     );
 
     api.renderStatus(stateWith({ processes }));
     expect(getElementById('process-list').innerHTML.match(/ELSEWHERE/g)).toHaveLength(1);
     expect(getElementById('metric-silence-limit').textContent).toBe(
-      'frozen: orphaned, older than 45s and idle · stale: other repo, older than 6h and idle for 10m',
+      'frozen: orphaned for 45s and idle · stale: other repo, older than 6h and idle for 10m',
     );
   });
 

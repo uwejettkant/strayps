@@ -116,7 +116,7 @@ describe('process status rules', () => {
     expect(classifyStatus({ ...subreaperOrphan, hasCpuActivity: true }, limits).status).toBe('ACTIVE');
   });
 
-  it('calls a process behind a launcher or MCP server that lost its parent FROZEN by the same limits, and never an agent', () => {
+  it('calls a process behind a launcher that lost its parent FROZEN by the same limits, and never an agent', () => {
     const behind = facts({
       category: 'mcp',
       ppid: 200,
@@ -132,9 +132,22 @@ describe('process status rules', () => {
       status: 'FROZEN',
       reason: 'Orphaned: the launcher that started it (npm, PID 200) lost its parent, running for 1m 0s',
     });
-    expect(classifyStatus({ ...behind, orphanedVia: { pid: 230 } }, limits).reason).toBe(
-      'Orphaned: the MCP server that started it (PID 230) lost its parent, running for 1m 0s',
-    );
+    // when strayps saw it lose its parent, that counts instead of its age
+    const lost = { ...behind, elapsedSec: 3600 };
+    expect(classifyStatus({ ...lost, orphanedForSec: limits.mcpSilenceTimeoutSec }, limits).status).toBe('FROZEN');
+    expect(classifyStatus({ ...lost, orphanedForSec: limits.mcpSilenceTimeoutSec - 1 }, limits).status).toBe('IDLE');
+    // in use it is not FROZEN, also in a scan in which it does nothing
+    for (const [what, use] of [
+      ['started a process 1m ago', { sinceNewChildMs: 60_000 }],
+      ['8.00 s CPU time in the last 10m', { usedInWindowSec: STALE_CPU_BUDGET_SEC }],
+    ] as const) {
+      expect(classifyStatus({ ...behind, ...use }, limits)).toEqual({
+        status: 'IDLE',
+        reason: `Running for 1m 0s; in use: ${what} · the launcher that started it (npm, PID 200) lost its parent`,
+      });
+    }
+    expect(classifyStatus({ ...behind, sinceNewChildMs: limits.staleQuietSec * 1000 }, limits).status).toBe('FROZEN');
+    expect(classifyStatus({ ...behind, usedInWindowSec: STALE_CPU_BUDGET_SEC - 0.01 }, limits).status).toBe('FROZEN');
     expect(classifyStatus({ ...behind, category: 'agent' }, limits).status).not.toBe('FROZEN');
     expect(classifyStatus({ ...behind, elapsedSec: limits.mcpSilenceTimeoutSec }, limits).status).toBe('FROZEN');
     expect(classifyStatus({ ...behind, elapsedSec: limits.mcpSilenceTimeoutSec - 1 }, limits).status).toBe('IDLE');
@@ -209,6 +222,10 @@ describe('process status rules', () => {
     // an MCP server that works nowhere, below a shell nobody may use any more
     const server = facts({ usedInWindowSec: undefined, category: 'mcp', cwd: undefined, displayCwd: undefined });
     expect(classifyStatus(server, limits)).toMatchObject({ status: 'STANDBY', staleUnknown: true });
+    // a server whose agent may turn out to be STALE turns STALE with it
+    const waiting = facts({ usedInWindowSec: undefined, category: 'mcp', parentAgentStatus: 'IDLE', parentAgentStaleUnknown: true });
+    expect(classifyStatus(waiting, limits)).toMatchObject({ status: 'STANDBY', staleUnknown: true });
+    expect(classifyStatus({ ...waiting, elapsedSec: limits.staleSessionSec - 1 }, limits).staleUnknown).toBeUndefined();
 
     // once it was watched for the window, its status says it
     expect(classifyStatus(facts(), limits)).toMatchObject({ status: 'STALE' });

@@ -270,19 +270,20 @@ export function lostItsParent(
   return (ppid === 1 || adoptedBySubreaper) && isGroupKnown && pgid !== pid && pgid !== ppid;
 }
 
-/** The process above an orphan that lost its parent (see `orphanedVia`). */
+/** The launcher above an orphan that lost its parent (see `orphanedVia`). */
 export interface OrphanedVia {
   pid: number;
-  /** Its program name when it is a launcher (npm, uv, sh, ...); undefined for an MCP server. */
-  launcher?: string;
+  /** Its program name (npm, uv, sh, ...). */
+  launcher: string;
 }
 
 /**
- * The launcher (npm exec, uvx, a shell) or MCP server above `raw` that lost its parent and leaves
- * `raw` behind with it. An agent that dies takes neither its `npm exec` wrapper along nor the server
- * below it, and only the wrapper moves to PID 1: that server stayed STANDBY, "waiting for tool
- * call", for good (seen on 23.12.2026). Undefined as soon as anything else lies in between, such as
- * an agent or an app: that one started it and still runs.
+ * The launcher (npm exec, uvx, a shell) above `raw` that lost its parent and leaves `raw` behind
+ * with it. An agent that dies takes neither its `npm exec` wrapper along nor the server below it,
+ * and only the wrapper moves to PID 1: that server stayed STANDBY, "waiting for tool call", for good
+ * (seen on 23.12.2026). Undefined as soon as anything else lies in between, such as an agent, an app
+ * or another MCP server (a proxy): that one started it and still runs, whatever became of its own
+ * parent (safety review, 24.12.2026).
  */
 export function orphanedVia(
   raw: RawProcessInfo,
@@ -291,11 +292,10 @@ export function orphanedVia(
 ): OrphanedVia | undefined {
   for (const cur of tree.ancestors(raw.pid)) {
     const above = tree.get(cur);
-    const category = categoryOf(cur);
     // Also one the `agents` setting names like a launcher (yarn): an agent is never passed
-    if (!above || category === 'agent') return undefined;
+    if (!above || categoryOf(cur) === 'agent') return undefined;
     const launcher = programNames(above).find((name) => LAUNCHER_NAMES.has(name));
-    if (launcher === undefined && category !== 'mcp') return undefined;
+    if (launcher === undefined) return undefined;
     const parent = above.ppid ? tree.get(above.ppid) : undefined;
     if (lostItsParent(above, Boolean(parent && isSystemdUser(parent)))) return { pid: cur, launcher };
   }

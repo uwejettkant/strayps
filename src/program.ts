@@ -432,7 +432,7 @@ export function createCliProgram(): Command {
 
   program
     .command('status')
-    .description('Print a one-time table of active, standby, and stale agent/MCP processes')
+    .description('Print a one-time table of the coding agents and MCP servers and the status one scan can tell')
     .argument('[dir]', 'Directory whose repository counts as the current one', '.')
     .action((dir: string) => runStatus(dir));
 
