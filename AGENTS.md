@@ -131,7 +131,7 @@ How the CLI picks its output: full-screen view when stdin and stdout are a termi
 - Every new or changed test is verified once with a mutation probe: introduce a targeted semantic fault in the production code it guards (a boundary, an operator, a guard, a safety invariant; never a syntax or type error), show that the test fails on an assertion, then roll the fault back before the next one and before the gate. A surviving mutant means the test is sharpened until it kills the mutant. A mutant that could let a run reach real processes (the demo wiring, the real killer or signals) is not run: rule 1 of section 2 comes first.
 - Unchanged existing tests are not mutated again; they run in the gate.
 - Before the commit gate, `git diff -- src/` shows no leftover mutant, and tests contain no `.only` and no unexplained `.skip`.
-- Platform truth: verified on macOS and Ubuntu 24.04 LTS (`procps-ng 4.0.4`, `/proc/<pid>/cwd`, `/proc/<pid>/stat` centisecond CPU times, `systemd --user` subreaper orphan detection, RSS with `~`). Remaining Linux limits: memory is always RSS (no `footprint` tool), and orphans adopted by custom subreapers other than `systemd --user` are not caught by rule 4. Windows is not supported. Do not claim more in user-facing text.
+- Platform truth: verified on macOS and Ubuntu 24.04 LTS (`procps-ng 4.0.4`, `/proc/<pid>/cwd`, `/proc/<pid>/stat` centisecond CPU times, `systemd --user` subreaper orphan detection, RSS with `~`). Remaining Linux limits: memory is always RSS (no `footprint` tool), and orphans adopted by custom subreapers other than `systemd --user` are not caught by rule 2 of the skill `process-classification`. Windows is not supported. Do not claim more in user-facing text.
 
 ## 7. Skills and subagents
 

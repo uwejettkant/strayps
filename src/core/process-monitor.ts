@@ -176,6 +176,8 @@ export class ProcessMonitor extends EventEmitter {
   /** Ancestors of strayps (wrappers, shell, launching agent) as of the last scan; never held. */
   private lastSelfAncestors: Set<number> = new Set();
   private alertedPids: Set<number> = new Set();
+  /** Orphans reported as FROZEN, with their `firstSeenAt`: a new process under the PID is reported again. */
+  private reportedOrphans: Map<number, number> = new Map();
   private scanInFlight: Promise<MonitoredProcess[]> | null = null;
   /**
    * The last scan could not read the process table, or ps gave no answer since when an age was read
@@ -764,11 +766,18 @@ export class ProcessMonitor extends EventEmitter {
     };
   }
 
-  /** Tells the front ends when a process turns STALE or FROZEN, and when it no longer is. */
+  /**
+   * Tells the front ends when a process turns STALE or FROZEN, and when it no longer is. An orphan is
+   * told once: its parent does not come back, but each time it used a little CPU time it left FROZEN
+   * for one scan and was a new critical alert in the next (140 in 23 minutes, simulated on
+   * 23.12.2026). A session that was in use and is left alone again is news.
+   */
   private reportStatusChange(monitored: MonitoredProcess): void {
-    const { pid, status } = monitored;
+    const { pid, status, firstSeenAt } = monitored;
     if ((status === 'FROZEN' || status === 'STALE') && !this.alertedPids.has(pid)) {
       this.alertedPids.add(pid);
+      if (this.reportedOrphans.get(pid) === firstSeenAt) return;
+      if (status === 'FROZEN') this.reportedOrphans.set(pid, firstSeenAt);
       this.emit('process-frozen', monitored);
     } else if (status !== 'FROZEN' && status !== 'STALE' && this.alertedPids.has(pid)) {
       this.alertedPids.delete(pid);
@@ -790,6 +799,7 @@ export class ProcessMonitor extends EventEmitter {
         this.tracked.delete(pid);
         if (gone(pid)) this.pauseController.forgetHold(pid);
         this.alertedPids.delete(pid);
+        this.reportedOrphans.delete(pid);
         this.activity.forget(pid);
       }
     }
@@ -852,6 +862,7 @@ export class ProcessMonitor extends EventEmitter {
       this.pauseController.continueIfHeld(pid);
       this.tracked.delete(pid);
       this.alertedPids.delete(pid);
+      this.reportedOrphans.delete(pid);
       // Out of `tracked`, the pruning after a scan never reaches these again: a new process under
       // this PID would inherit their history (external audit, 21.11.2026)
       this.activity.forget(pid);

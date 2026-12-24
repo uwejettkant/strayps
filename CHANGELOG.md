@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - **MCP servers left behind under `npm exec` / `npx` / `uvx`:** when an agent dies, only the wrapper it started moves to PID 1 (or `systemd --user`), so the server below it stayed `STANDBY` ("waiting for tool call") for good. A process is now called `FROZEN` as well when the launcher or MCP server it was started through has lost its parent; its row says `DETACHED`, and the reason names that launcher. Nothing changes while the agent or app that started it still runs.
+- **Old orphans:** a process whose parent is gone, older than `limits.staleSessionHours` and working outside the current repository, was `IDLE` for ten minutes and then `STALE`, and nothing said that its parent was gone. It is `FROZEN` from the first scan on now, also in `strayps status`.
+- **One alert per orphan:** an orphan that uses a little CPU time now and then left `FROZEN` for one scan each time and was logged as a new critical alert with the next one. It is logged once now.
 - **Entry points of containers:** what PID 1 of a container started itself (it is in the process group of PID 1) is no longer taken for an orphan.
 
 ## [0.1.2] - 2026-12-22

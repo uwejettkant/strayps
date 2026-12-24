@@ -142,6 +142,31 @@ describe('process status rules', () => {
     expect(classifyStatus({ ...behind, paused: true }, limits).status).toBe('IDLE');
   });
 
+  it('says of an orphan that its parent is gone before it judges its age, and judges an agent by its age alone', () => {
+    // 7 h old, in another repository, idle for the whole window: STALE for any other process
+    const orphan = facts({ category: 'mcp', ppid: 1, pgid: 300 });
+    const frozen = { status: 'FROZEN', reason: 'Orphaned: its parent is gone (PPID 1), running for 7h 0m' };
+    expect(classifyStatus(orphan, limits)).toEqual(frozen);
+    // from the first scan on, before the window is measured
+    expect(classifyStatus({ ...orphan, usedInWindowSec: undefined }, limits)).toEqual(frozen);
+    // the same without a directory to go by
+    expect(classifyStatus({ ...orphan, cwd: undefined, displayCwd: undefined }, limits)).toEqual(frozen);
+
+    // one that used CPU time since the last scan is not frozen; the age rules say what it is instead
+    expect(classifyStatus({ ...orphan, hasCpuActivity: true }, limits)).toEqual({
+      status: 'STALE',
+      reason:
+        'Session in /work/other, running for 7h 0m, idle: no new process and 1.00 s CPU time in the last 10m, its parent is gone (PPID 1)',
+    });
+    expect(classifyStatus({ ...orphan, hasCpuActivity: true, usedInWindowSec: STALE_CPU_BUDGET_SEC }, limits).status).toBe('ACTIVE');
+
+    // no orphan: it leads its own process group, or it is an agent
+    expect(classifyStatus({ ...orphan, pgid: orphan.pid }, limits).status).toBe('STALE');
+    const agent = classifyStatus({ ...orphan, category: 'agent' }, limits);
+    expect(agent.status).toBe('STALE');
+    expect(agent.reason).not.toContain('parent is gone');
+  });
+
   it('uses the configured thresholds, never the defaults', () => {
     // a lower age setting makes a 2 h session old enough, a higher one keeps a 7 h session young
     const hourly: ClassifyLimits = { ...limits, staleSessionSec: 3600 };

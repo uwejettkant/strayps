@@ -410,7 +410,7 @@ describe('ProcessMonitor classification (production rules)', () => {
 
   it('keeps an idle MCP server of an active agent in another repository in STANDBY, and marks it STALE once the agent is stale', async () => {
     // Seen on 22.11.2026: an active Claude Desktop session in another repo (PID 3397) had its
-    // dataforseo MCP server (PID 3578, same repo cwd) marked STALE because rule 2 ran before
+    // dataforseo MCP server (PID 3578, same repo cwd) marked STALE because rule 3 ran before
     // STANDBY without checking the agent. Put the MCP servers before the agent in ps order so the
     // test also proves scan order does not lag by a scan.
     const t0 = Date.now();
@@ -1582,7 +1582,7 @@ describe('working directories while lsof gives no answer', () => {
   });
 
   it('never calls an MCP server stale for having no working directory when its directory was not read', async () => {
-    // Rule 3 is about an MCP server that works nowhere; one whose directory lsof could not read may
+    // Rule 4 is about an MCP server that works nowhere; one whose directory lsof could not read may
     // work in a repository: not read is not none (maintainer decision, 07.12.2026)
     const { state, cwdResolver } = lsof(new Map());
     state.answers = false;
@@ -1873,6 +1873,82 @@ describe('orphans behind a launcher', () => {
     procs.find((p) => p.pid === 200)!.ppid = 1;
     const after = await monitor.scan(t0 + 2_000);
     expect(after.map((p) => [p.pid, p.status, p.host, p.agentPid])).toEqual([[201, 'FROZEN', 'detached', undefined]]);
+  });
+
+  /** `ps etime` for an age in seconds: [[dd-]hh:]mm:ss. */
+  const etime = (sec: number): string => {
+    const two = (value: number) => String(Math.floor(value)).padStart(2, '0');
+    return `${two(sec / 86_400)}-${two((sec / 3600) % 24)}:${two((sec / 60) % 60)}:${two(sec % 60)}`;
+  };
+
+  it('calls an orphan FROZEN from the first scan on, however old it is and wherever it works', async () => {
+    // Simulated on 23.12.2026: from 6 h on, an orphan with a directory was IDLE ("watching for 10m
+    // whether it is still in use") and then STALE. That its parent is gone was said nowhere.
+    for (const rootDir of [REPO, null]) {
+      for (const ageSec of [60, 6 * 3600 - 300, 7 * 3600]) {
+        const { monitor, procs } = setup(
+          [init, wrapper(200, 1, { cwd: OTHER }), server(201, 200, { cwd: OTHER }), server(202, 1, { cwd: OTHER }), server(203, 1)],
+          { rootDir },
+        );
+        for (const watchedSec of [0, 46, STALE_QUIET_SEC - 1, STALE_QUIET_SEC, STALE_QUIET_SEC + 3600]) {
+          for (const proc of procs) if (proc.pid !== 1) proc.etime = etime(ageSec + watchedSec);
+          const list = await monitor.scan(5_000_000 + watchedSec * 1000);
+          const seen = list.map((p) => [p.pid, p.status, p.reason.startsWith('Orphaned: ')]).sort();
+          expect(seen, `${ageSec} s old, watched for ${watchedSec} s, repository ${rootDir}`).toEqual([
+            [201, 'FROZEN', true],
+            [202, 'FROZEN', true],
+            [203, 'FROZEN', true],
+          ]);
+        }
+      }
+    }
+  });
+
+  it('reports an orphan once, however often it uses a little CPU time, and a session again after it was in use', async () => {
+    // Simulated on 23.12.2026: 0.01 s of CPU time every 10 s ended FROZEN for one scan each time, and
+    // the activity log got a new critical alert with the next one, 140 in 23 minutes
+    for (const ageSec of [60, 7 * 3600]) {
+      const { monitor, procs } = setup([init, server(202, 1, { cwd: OTHER }), agent(300, OTHER, { ppid: 71, pgid: 300, cpuTimeSec: 50 })]);
+      const alerts: Array<[number, string]> = [];
+      const recovered: number[] = [];
+      monitor.on('process-frozen', (p) => alerts.push([p.pid, p.status]));
+      monitor.on('process-recovered', (p) => recovered.push(p.pid));
+      const [orphan, session] = [procs[1], procs[2]];
+      const lateStatuses = new Set<string>();
+      for (let sec = 0; sec <= 3 * STALE_QUIET_SEC; sec += 5) {
+        orphan.etime = etime(ageSec + sec);
+        session.etime = etime(7 * 3600 + sec);
+        if (sec % 10 === 5) orphan.cpuTimeSec = orphan.cpuTimeSec! + 0.01;
+        // the session is used once, long after it was called stale
+        if (sec === 1.5 * STALE_QUIET_SEC) session.cpuTimeSec = 90;
+        const seen = (await monitor.scan(5_000_000 + sec * 1000)).find((p) => p.pid === 202)!;
+        if (sec > STALE_QUIET_SEC) lateStatuses.add(seen.status);
+        // also in the scans where it is not FROZEN, its row says that its parent is gone
+        expect(seen.reason, `+${sec}s`).toContain('its parent is gone (PPID 1)');
+      }
+      expect(alerts.filter(([pid]) => pid === 202), `${ageSec} s old`).toEqual([[202, 'FROZEN']]);
+      // it did leave FROZEN in between: the single alert is not for lack of changes
+      expect(recovered.filter((pid) => pid === 202).length).toBeGreaterThan(10);
+      expect(lateStatuses).toEqual(new Set(ageSec === 60 ? ['FROZEN', 'ACTIVE'] : ['FROZEN', 'STALE']));
+      // a session that was in use and is left alone again is news each time
+      expect(alerts.filter(([pid]) => pid === 300)).toEqual([[300, 'STALE'], [300, 'STALE']]);
+    }
+  });
+
+  it('reports a new orphan under the PID of one it reported before', async () => {
+    const { monitor, procs } = setup([init, server(202, 1, { etime: '02:00:00' })]);
+    const alerts: number[] = [];
+    monitor.on('process-frozen', (p) => alerts.push(p.pid));
+    await monitor.scan(5_000_000);
+    await monitor.scan(5_002_000);
+    expect(alerts).toEqual([202]);
+    // the PID went to another server, still at work when the next scan sees it, then left behind too
+    procs[1] = server(202, 1, { etime: '00:50', cmd: 'node /x/node_modules/.bin/other-mcp-server', cpu: 3 });
+    await monitor.scan(5_060_000);
+    expect(alerts).toEqual([202]);
+    procs[1] = { ...procs[1], etime: '00:52', cpu: 0 };
+    await monitor.scan(5_062_000);
+    expect(alerts).toEqual([202, 202]);
   });
 
   it('Linux: a launcher systemd --user adopted leaves its server behind as an orphan, one it started as a service does not', async () => {

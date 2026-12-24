@@ -102,12 +102,16 @@ export function classifyStatus(
 
   const isOtherRepo = typeof facts.cwd === 'string' && facts.cwd.length > 0 && !belongsToWatchedRepo;
 
-  const hostNote = host && host !== 'detached' ? `, attached to ${host}` : '';
-
   const isStaleByAge = elapsedSec >= limits.staleSessionSec;
   const isOrphaned =
     category !== 'agent' &&
     (facts.orphanedVia !== undefined || lostItsParent(facts, Boolean(facts.adoptedBySubreaper)));
+  // What it hangs off, or that nothing is left there: an orphan is always detached
+  const hostNote = isOrphaned
+    ? `, ${orphanNote(facts)}`
+    : host && host !== 'detached'
+      ? `, attached to ${host}`
+      : '';
   const isDevServer = isDevServerProcess(facts.name, facts.cmd);
 
   // An idle MCP server of an open editor or desktop app waits for its next tool call; it was
@@ -149,6 +153,12 @@ export function classifyStatus(
     reason = belongsToWatchedRepo
       ? `Running dev server in current repository (${formattedUptime})`
       : `Running dev server (${formattedUptime})`;
+  } else if (isOrphaned && !hasCpuActivity && elapsedSec >= limits.mcpSilenceTimeoutSec) {
+    // Before the age rules: a parent that is gone says more than any age. An orphan older than
+    // staleSessionHours was IDLE for ten minutes and then STALE, without a word about its parent
+    // (23.12.2026).
+    status = 'FROZEN';
+    reason = `Orphaned: ${orphanNote(facts)}, running for ${formattedUptime}`;
   } else if (isOtherRepo && isStaleByAge && !keptAliveByOwner && quietLongEnough) {
     // Age alone called sessions stale that were still in use at an open editor:
     // a session in another repository is stale only when it is old AND has used no CPU time
@@ -177,9 +187,6 @@ export function classifyStatus(
     // Detached MCP process without a repository cwd, older than staleSessionHours
     status = 'STALE';
     reason = `MCP process without a working directory, running for ${formattedUptime}, ${idleNote}${hostNote}`;
-  } else if (isOrphaned && !hasCpuActivity && elapsedSec >= limits.mcpSilenceTimeoutSec) {
-    status = 'FROZEN';
-    reason = `Orphaned: ${orphanNote(facts)}, running for ${formattedUptime}`;
   } else if (category === 'mcp' && !hasCpuActivity && facts.hasLiveParentChain) {
     // MCP child server whose parent is alive: 0% CPU is normal standby behavior
     // while it waits for stdin tool requests, regardless of session age.
