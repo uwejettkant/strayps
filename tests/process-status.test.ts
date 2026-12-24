@@ -141,7 +141,7 @@ describe('process status rules', () => {
     // at work it is not FROZEN, and its reason still names the launcher
     expect(classifyStatus({ ...behind, hasCpuActivity: true, silenceSec: 0 }, limits)).toEqual({
       status: 'ACTIVE',
-      reason: 'Running for 1m 0s, the launcher that started it (npm, PID 200) lost its parent',
+      reason: 'Running for 1m 0s · the launcher that started it (npm, PID 200) lost its parent',
     });
     expect(classifyStatus({ ...behind, paused: true }, limits).status).toBe('IDLE');
   });
@@ -160,10 +160,10 @@ describe('process status rules', () => {
     expect(classifyStatus({ ...orphan, hasCpuActivity: true }, limits)).toEqual({
       status: 'STALE',
       reason:
-        'Session in /work/other, running for 7h 0m, idle: no new process and 1.00 s CPU time in the last 10m, its parent is gone (PPID 1)',
+        'Session in /work/other, running for 7h 0m, idle: no new process and 1.00 s CPU time in the last 10m · its parent is gone (PPID 1)',
     });
     expect(classifyStatus({ ...orphan, hasCpuActivity: true, usedInWindowSec: STALE_CPU_BUDGET_SEC }, limits).status).toBe('ACTIVE');
-    // whatever else the reason says about one at work, it names the parent that is gone
+    // whatever else the reason says while it is not FROZEN, it names the parent that is gone
     const atWork = { ...orphan, hasCpuActivity: true, silenceSec: 0 };
     const nowhere = { ...atWork, cwd: undefined, displayCwd: undefined };
     const reasons: Array<[string, ProcessFacts]> = [
@@ -174,11 +174,16 @@ describe('process status rules', () => {
       ['its CPU time cannot be read', { ...atWork, cpuTimeSec: undefined, usedInWindowSec: undefined }],
       ['MCP process without a working directory', nowhere],
       ['Running for', { ...nowhere, elapsedSec: 60 }],
+      ['Active in current repository', { ...atWork, belongsToWatchedRepo: true }],
+      ['Running dev server', { ...nowhere, cmd: 'node /x/ui-mcp/node_modules/.bin/vite' }],
+      // not at work, but younger than the limit
+      ['Idle MCP process waiting for requests', { ...nowhere, hasCpuActivity: false, hasLiveParentChain: false, elapsedSec: 30 }],
     ];
     for (const [what, process] of reasons) {
-      const { reason } = classifyStatus(process, limits);
+      const { status, reason } = classifyStatus(process, limits);
+      expect(status, what).not.toBe('FROZEN');
       expect(reason).toContain(what);
-      expect(reason, what).toContain(', its parent is gone (PPID 1)');
+      expect(reason.endsWith(' · its parent is gone (PPID 1)'), reason).toBe(true);
     }
 
     // no orphan: it leads its own process group, or it is an agent

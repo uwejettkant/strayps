@@ -15,6 +15,7 @@ import {
   IGNORED_SYSTEM_PATTERNS,
   isSystemdUser,
   LAUNCHER_NAMES,
+  lostItsParent,
   orphanedVia,
   recognizeProcess,
 } from './processes/recognition.js';
@@ -666,20 +667,18 @@ export class ProcessMonitor extends EventEmitter {
     const belongsToWatchedRepo = this.isInsideRoot(rawCwd) || hasRepoAncestor(raw.pid);
 
     // Behind a launcher that lost its parent it is as detached as that launcher
-    const via =
-      category === 'agent' ? undefined : orphanedVia(raw, tree, (pid) => scan.candidateByPid.get(pid)?.category);
+    const via = orphanedVia(raw, tree, (pid) => scan.candidateByPid.get(pid)?.category);
     const host = via ? 'detached' : detectHost(raw, tree);
 
     // Check whether this process (or its parent wrapper) has a living parent agent.
-    // An orphan adopted by Linux `systemd --user` (pgid !== pid) has lost its real parent even
-    // though `systemd --user` itself is alive in the process table (Linux verification, 07.12.2026).
+    // An orphan has lost its real parent even though PID 1 or `systemd --user`, which adopted it, is
+    // alive in the process table (Linux verification, 07.12.2026).
     const parent = raw.ppid ? tree.get(raw.ppid) : undefined;
     const adoptedBySubreaper = Boolean(parent && isSystemdUser(parent));
-    const orphanedUnderSubreaper = adoptedBySubreaper && raw.pgid !== undefined && raw.pgid !== raw.pid;
     const grandparent = raw.ppid ? tree.parentOf(raw.ppid) : undefined;
     const hasLiveParentChain = Boolean(
-      !orphanedUnderSubreaper &&
-        !via &&
+      !via &&
+        !lostItsParent(raw, adoptedBySubreaper) &&
         raw.ppid &&
         tree.has(raw.ppid) &&
         (!grandparent || grandparent === 1 || tree.has(grandparent)),
@@ -771,17 +770,18 @@ export class ProcessMonitor extends EventEmitter {
    * Tells the front ends when a process turns STALE or FROZEN, and when it no longer is. An orphan is
    * told once: its parent does not come back, but each time it used a little CPU time it left FROZEN
    * for one scan and was a new critical alert in the next (140 in 23 minutes, simulated on
-   * 23.12.2026). A session that was in use and is left alone again is news.
+   * 23.12.2026). A session that was in use and is left alone again is news, and so is a process
+   * known as STALE that lost its parent.
    */
   private reportStatusChange(monitored: MonitoredProcess): void {
     const { pid, status, firstSeenAt } = monitored;
-    if ((status === 'FROZEN' || status === 'STALE') && !this.alertedPids.has(pid)) {
+    if (status === 'FROZEN' || status === 'STALE') {
+      const toldAsOrphan = this.reportedOrphans.get(pid) === firstSeenAt;
+      const isNews = !toldAsOrphan && (status === 'FROZEN' || !this.alertedPids.has(pid));
       this.alertedPids.add(pid);
-      if (this.reportedOrphans.get(pid) === firstSeenAt) return;
       if (status === 'FROZEN') this.reportedOrphans.set(pid, firstSeenAt);
-      this.emit('process-frozen', monitored);
-    } else if (status !== 'FROZEN' && status !== 'STALE' && this.alertedPids.has(pid)) {
-      this.alertedPids.delete(pid);
+      if (isNews) this.emit('process-frozen', monitored);
+    } else if (this.alertedPids.delete(pid)) {
       this.emit('process-recovered', monitored);
     }
   }

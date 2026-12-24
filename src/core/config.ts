@@ -25,7 +25,7 @@ export {
 } from './config-file.js';
 
 export interface ConfigLimits {
-  /** Seconds without CPU activity before an orphaned process (parent gone) counts as frozen. */
+  /** Age in seconds from which an orphaned process (parent gone) that uses no CPU time counts as frozen. */
   mcpSilenceTimeoutSec: number;
   /** Hours after which a session outside the current repository (any, without one) counts as stale. */
   staleSessionHours: number;

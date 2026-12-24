@@ -259,13 +259,15 @@ export function isSystemdUser(raw: Pick<RawProcessInfo, 'ppid' | 'name' | 'cmd'>
  * launchd is the parent of every app started from the Dock or Finder, and makes each one the leader
  * of its own process group, as `systemd --user` does with the services it starts. In a container
  * PID 1 is often the program itself, and what it starts stays in its group. Without a known group
- * there is no evidence, so nothing is called orphaned.
+ * there is no evidence, so nothing is called orphaned; 0 is how Linux shows a group outside the PID
+ * namespace (`unshare --pid --fork`).
  */
 export function lostItsParent(
   { pid, ppid, pgid }: Pick<RawProcessInfo, 'pid' | 'ppid' | 'pgid'>,
   adoptedBySubreaper: boolean,
 ): boolean {
-  return (ppid === 1 || adoptedBySubreaper) && pgid !== undefined && pgid !== pid && pgid !== ppid;
+  const isGroupKnown = pgid !== undefined && pgid !== 0;
+  return (ppid === 1 || adoptedBySubreaper) && isGroupKnown && pgid !== pid && pgid !== ppid;
 }
 
 /** The process above an orphan that lost its parent (see `orphanedVia`). */
@@ -309,9 +311,7 @@ export function detectHost(raw: RawProcessInfo, tree: ProcessTree): string | und
   if (!raw.ppid) return undefined;
   if (raw.ppid === 1) return 'detached';
   const parent = tree.get(raw.ppid);
-  if (parent && isSystemdUser(parent) && raw.pgid !== undefined && raw.pgid !== raw.pid) {
-    return 'detached';
-  }
+  if (parent && isSystemdUser(parent) && lostItsParent(raw, true)) return 'detached';
   for (const cur of tree.ancestors(raw.pid)) {
     const ancestor = tree.get(cur);
     if (!ancestor) return undefined;

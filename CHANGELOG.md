@@ -10,10 +10,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **MCP servers left behind under `npm exec` / `npx` / `uvx`:** when an agent dies, only the wrapper it started moves to PID 1 (or `systemd --user`), so the server below it stayed `STANDBY` ("waiting for tool call") for good. A process is now called `FROZEN` as well when the launcher or MCP server it was started through has lost its parent; its row says `DETACHED`, and the reason names that launcher. Nothing changes while the agent or app that started it still runs.
 - **Old orphans:** a process whose parent is gone, older than `limits.staleSessionHours` and working outside the current repository, was `IDLE` for ten minutes and then `STALE`, and nothing said that its parent was gone. It is `FROZEN` from the first scan on now, also in `strayps status`.
-- **One alert per orphan:** an orphan that uses a little CPU time now and then left `FROZEN` for one scan each time and was logged as a new critical alert with the next one. It is logged once now.
+- **Young orphans:** in its first 45 seconds an MCP server whose parent is gone was `STANDBY` ("PPID 1 alive"). It is `IDLE` until then now, and whenever an orphan is not `FROZEN`, its reason still names the parent that is gone.
+- **One alert per orphan:** an orphan that uses a little CPU time now and then left `FROZEN` for one scan each time and was logged as a new critical alert with the next one. It is logged once now, also when it was logged as `STALE` before: that its parent is gone is news then.
 - **Entry points of containers:** what PID 1 of a container started itself (it is in the process group of PID 1) is no longer taken for an orphan.
 - **`strayps status` and stale processes:** one scan cannot tell whether an old process is idle, but `status` counted "0 stale/frozen" while `strayps watch` called the same processes `STALE`. It now says for how many processes older than `limits.staleSessionHours` this is not known, and counts only what is frozen until then.
-- **Description of `limits.mcpSilenceTimeoutSec`:** it is the age from which an orphaned process that uses no CPU time counts as frozen, not a time without CPU activity. The behavior is unchanged.
+- **Description of `limits.mcpSilenceTimeoutSec`:** `strayps config`, the README and the dashboard called it a time without CPU activity. It is the age from which an orphaned process that uses no CPU time counts as frozen. The behavior is unchanged.
 
 ## [0.1.2] - 2026-12-22
 

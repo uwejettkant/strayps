@@ -1821,6 +1821,10 @@ describe('orphans behind a launcher', () => {
       { pid: 160, ppid: 1, pgid: 50, name: '/home/dev/.vscode-server/bin/abc/node', cmd: '/home/dev/.vscode-server/bin/abc/node /home/dev/.vscode-server/bin/abc/out/server-main.js', ...hour },
       wrapper(161, 160, hour),
       server(162, 161, hour),
+      // an agent a script had started through npx: as detached as its launcher, and still the one its server waits for
+      { pid: 170, ppid: 1, pgid: 50, name: 'npx', cmd: 'npx codex', ...hour },
+      { pid: 171, ppid: 170, pgid: 50, name: 'codex', cmd: 'codex', cwd: OTHER, ...hour },
+      server(172, 171, hour),
     ]);
     monitor.setAgentNames(['yarn']);
     const t0 = 5_000_000;
@@ -1834,32 +1838,60 @@ describe('orphans behind a launcher', () => {
         [142, 140, undefined],
         [151, 150, undefined],
         [162, undefined, 'VS Code'],
+        [172, 171, undefined],
       ] as const) {
         expect(byPid.get(pid), `PID ${pid} at +${offsetSec}s`).toMatchObject({ status: 'STANDBY', category: 'mcp' });
         expect(byPid.get(pid)?.agentPid, `agent of PID ${pid}`).toBe(agentPid);
         expect(byPid.get(pid)?.host, `host of PID ${pid}`).toBe(host);
       }
+      // directly under PID 1 or behind a launcher there: both agents are detached
+      expect([byPid.get(100)?.host, byPid.get(171)?.host]).toEqual(['detached', 'detached']);
+      expect(byPid.get(171)?.reason).not.toContain('lost its parent');
       expect(monitor.getFrozenProcesses()).toEqual([]);
     }
   });
 
+  it('does not say that the parent of an orphan is alive while it is too young to be FROZEN', async () => {
+    // 24.12.2026: in its first 45 s an orphan was STANDBY, "PPID 1 alive", because PID 1 is in the table
+    const young = { etime: '00:30' };
+    const { monitor } = setup([init, wrapper(200, 1, young), server(201, 200, young), server(202, 1, young), server(203, 1, { pgid: 203, ...young })]);
+    const byPid = new Map((await monitor.scan(5_000_000)).map((p) => [p.pid, p]));
+    expect(byPid.get(201)).toMatchObject({
+      status: 'IDLE',
+      host: 'detached',
+      reason: 'Idle MCP process waiting for requests · the launcher that started it (npm, PID 200) lost its parent',
+    });
+    expect(byPid.get(202)).toMatchObject({
+      status: 'IDLE',
+      host: 'detached',
+      reason: 'Idle MCP process waiting for requests · its parent is gone (PPID 1)',
+    });
+    // one that leads its own group was started by PID 1 itself: its parent is alive
+    expect(byPid.get(203)).toMatchObject({ status: 'STANDBY' });
+    expect(byPid.get(203)?.reason).not.toContain('gone');
+  });
+
   it('does not call what PID 1 itself started an orphan: in a container that is the program, not an init that adopts', async () => {
-    const { monitor } = setup([
-      // docker run ... npx some-mcp-server: PID 1 leads group 1, and what it starts stays in it
-      wrapper(1, 0, { pgid: 1 }),
-      { pid: 7, ppid: 1, pgid: 1, name: 'sh', cmd: 'sh -c some-mcp-server', etime: '01:00' },
-      server(8, 7, { pgid: 1 }),
-      server(9, 1, { pgid: 1 }),
-      // left behind by a shell that ran in the same container and is gone (group 50)
-      wrapper(60, 1),
-      server(61, 60),
-      server(62, 1),
-    ]);
-    for (const offsetSec of OFFSETS_SEC) {
-      const list = await monitor.scan(5_000_000 + offsetSec * 1000);
-      const status = new Map(list.map((p) => [p.pid, p.status]));
-      expect([8, 9].map((pid) => status.get(pid)), `+${offsetSec}s`).toEqual(['STANDBY', 'STANDBY']);
-      expect([61, 62].map((pid) => status.get(pid)), `+${offsetSec}s`).toEqual(['FROZEN', 'FROZEN']);
+    // Under docker PID 1 leads group 1. Under `unshare --pid --fork` its group lies outside the PID
+    // namespace, and Linux shows it as 0.
+    for (const pgid of [1, 0]) {
+      const { monitor } = setup([
+        // docker run ... npx some-mcp-server: what PID 1 starts stays in its group
+        wrapper(1, 0, { pgid }),
+        { pid: 7, ppid: 1, pgid, name: 'sh', cmd: 'sh -c some-mcp-server', etime: '01:00' },
+        server(8, 7, { pgid }),
+        server(9, 1, { pgid }),
+        // left behind by a shell that ran in the same container and is gone (group 50)
+        wrapper(60, 1),
+        server(61, 60),
+        server(62, 1),
+      ]);
+      for (const offsetSec of OFFSETS_SEC) {
+        const list = await monitor.scan(5_000_000 + offsetSec * 1000);
+        const status = new Map(list.map((p) => [p.pid, p.status]));
+        expect([8, 9].map((pid) => status.get(pid)), `group ${pgid}, +${offsetSec}s`).toEqual(['STANDBY', 'STANDBY']);
+        expect([61, 62].map((pid) => status.get(pid)), `group ${pgid}, +${offsetSec}s`).toEqual(['FROZEN', 'FROZEN']);
+      }
     }
   });
 
@@ -1963,6 +1995,28 @@ describe('orphans behind a launcher', () => {
     expect(alerts).toEqual(['FROZEN']);
   });
 
+  it('reports a server again that was STALE with its agent, once the agent is gone and left it behind', async () => {
+    const old = { cwd: OTHER, etime: '07:00:00' };
+    const { monitor, procs, alive } = setup([
+      init,
+      agent(100, OTHER, { ppid: 71, pgid: 50, cpuTimeSec: 1, etime: '07:00:00' }),
+      wrapper(200, 100, old),
+      server(201, 200, old),
+    ]);
+    const alerts: Array<[number, string]> = [];
+    monitor.on('process-frozen', (p) => alerts.push([p.pid, p.status]));
+    const t0 = 5_000_000 + STALE_QUIET_SEC * 1000;
+    await monitor.scan(5_000_000);
+    await monitor.scan(t0);
+    expect(alerts).toEqual([[100, 'STALE'], [201, 'STALE']]);
+    // the agent is closed: its wrapper moves to PID 1. That the server is still there is news.
+    alive.delete(100);
+    procs[2] = { ...procs[2], ppid: 1 };
+    await monitor.scan(t0 + 2000);
+    await monitor.scan(t0 + 4000);
+    expect(alerts.slice(2)).toEqual([[201, 'FROZEN']]);
+  });
+
   it('reports a new orphan under the PID of one it reported before', async () => {
     const { monitor, procs, alive } = setup([init, server(202, 1, { etime: '02:00:00' })], { killGraceMs: 0 });
     const alerts: number[] = [];
@@ -1993,6 +2047,18 @@ describe('orphans behind a launcher', () => {
     expect(alerts).toEqual([202, 202, 202, 202]);
   });
 
+  it('reports the next orphan under a PID also when it is FROZEN in the first scan that sees it', async () => {
+    // a minute without a scan (the machine slept): the first one is gone, and the next is old enough at once
+    const { monitor, procs } = setup([init, server(202, 1, { etime: '02:00:00' })]);
+    const alerts: number[] = [];
+    monitor.on('process-frozen', (p) => alerts.push(p.elapsedSec));
+    await monitor.scan(5_000_000);
+    procs[1] = server(202, 1, { etime: '00:50' });
+    await monitor.scan(5_060_000);
+    await monitor.scan(5_062_000);
+    expect(alerts).toEqual([7200, 50]);
+  });
+
   it('Linux: a launcher systemd --user adopted leaves its server behind as an orphan, one it started as a service does not', async () => {
     const { monitor } = setup([
       { pid: 770, ppid: 1, pgid: 770, name: 'systemd', cmd: '/usr/lib/systemd/systemd --user', etime: '5-00:00:00' },
@@ -2008,6 +2074,7 @@ describe('orphans behind a launcher', () => {
       // in the group of systemd --user itself: started by it, not adopted
       wrapper(820, 770, { pgid: 770, name: 'npm exec @playw' }),
       server(821, 820, { pgid: 770 }),
+      server(822, 770, { pgid: 770 }),
     ]);
     const byPid = new Map((await monitor.scan(5_000_000)).map((p) => [p.pid, p]));
     expect(byPid.get(801)).toMatchObject({ status: 'FROZEN', host: 'detached' });
@@ -2016,5 +2083,6 @@ describe('orphans behind a launcher', () => {
     expect(byPid.get(803)).toMatchObject({ status: 'ACTIVE', host: 'detached' });
     expect(byPid.get(811)).toMatchObject({ status: 'STANDBY', host: undefined });
     expect(byPid.get(821)).toMatchObject({ status: 'STANDBY', host: undefined });
+    expect(byPid.get(822)).toMatchObject({ status: 'STANDBY', host: undefined });
   });
 });

@@ -42,8 +42,9 @@ export interface ProcessFacts {
   host?: string;
   /**
    * Its parent is in the process table, and so is the parent's parent unless that is PID 1 or
-   * unknown (the table as `ps` read it, not only what strayps lists). Never for an orphan behind a
-   * launcher (`orphanedVia`).
+   * unknown (the table as `ps` read it, not only what strayps lists). Never for an orphan, whose
+   * parent in the table is only what adopted it (`lostItsParent`), or a launcher that lost its own
+   * (`orphanedVia`).
    */
   hasLiveParentChain: boolean;
   /** Direct parent is Linux `systemd --user` (a child subreaper that adopts user-session orphans). */
@@ -110,12 +111,7 @@ export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Cla
   const isOrphaned =
     category !== 'agent' &&
     (facts.orphanedVia !== undefined || lostItsParent(facts, Boolean(facts.adoptedBySubreaper)));
-  // What it hangs off, or that nothing is left there: an orphan is always detached
-  const hostNote = isOrphaned
-    ? `, ${orphanNote(facts)}`
-    : host && host !== 'detached'
-      ? `, attached to ${host}`
-      : '';
+  const hostNote = host && host !== 'detached' ? `, attached to ${host}` : '';
   const isDevServer = isDevServerProcess(facts.name, facts.cmd);
 
   // An idle MCP server of an open editor or desktop app waits for its next tool call; it was
@@ -205,6 +201,8 @@ export function classifyStatus(facts: ProcessFacts, limits: ClassifyLimits): Cla
   } else if (category === 'mcp' && !hasCpuActivity) {
     reason = 'Idle MCP process waiting for requests';
   }
+  // At work, or too young for FROZEN: whatever the rule above says, its parent is gone all the same
+  if (isOrphaned && status !== 'FROZEN') reason += ` · ${orphanNote(facts)}`;
   if (detectedBy === 'mcp-client') {
     reason += ' · recognized as an agent by the MCP server it started';
   }
