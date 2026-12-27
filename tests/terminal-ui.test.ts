@@ -328,6 +328,72 @@ describe('running commands against a session', () => {
     expect(killAgent.confirm?.details?.[0]).toContain('PID 603  agent');
   });
 
+  it('names unlisted wrappers and their memory in kill confirmations without signalling them, sanitizing hostile commands', async () => {
+    const hostile = '\u001b]0;pwned\u0007\u202e';
+    const h = createHarness({
+      procs: [
+        { pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, rssKb: 102_400, etime: '02:00:00' },
+        { pid: 310, ppid: 300, name: 'npm', cmd: `npm exec dataforseo-mcp-server --token=sk-1234567890123456789012`, rssKb: 46_080, etime: '02:00:00' },
+        { pid: 311, ppid: 310, name: 'node', cmd: 'node /x/node_modules/.bin/dataforseo-mcp-server', rssKb: 25_600, etime: '02:00:00' },
+        { pid: 320, ppid: 1, pgid: 50, name: 'uvx', cmd: `uvx /x/node_modules/.bin/mcp-${hostile}`, rssKb: 40_960, etime: '02:00:00' },
+        { pid: 321, ppid: 320, pgid: 50, name: 'python3', cmd: 'python3 /x/bin/mcp-server-fetch', rssKb: 20_480, etime: '02:00:00' },
+        { pid: 330, ppid: 1, pgid: 330, name: 'npx', cmd: 'npx codex', rssKb: 40_960, etime: '02:00:00' },
+        { pid: 331, ppid: 330, pgid: 330, name: 'codex', cmd: 'codex', cwd: OTHER, rssKb: 102_400, etime: '02:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+
+    // Agent session with 1 child + 1 wrapper
+    const killAgent = runCommand(h.session, parseCommand('kill 300'));
+    expect(killAgent.confirm?.prompt).toBe('End PID 300 + 1 started (170 MB incl. 1 wrapper)?');
+    expect(killAgent.confirm?.details?.join('\n')).toContain(
+      'PID 310  wrapper  npm  45 MB  not signalled (usually exits with it)',
+    );
+    expect(killAgent.confirm?.details?.join('\n')).not.toContain('sk-1234567890123456789012');
+
+    // Single orphaned MCP server with 1 wrapper (hostile .bin target in shortName is sanitized)
+    const killMcp = runCommand(h.session, parseCommand('kill 321'));
+    expect(killMcp.confirm?.prompt).toBe('Terminate PID 321 (60 MB incl. 1 wrapper)?');
+    expect(killMcp.confirm?.details?.join('\n')).toContain(
+      'PID 320  wrapper  mcp-?]0;pwned??  40 MB  not signalled (usually exits with it)',
+    );
+    for (const line of [killMcp.confirm!.prompt, ...(killMcp.confirm!.details ?? [])]) {
+      expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/);
+    }
+
+    // Single agent wrapped by npx (no children): keeps agent-session warning and fits 80 columns
+    const killWrappedAgent = runCommand(h.session, parseCommand('kill 331'));
+    expect(killWrappedAgent.confirm?.prompt).toBe('End PID 331 (140 MB incl. 1 wrapper)? Its agent session ends.');
+    expect(killWrappedAgent.confirm?.details?.join('\n')).toContain(
+      'PID 330  wrapper  npx  40 MB  not signalled (usually exits with it)',
+    );
+
+    // All three confirmation prompts keep [y/N] visible on an 80-column terminal
+    for (const confirm of [killAgent.confirm!, killMcp.confirm!, killWrappedAgent.confirm!]) {
+      const frame = renderFrame({
+        snapshot: h.session.getSnapshot(),
+        cols: 80,
+        rows: 24,
+        version: '9.9.9',
+        dashboardUrl: null,
+        demo: false,
+        input: '',
+        notice: null,
+        confirmPrompt: confirm.prompt,
+        confirmDetails: confirm.details,
+        overlay: null,
+        palette: createPalette(false),
+        now: Date.now(),
+      });
+      expect(frame.lines.at(-2), confirm.prompt).toContain('[y/N]');
+    }
+
+    // Confirming never sends a signal to wrapper PID 310 or 320
+    expect(killAgent.confirm!.run().level).toBe('info');
+    expect(killMcp.confirm!.run().level).toBe('info');
+    expect(h.kills.map((k) => k.pid).sort((a, b) => a - b)).toEqual([300, 311, 321]);
+  });
+
   it('ends only the process the question named: a PID another process took over meanwhile is refused', async () => {
     const t0 = Date.now();
     const single = createHarness({
@@ -748,6 +814,37 @@ describe('full-screen frame', () => {
     expect(screen).toContain('No agent or MCP processes found.');
     expect(screen).toContain('dashboard off');
     expect(screen).toContain('DEMO');
+  });
+
+  it('shows wrapper memory in status report, metric cells, process header and ALL PROCESSES overlay, deduplicated by PID', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 100, name: 'claude', cmd: 'claude', cwd: OTHER, rssKb: 102_400, etime: '02:00:00' },
+        // Shared wrapper for two MCP servers -> counted once (45 MB, not 90 MB)
+        { pid: 200, ppid: 100, name: 'npm', cmd: 'npm exec dataforseo-mcp-server', rssKb: 46_080, etime: '02:00:00' },
+        { pid: 201, ppid: 200, name: 'node', cmd: 'node /x/node_modules/.bin/dataforseo-mcp-server', rssKb: 25_600, etime: '02:00:00' },
+        { pid: 202, ppid: 200, name: 'node', cmd: 'node /x/node_modules/.bin/dataforseo-mcp-worker', rssKb: 10_240, etime: '02:00:00' },
+        // Orphaned MCP server with uvx wrapper -> counted in both overall and stale/frozen wrapper totals
+        { pid: 210, ppid: 1, pgid: 50, name: 'uvx', cmd: 'uvx mcp-server-fetch', rssKb: 40_960, etime: '02:00:00' },
+        { pid: 211, ppid: 210, pgid: 50, name: 'python3', cmd: 'python3 /x/bin/mcp-server-fetch', rssKb: 20_480, etime: '02:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+
+    const report = formatStatusReport(h.session.getSnapshot(), createPalette(false)).join('\n');
+    expect(report).toContain(
+      '  Processes:   4 monitored (155.0 MB + 85.0 MB in 2 wrappers) · 1 stale/frozen (20.0 MB + 40.0 MB in 1 wrapper)',
+    );
+
+    const screen = renderFrame(viewFor(h, { cols: 140 })).lines.join('\n');
+    expect(screen).toMatch(/MCP\s+3 servers\s+55 MB \(\+85 MB in 2 wrappers\)/);
+    expect(screen).toContain('LEFT BEHIND 1 stale/frozen · 20 MB (+40 MB in 1 wrapper)');
+    expect(screen).toContain('PROCESSES  4 monitored · 155 MB (+85 MB in 2 wrappers)');
+
+    const overlay = renderFrame(viewFor(h, { cols: 140, overlay: 'processes' })).lines.join('\n');
+    expect(overlay).toContain(
+      'ALL PROCESSES  4 monitored · 155 MB (+85 MB in 2 wrappers) · 1 stale/frozen (20 MB + 40 MB in 1 wrapper)',
+    );
   });
 });
 

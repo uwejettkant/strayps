@@ -1,7 +1,7 @@
 import os from 'node:os';
 import { STALE_QUIET_SEC } from '../core/processes/classify.js';
 import { formatMemory, sumMemory } from '../core/processes/memory.js';
-import type { MonitoredProcess } from '../core/processes/types.js';
+import type { MonitoredProcess, ProcessWrapper } from '../core/processes/types.js';
 import { NO_REPOSITORY_HINT, NO_REPOSITORY_NOTICE } from '../core/repository.js';
 import type { StatusSnapshot } from '../core/session.js';
 import type { ActivityEvent } from '../core/events.js';
@@ -147,6 +147,20 @@ export function whereLabel(proc: MonitoredProcess, hasRepository: boolean): stri
   return hasRepository ? 'ELSEWHERE' : '—';
 }
 
+/** Deduplicated unlisted launcher wrappers across `processes` (by PID, first occurrence wins). */
+export function uniqueWrappers(processes: readonly MonitoredProcess[]): ProcessWrapper[] {
+  const seen = new Set<number>();
+  const wrappers: ProcessWrapper[] = [];
+  for (const proc of processes) {
+    for (const wrapper of proc.wrappers ?? []) {
+      if (seen.has(wrapper.pid)) continue;
+      seen.add(wrapper.pid);
+      wrappers.push(wrapper);
+    }
+  }
+  return wrappers;
+}
+
 export interface ProcessTotals {
   count: number;
   totalMb: number;
@@ -155,10 +169,18 @@ export interface ProcessTotals {
   /** "477 MB", with a "~" when one of the values is only RSS */
   total: string;
   stale: string;
+  wrapperCount: number;
+  wrapperMb: number;
+  wrapperTotal: string;
+  staleWrapperCount: number;
+  staleWrapperMb: number;
+  staleWrapperTotal: string;
 }
 
 export function processTotals(processes: MonitoredProcess[], digits = 0): ProcessTotals {
   const stale = processes.filter(isStaleOrFrozen);
+  const wrappers = uniqueWrappers(processes);
+  const staleWrappers = uniqueWrappers(stale);
   return {
     count: processes.length,
     totalMb: processes.reduce((sum, p) => sum + p.memoryMb, 0),
@@ -166,6 +188,12 @@ export function processTotals(processes: MonitoredProcess[], digits = 0): Proces
     staleMb: stale.reduce((sum, p) => sum + p.memoryMb, 0),
     total: sumMemory(processes, digits),
     stale: sumMemory(stale, digits),
+    wrapperCount: wrappers.length,
+    wrapperMb: wrappers.reduce((sum, w) => sum + w.memoryMb, 0),
+    wrapperTotal: sumMemory(wrappers, digits),
+    staleWrapperCount: staleWrappers.length,
+    staleWrapperMb: staleWrappers.reduce((sum, w) => sum + w.memoryMb, 0),
+    staleWrapperTotal: sumMemory(staleWrappers, digits),
   };
 }
 
@@ -262,9 +290,17 @@ export function formatStatusReport(
     snapshot.rootDir === null
       ? [`  Repo:        none. ${NO_REPOSITORY_NOTICE}`, `               ${NO_REPOSITORY_HINT}`]
       : [`  Repo:        ${sanitize(tildify(snapshot.rootDir))}`];
+  const wrapperSuffix =
+    totals.wrapperCount > 0
+      ? ` + ${totals.wrapperTotal} in ${totals.wrapperCount} wrapper${totals.wrapperCount === 1 ? '' : 's'}`
+      : '';
+  const staleWrapperSuffix =
+    totals.staleWrapperCount > 0
+      ? ` + ${totals.staleWrapperTotal} in ${totals.staleWrapperCount} wrapper${totals.staleWrapperCount === 1 ? '' : 's'}`
+      : '';
   const lines = [
     ...repo,
-    `  Processes:   ${totals.count} monitored (${totals.total}) · ${totals.staleCount} ${counted} (${totals.stale})`,
+    `  Processes:   ${totals.count} monitored (${totals.total}${wrapperSuffix}) · ${totals.staleCount} ${counted} (${totals.stale}${staleWrapperSuffix})`,
     ...(unknown > 0 ? staleUnknownLines(unknown, snapshot.config.limits.staleSessionHours) : []),
     '',
     ...formatProcessTable(snapshot.processes, palette, width, snapshot.rootDir !== null),

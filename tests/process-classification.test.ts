@@ -1778,24 +1778,29 @@ describe('orphans behind a launcher', () => {
       wrapper(211, 210),
       { pid: 212, ppid: 211, pgid: 50, name: 'sh', cmd: 'sh -c some-mcp-server', etime: '01:00' },
       server(213, 212),
-      // uvx names the server it runs, so the launcher itself is listed too
-      { pid: 220, ppid: 1, pgid: 50, name: 'uv', cmd: 'uv tool run mcp-server-fetch', etime: '01:00' },
-      { pid: 221, ppid: 220, pgid: 50, name: 'python3', cmd: 'python3 /x/bin/mcp-server-fetch', etime: '01:00' },
+      // uvx / uv tool run wraps the Python server: hidden as a wrapper instead of double-listed
+      { pid: 220, ppid: 1, pgid: 50, name: 'uv', cmd: 'uv tool run mcp-server-fetch', rssKb: 40_000, etime: '01:00' },
+      { pid: 221, ppid: 220, pgid: 50, name: 'python3', cmd: 'python3 /x/bin/mcp-server-fetch', rssKb: 25_000, etime: '01:00' },
     ]);
     const t0 = 5_000_000;
     for (const offsetSec of OFFSETS_SEC) {
       const list = await monitor.scan(t0 + offsetSec * 1000);
       expect(list.map((p) => [p.pid, p.status, p.host]).sort(), `+${offsetSec}s`).toEqual(
-        [201, 202, 213, 220, 221].map((pid) => [pid, 'FROZEN', 'detached']),
+        [201, 202, 213, 221].map((pid) => [pid, 'FROZEN', 'detached']),
       );
+      const byPid = new Map(list.map((p) => [p.pid, p]));
       const reasons = new Map(list.map((p) => [p.pid, p.reason]));
       expect(reasons.get(201)).toBe('Orphaned: the launcher that started it (npm, PID 200) lost its parent, running for 1m 0s');
       // the topmost launcher is the one without a parent; only its name is shown, never its arguments
       expect(reasons.get(213)).toBe('Orphaned: the launcher that started it (sh, PID 210) lost its parent, running for 1m 0s');
       expect(reasons.get(221)).toContain('the launcher that started it (uv, PID 220) lost its parent');
       expect(reasons.get(202)).toContain('its parent is gone (PPID 1)');
+      expect(byPid.get(201)?.wrappers?.map((w) => w.pid)).toEqual([200]);
+      expect(byPid.get(213)?.wrappers?.map((w) => w.pid)).toEqual([212, 211]);
+      expect(byPid.get(221)?.wrappers?.map((w) => w.pid)).toEqual([220]);
+      expect(byPid.get(202)?.wrappers).toBeUndefined();
     }
-    expect(monitor.getFrozenProcesses()).toHaveLength(5);
+    expect(monitor.getFrozenProcesses()).toHaveLength(4);
   });
 
   it('keeps an MCP server behind a launcher in STANDBY while its agent or app runs, or without evidence that the launcher is an orphan', async () => {
@@ -2479,5 +2484,177 @@ describe('Claude Code MCP server modes', () => {
     for (const pid of [909, 910, 911]) {
       expect(byPid.get(pid), `pid ${pid} must not be listed`).toBeUndefined();
     }
+  });
+});
+
+describe('unlisted package-launcher wrappers', () => {
+  const terminalTab: RawProcessInfo[] = [
+    { pid: 70, ppid: 1, pgid: 70, name: '/Applications/Warp.app/Contents/MacOS/stable', cmd: '/Applications/Warp.app/Contents/MacOS/stable', etime: '02:00:00' },
+    { pid: 71, ppid: 70, pgid: 71, name: 'login', cmd: 'login -fp dev', etime: '02:00:00' },
+    { pid: 72, ppid: 71, pgid: 72, name: '-zsh', cmd: '-zsh', etime: '02:00:00' },
+  ];
+
+  it('hides package-launcher wrappers above recognized MCP servers and attaches them as wrappers with redacted commands', async () => {
+    const { monitor } = setup([
+      ...terminalTab,
+      agent(100, REPO, { ppid: 72, pgid: 100, cpu: 1, cpuTimeSec: 50, etime: '01:00:00' }),
+      // uvx -> python mcp server
+      { pid: 200, ppid: 100, pgid: 100, name: 'uvx', cmd: 'uvx mcp-server-fetch --token=sk-1234567890123456789012', rssKb: 45_000, etime: '01:00:00' },
+      { pid: 201, ppid: 200, pgid: 100, name: 'python3', cmd: 'python3 /x/bin/mcp-server-fetch', rssKb: 25_000, etime: '01:00:00' },
+      // node .../npm-cli.js exec -> node mcp server (nested under sh -c)
+      { pid: 210, ppid: 100, pgid: 100, name: 'sh', cmd: 'sh -c "npm exec dataforseo-mcp-server"', rssKb: 4_000, etime: '01:00:00' },
+      { pid: 211, ppid: 210, pgid: 100, name: 'node', cmd: 'node /opt/homebrew/lib/node_modules/npm/bin/npm-cli.js exec dataforseo-mcp-server', rssKb: 42_000, etime: '01:00:00' },
+      { pid: 212, ppid: 211, pgid: 100, name: 'node', cmd: 'node /x/node_modules/.bin/dataforseo-mcp-server', rssKb: 30_000, etime: '01:00:00' },
+      // bun x -> node mcp server
+      { pid: 220, ppid: 100, pgid: 100, name: 'bun', cmd: 'bun x @modelcontextprotocol/server-memory', rssKb: 35_000, etime: '01:00:00' },
+      { pid: 221, ppid: 220, pgid: 100, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-memory', rssKb: 20_000, etime: '01:00:00' },
+      // Standalone in terminal tab: Terminal -> login -> -zsh -> npx -> node mcp
+      { pid: 230, ppid: 72, pgid: 230, name: 'npx', cmd: 'npx -y @modelcontextprotocol/server-git', rssKb: 48_000, etime: '01:00:00' },
+      { pid: 231, ppid: 230, pgid: 230, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', rssKb: 28_000, etime: '01:00:00' },
+      // Standalone in terminal tab WITHOUT package launcher: Terminal -> login -> -zsh -> node mcp
+      { pid: 240, ppid: 72, pgid: 240, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-time', rssKb: 22_000, etime: '01:00:00' },
+    ]);
+
+    const t0 = 5_000_000;
+    for (const offsetSec of [0, 46, STALE_QUIET_SEC, STALE_QUIET_SEC + 3600]) {
+      const list = await monitor.scan(t0 + offsetSec * 1000);
+      const byPid = new Map(list.map((p) => [p.pid, p]));
+      // None of the package-launcher wrappers are double-listed
+      for (const wPid of [200, 210, 211, 220, 230]) {
+        expect(byPid.has(wPid), `wrapper ${wPid} at +${offsetSec}s`).toBe(false);
+      }
+      // Every real MCP server stays listed and attaches to the right agent/wrappers
+      expect(byPid.get(201)).toMatchObject({ category: 'mcp', agentPid: 100 });
+      expect(byPid.get(201)?.wrappers).toHaveLength(1);
+      expect(byPid.get(201)?.wrappers?.[0]).toMatchObject({ pid: 200, memorySource: 'rss' });
+      expect(byPid.get(201)?.wrappers?.[0].cmd).not.toContain('sk-1234567890123456789012');
+      expect(byPid.get(201)?.wrappers?.[0].cmd).toContain('[redacted]');
+
+      expect(byPid.get(212)).toMatchObject({ category: 'mcp', agentPid: 100 });
+      expect(byPid.get(212)?.wrappers?.map((w) => w.pid)).toEqual([211, 210]);
+
+      expect(byPid.get(221)).toMatchObject({ category: 'mcp', agentPid: 100 });
+      expect(byPid.get(221)?.wrappers?.map((w) => w.pid)).toEqual([220]);
+
+      // Terminal tab wrappers stop at npx and NEVER include -zsh or login
+      expect(byPid.get(231)?.wrappers?.map((w) => w.pid)).toEqual([230]);
+      // Without a package launcher above it, -zsh and login are never treated as wrappers
+      expect(byPid.get(240)?.wrappers).toBeUndefined();
+    }
+  });
+
+  it('counter-direction: keeps a package launcher listed when its child does not name MCP, and keeps deno/bun run agents recognized', async () => {
+    const { monitor } = setup([
+      { pid: 1, ppid: 0, pgid: 1, name: '/sbin/launchd', cmd: '/sbin/launchd', etime: '20-00:00:00' },
+      ...terminalTab,
+      // Orphaned uvx whose child is a generic python script without "mcp" in its path: must NOT vanish
+      { pid: 300, ppid: 1, pgid: 50, name: 'uvx', cmd: 'uvx my-mcp-pkg', rssKb: 40_000, etime: '01:00:00' },
+      { pid: 301, ppid: 300, pgid: 50, name: 'python3', cmd: 'python3 /opt/venv/server.py', rssKb: 20_000, etime: '01:00:00' },
+      // Nested npx -> npm exec -> generic script: leaf npm exec stays listed, npx becomes its wrapper
+      { pid: 310, ppid: 1, pgid: 50, name: 'npx', cmd: 'npx my-mcp-pkg', rssKb: 35_000, etime: '01:00:00' },
+      { pid: 311, ppid: 310, pgid: 50, name: 'npm', cmd: 'npm exec my-mcp-pkg', rssKb: 42_000, etime: '01:00:00' },
+      { pid: 312, ppid: 311, pgid: 50, name: 'node', cmd: 'node /opt/app/index.js', rssKb: 25_000, etime: '01:00:00' },
+      // In-process runtimes (deno run / bun run) starting MCP servers are still Rule-3 agents
+      { pid: 320, ppid: 72, pgid: 320, name: 'deno', cmd: 'deno run my-agent.ts', cwd: REPO, cpu: 1, etime: '01:00:00' },
+      { pid: 321, ppid: 320, pgid: 320, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', etime: '01:00:00' },
+      { pid: 330, ppid: 72, pgid: 330, name: 'bun', cmd: 'bun run my-agent.ts', cwd: REPO, cpu: 1, etime: '01:00:00' },
+      { pid: 331, ppid: 330, pgid: 330, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-time', etime: '01:00:00' },
+    ]);
+
+    const list = await monitor.scan(5_000_000);
+    const byPid = new Map(list.map((p) => [p.pid, p]));
+    expect(byPid.get(300)).toMatchObject({ category: 'mcp', status: 'FROZEN', host: 'detached' });
+    expect(byPid.has(301)).toBe(false);
+    expect(byPid.has(310)).toBe(false);
+    expect(byPid.get(311)).toMatchObject({ category: 'mcp', status: 'FROZEN', host: 'detached' });
+    expect(byPid.get(311)?.wrappers?.map((w) => w.pid)).toEqual([310]);
+    expect(byPid.get(320)).toMatchObject({ category: 'agent', detectedBy: 'mcp-client' });
+    expect(byPid.get(321)).toMatchObject({ category: 'mcp', agentPid: 320 });
+    expect(byPid.get(330)).toMatchObject({ category: 'agent', detectedBy: 'mcp-client' });
+    expect(byPid.get(331)).toMatchObject({ category: 'mcp', agentPid: 330 });
+  });
+
+  it('measures wrapper physical footprint in the same memoryReader pass and drops stale footprint on PID reuse', async () => {
+    const requestedBatches: number[][] = [];
+    const footprints = new Map<number, number>([
+      [100, 150 * 1024 * 1024],
+      [200, 48 * 1024 * 1024],
+      [201, 24 * 1024 * 1024],
+    ]);
+    const procs: RawProcessInfo[] = [
+      agent(100, REPO, { rssKb: 100_000, etime: '01:00:00' }),
+      { pid: 200, ppid: 100, name: 'npm', cmd: 'npm exec dataforseo-mcp-server', rssKb: 10_000, etime: '01:00:00' },
+      mcp(201, 200, { rssKb: 12_000, etime: '01:00:00' }),
+    ];
+    const monitor = new ProcessMonitor({
+      rootDir: REPO,
+      selfPid: 999_999,
+      processLister: async () => procs.map((p) => ({ ...p })),
+      memoryReader: async (pids) => {
+        requestedBatches.push([...pids].sort((a, b) => a - b));
+        return new Map(pids.filter((pid) => footprints.has(pid)).map((pid) => [pid, footprints.get(pid)!]));
+      },
+    });
+
+    const t0 = 5_000_000;
+    const first = await monitor.scan(t0);
+    expect(requestedBatches).toEqual([[100, 200, 201]]);
+    expect(first.find((p) => p.pid === 201)?.wrappers).toEqual([
+      { pid: 200, cmd: 'npm exec dataforseo-mcp-server', memoryMb: 48, memorySource: 'footprint' },
+    ]);
+
+    // Before the 15 s memory-read interval elapses, wrapper PID 200 is reused by a brand-new wrapper
+    procs[1] = { pid: 200, ppid: 100, name: 'uvx', cmd: 'uvx mcp-server-other', rssKb: 16_384, etime: '00:01' };
+    const second = await monitor.scan(t0 + 2_000);
+    expect(requestedBatches).toHaveLength(1);
+    expect(second.find((p) => p.pid === 201)?.wrappers).toEqual([
+      { pid: 200, cmd: 'uvx mcp-server-other', memoryMb: 16, memorySource: 'rss' },
+    ]);
+
+    // When a launcher starts listed (before its MCP child spawns) and transitions to a wrapper on
+    // the next scan, its cached physical footprint is kept instead of falling back to RSS
+    const transProcs: RawProcessInfo[] = [
+      agent(100, REPO, { rssKb: 100_000, etime: '01:00:00' }),
+      { pid: 250, ppid: 100, name: 'uvx', cmd: 'uvx mcp-server-fetch', rssKb: 10_000, etime: '00:10' },
+    ];
+    const transMonitor = new ProcessMonitor({
+      rootDir: REPO,
+      selfPid: 999_999,
+      processLister: async () => transProcs.map((p) => ({ ...p })),
+      memoryReader: async (pids) =>
+        new Map(pids.filter((pid) => pid === 250 || pid === 100).map((pid) => [pid, pid === 250 ? 44 * 1024 * 1024 : 150 * 1024 * 1024])),
+    });
+    const scan1 = await transMonitor.scan(t0);
+    expect(scan1.find((p) => p.pid === 250)).toMatchObject({ category: 'mcp', memoryMb: 44, memorySource: 'footprint' });
+    transProcs.push({ pid: 251, ppid: 250, name: 'python3', cmd: 'python3 /x/bin/mcp-server-fetch', rssKb: 12_000, etime: '00:01' });
+    const scan2 = await transMonitor.scan(t0 + 2_000);
+    expect(scan2.find((p) => p.pid === 250)).toBeUndefined();
+    expect(scan2.find((p) => p.pid === 251)?.wrappers).toEqual([
+      { pid: 250, cmd: 'uvx mcp-server-fetch', memoryMb: 44, memorySource: 'footprint' },
+    ]);
+    // On the next scan (still inside the 15 s memory cache window), the cached footprint must still be intact
+    const scan3 = await transMonitor.scan(t0 + 4_000);
+    expect(scan3.find((p) => p.pid === 251)?.wrappers).toEqual([
+      { pid: 250, cmd: 'uvx mcp-server-fetch', memoryMb: 44, memorySource: 'footprint' },
+    ]);
+  });
+
+  it('never includes strayps selfAncestors as wrappers', async () => {
+    const { monitor } = setup(
+      [
+        agent(400, REPO, { etime: '01:00:00' }),
+        { pid: 410, ppid: 400, name: 'npm', cmd: 'npm exec strayps', etime: '00:10' },
+        { pid: 420, ppid: 410, name: 'node', cmd: 'node /x/strayps/dist/cli.js', etime: '00:10' },
+        // Another MCP server somehow under the same launcher chain as strayps -> 410 is in selfAncestors
+        mcp(421, 410, { etime: '00:10' }),
+        // Counter-direction: a sibling MCP server under a separate wrapper under the same agent DOES keep its wrapper
+        { pid: 430, ppid: 400, name: 'npm', cmd: 'npm exec dataforseo-mcp-server', etime: '00:10' },
+        mcp(431, 430, { etime: '00:10' }),
+      ],
+      { selfPid: 420 },
+    );
+    const list = await monitor.scan(5_000_000);
+    expect(list.find((p) => p.pid === 421)?.wrappers).toBeUndefined();
+    expect(list.find((p) => p.pid === 431)?.wrappers?.map((w) => w.pid)).toEqual([430]);
   });
 });

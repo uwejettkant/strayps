@@ -8,9 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- **Unlisted wrapper RAM accounting & `kill` transparency:** package-launcher wrappers (`npm exec`, `npx`, `uvx`, `uv tool run`, `uv run`, `bun x`, `pnpx`, `pnpm dlx/exec`, `yarn dlx/exec`, `pipx run`) and intermediate launchers under an agent are now measured in the same `footprint` pass (with RSS `~` fallback), attached as `MonitoredProcess.wrappers` and `KillPlan.wrappers` (deduplicated by PID, never including interactive user shells or wrappers shared with excluded processes), and reported alongside memory totals in `strayps status`, `strayps watch`, the web dashboard, and `kill` confirmations (`not signalled (usually exits with it)`). Unlisted wrappers are never signalled by `kill`.
 - **Dashboard layout for wide and tall windows:** from `lg` up the page fills the viewport height and width instead of capping at `1280px` / `460px`; the activity log takes a fixed sidebar column with wrapped messages, while the process list fills the remaining width with an auto-filling multi-column grid and multi-line wrapped reasons.
 
 ### Fixed
+
+- **`uvx` / package-launcher double-listing:** wrapper hiding previously only matched `npm exec `, causing `uvx`, `uv tool run`, `npx`, `bun x`, and `node .../npm-cli.js exec` wrappers to be listed twice alongside their MCP servers. Package-launcher wrappers are now hidden whenever a recognized MCP server runs below them (while keeping leaf launchers whose child does not name MCP visible, and keeping `deno run` / `bun run` eligible as Rule-3 agents).
 
 - **Claude Code MCP server modes (`--claude-in-chrome-mcp`, `claude mcp serve`):** Claude Code's Chrome bridge started by VS Code and `claude mcp serve` were previously recognized as `agent` sessions, turning `STALE` after 6 h + 10 min idle, showing up as pause targets in the watched repository and announcing "Its agent session ends." on `kill`. Both are now recognized as `mcp` servers via a closed leading-argument check (`STANDBY` while their editor runs, `FROZEN` when orphaned), while prompts or later flags mentioning those tokens remain `agent` sessions.
 - **Dashboard polish:** replaced invalid `py-0.2` pill padding classes with `py-px`, fixed singular/plural wording on the event count badge (`1 event`), and preserved active text selections and tooltips across live stream updates by skipping unchanged list rewrites and deferring DOM replacement while text inside a list is selected.

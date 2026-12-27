@@ -19,6 +19,20 @@ export type MemorySource = 'footprint' | 'rss';
  */
 export type AgentDetection = 'name' | 'setting' | 'mcp-client';
 
+/**
+ * An unlisted launcher process (such as `npm exec`, `npx`, `uvx`, or an intermediate shell)
+ * running above a monitored process. Shown for memory transparency and in kill confirmations;
+ * strayps never sends signals to unlisted wrappers.
+ */
+export interface ProcessWrapper {
+  pid: number;
+  /** Readable command line, secrets redacted; untrusted text. */
+  cmd: string;
+  /** Memory in MB: the physical footprint where it can be read, otherwise RSS (see `memorySource`). */
+  memoryMb: number;
+  memorySource: MemorySource;
+}
+
 export interface RawProcessInfo {
   pid: number;
   ppid?: number;
@@ -89,6 +103,12 @@ export interface MonitoredProcess {
   detectedBy?: AgentDetection;
   /** The nearest monitored agent this process was started by, directly or through launchers. */
   agentPid?: number;
+  /**
+   * Unlisted launcher wrappers directly above this process (e.g. `npm exec`, `npx`, `uvx`, or
+   * intermediate launchers started by its agent). Omitted when there are none. Never signalled by
+   * `kill`; usually exit with the process they wrap.
+   */
+  wrappers?: ProcessWrapper[];
 }
 
 /**

@@ -194,6 +194,28 @@
       return (approximate ? '~' : '') + mb.toFixed(digits) + ' MB';
     }
 
+    // Deduplicated unlisted launcher wrappers across a process slice, by numeric PID
+    function uniqueWrappers(list) {
+      const seen = new Set();
+      const out = [];
+      for (const p of list) {
+        if (!Array.isArray(p.wrappers)) continue;
+        for (const w of p.wrappers) {
+          if (!w || typeof w !== 'object') continue;
+          const pid = Number(w.pid) || 0;
+          if (!pid || seen.has(pid)) continue;
+          seen.add(pid);
+          out.push(w);
+        }
+      }
+      return out;
+    }
+
+    function wrapperSuffix(wrappers) {
+      if (wrappers.length === 0) return '';
+      return ' (+' + memoryOf(wrappers, 0) + ' in ' + wrappers.length + ' wrapper' + (wrappers.length === 1 ? '' : 's') + ')';
+    }
+
     function renderStatus(state) {
       if (!state) return;
       const cfg = state.config;
@@ -209,15 +231,15 @@
       const mcp = procs.filter((p) => p.category === 'mcp');
       const mbOf = (list) => memoryOf(list, 0);
       document.getElementById('metric-agents').textContent = String(agents.length);
-      document.getElementById('metric-agents-mb').textContent = mbOf(agents);
+      document.getElementById('metric-agents-mb').textContent = mbOf(agents) + wrapperSuffix(uniqueWrappers(agents));
       document.getElementById('metric-mcp').textContent = String(mcp.length);
-      document.getElementById('metric-mcp-mb').textContent = mbOf(mcp);
+      document.getElementById('metric-mcp-mb').textContent = mbOf(mcp) + wrapperSuffix(uniqueWrappers(mcp));
       document.getElementById('metric-procs').textContent = String(stale.length);
       const frozenEl = document.getElementById('metric-frozen');
       frozenEl.textContent =
         stale.length > 0
-          ? 'stale/frozen · ' + mbOf(stale)
-          : 'none seen · ' + mbOf(procs) + ' monitored';
+          ? 'stale/frozen · ' + mbOf(stale) + wrapperSuffix(uniqueWrappers(stale))
+          : 'none seen · ' + mbOf(procs) + ' monitored' + wrapperSuffix(uniqueWrappers(procs));
       frozenEl.className = stale.length > 0 ? 'text-xs text-amber-400 font-semibold' : 'text-xs text-[#8FA197]';
       document.getElementById('metric-silence-limit').textContent =
         'frozen: orphaned for ' + cfg.limits.mcpSilenceTimeoutSec + 's and idle · stale: ' +
@@ -356,6 +378,17 @@
             ? `<div class="text-[11px] ${flagged ? 'text-amber-300' : 'text-[#8FA197]'} line-clamp-3 break-words" title="${esc(proc.reason)}">${esc(proc.reason)}</div>`
             : '';
 
+          const wrapperLines = Array.isArray(proc.wrappers)
+            ? proc.wrappers
+                .filter((w) => w && typeof w === 'object')
+                .map((w) => {
+                  const wPid = Number(w.pid) || 0;
+                  const wMem = memoryOf([w], 1);
+                  return `<div class="text-[11px] text-[#8FA197] truncate" title="${esc(w.cmd)}">+ wrapper PID ${wPid} (${esc(wMem)}, not signalled): ${esc(w.cmd)}</div>`;
+                })
+                .join('')
+            : '';
+
           const mbDisplay = memoryOf([proc], 1);
           const uptimeDisplay = proc.uptime || (Number(proc.silenceSec) || 0) + 's';
           const pid = Number(proc.pid) || 0;
@@ -376,6 +409,7 @@
                 <div class="text-[11px] text-[#8FA197]">
                   Memory: <span class="text-[#F2F7F4] font-semibold">${esc(mbDisplay)}</span> · Age: <span class="text-[#C9D6CE]">${esc(uptimeDisplay)}</span> · CPU: ${(Number(proc.cpu) || 0).toFixed(1)}%
                 </div>
+                ${wrapperLines}
                 ${reasonLine}
               </div>
             </div>

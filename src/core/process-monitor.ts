@@ -7,12 +7,13 @@ import { formatReadableCmd } from './processes/command-line.js';
 import { type CwdLookup, homeDirectory, resolveProcessCwds } from './processes/cwd.js';
 import { readFootprints } from './processes/memory.js';
 import { type ListTimes, PauseController } from './processes/pause-controller.js';
-import { programNames } from './processes/program-names.js';
+import { isPackageLauncherProcess, programNames } from './processes/program-names.js';
 import {
   detectHost,
   findMcpClient,
   hostOnTheWay,
   IGNORED_SYSTEM_PATTERNS,
+  isAppOrTerminal,
   isSystemdUser,
   LAUNCHER_NAMES,
   lostItsParent,
@@ -38,6 +39,7 @@ import type {
   PauseTarget,
   ProcessCategory,
   ProcessHealthStatus,
+  ProcessWrapper,
   RawProcessInfo,
 } from './processes/types.js';
 
@@ -162,6 +164,8 @@ interface ScanContext extends ListTimes {
   heldAfterList: (pid: number) => boolean;
   /** Processes already observed in this scan: agents are observed first so their MCP servers and children see their current status. */
   observedByPid: Map<number, MonitoredProcess>;
+  /** Unlisted launcher wrappers per listed process PID, resolved before memory reads. */
+  wrappersByPid: Map<number, ProcessWrapper[]>;
 }
 
 export class ProcessMonitor extends EventEmitter {
@@ -440,13 +444,17 @@ export class ProcessMonitor extends EventEmitter {
     this.addMcpClients(tree, candidates);
     this.addWhatAgentsStarted(tree, candidates, selfAncestors, { listedAt, listStartedAt }, heldAfterList);
     const pids = candidates.list.map((c) => c.raw.pid);
+    const { rawByPid: wrapperRawByPid, wrapperPids } = this.collectWrappers(tree, candidates, selfAncestors);
+    const memoryPids = new Set<number>([...pids, ...wrapperPids]);
 
     const found = await this.cwdResolver(pids);
     const lookup: CwdLookup = found instanceof Map ? { cwds: found, failed: false } : found;
     const { cwdMap, unreadableCwds } = this.placeCwds(candidates.list, lookup);
     this.cwdsNotRead = lookup.failed;
     if (lookup.failed) this.emit('cwd-error', lookup.error);
-    await this.activity.refreshFootprints(pids, candidates.byPid, now);
+    await this.activity.refreshFootprints([...memoryPids], memoryPids, now);
+
+    const wrappersByPid = this.formatWrappers(wrapperRawByPid, now);
 
     const scan: ScanContext = {
       now,
@@ -462,6 +470,7 @@ export class ProcessMonitor extends EventEmitter {
       repoPids: new Set(),
       heldAfterList,
       observedByPid: new Map(),
+      wrappersByPid,
     };
     // PIDs whose own working directory lies in the watched repository
     for (const { raw } of candidates.list) {
@@ -491,7 +500,7 @@ export class ProcessMonitor extends EventEmitter {
       this.reportStatusChange(monitored);
     }
 
-    this.forgetWhatIsGone(seenPids, tree, heldAfterList);
+    this.forgetWhatIsGone(seenPids, wrapperPids, tree, heldAfterList);
     this.pauseController.refreshUnlistedTargets(tree, selfAncestors, listedAt);
     // With the list it belongs to: set while a scan waits, it paired a new tree with the old list
     this.lastScan = { at: listedAt, tree };
@@ -504,21 +513,39 @@ export class ProcessMonitor extends EventEmitter {
 
   /** Coding agents and MCP servers, recognized by their own command line. */
   private listedByOwnCommandLine(tree: ProcessTree, selfAncestors: Set<number>): Candidates {
-    const list: Candidate[] = [];
+    const rawCandidates: Candidate[] = [];
+    const mcpCandidates = new Map<number, Candidate>();
     for (const raw of tree.raws) {
       if (raw.pid === this.selfPid) continue;
       if (this.terminator.isTerminating(raw.pid)) continue;
-      const cmdLower = `${raw.name} ${raw.cmd ?? ''}`.toLowerCase();
-      // Skip `npm exec` wrapper parents when their actual node child process is running
-      if (cmdLower.includes('npm exec ') && tree.hasChildren(raw.pid)) {
-        continue;
-      }
       const recognized = recognizeProcess(raw, this.agentNames);
       if (!recognized) continue;
       // Wrappers that started strayps itself are not agent work; killing them would kill us.
       if (selfAncestors.has(raw.pid) && recognized.category !== 'agent') continue;
-      list.push({ raw, ...recognized });
+      const candidate: Candidate = { raw, ...recognized };
+      rawCandidates.push(candidate);
+      if (candidate.category === 'mcp') mcpCandidates.set(raw.pid, candidate);
     }
+
+    // Hide package-launcher wrappers (`npm exec`, `npx`, `uvx`, `uv tool run`, `bun x`, ...) when
+    // a more specific MCP candidate runs below them so they are not double-listed; their RAM is
+    // accounted in `wrappers` instead. A leaf launcher whose child does not name MCP stays listed
+    // so orphaned servers cannot vanish. Checking against `keptMcp` also stays safe on a PID cycle.
+    const keptMcp = new Set<number>();
+    for (const [pid, candidate] of mcpCandidates) {
+      if (
+        !isPackageLauncherProcess(candidate.raw) ||
+        !tree.below([pid]).some((desc) => mcpCandidates.has(desc.pid))
+      ) {
+        keptMcp.add(pid);
+      }
+    }
+    const list = rawCandidates.filter(
+      (c) =>
+        c.category !== 'mcp' ||
+        keptMcp.has(c.raw.pid) ||
+        !tree.below([c.raw.pid]).some((desc) => keptMcp.has(desc.pid)),
+    );
     return { list, byPid: new Map(list.map((c) => [c.raw.pid, c])) };
   }
 
@@ -585,14 +612,108 @@ export class ProcessMonitor extends EventEmitter {
       if (raw.etime === undefined || parseElapsedTime(raw.etime).elapsedSec < CHILD_MIN_AGE_SEC) continue;
       const text = `${raw.name} ${raw.cmd ?? ''}`.toLowerCase();
       if (IGNORED_SYSTEM_PATTERNS.some((pattern) => text.includes(pattern))) continue;
-      // A shell or npm with a process under it only wraps that process
-      if (tree.hasChildren(raw.pid) && programNames(raw).some((name) => LAUNCHER_NAMES.has(name))) {
+      // A shell, npm or package launcher with a process under it only wraps that process
+      if (
+        tree.hasChildren(raw.pid) &&
+        (programNames(raw).some((name) => LAUNCHER_NAMES.has(name)) || isPackageLauncherProcess(raw))
+      ) {
         continue;
       }
       const child: Candidate = { raw, category: 'child' };
       candidates.list.push(child);
       candidates.byPid.set(raw.pid, child);
     }
+  }
+
+  /**
+   * Resolves the unlisted launcher wrappers sitting directly above each listed process so their
+   * physical footprint can be measured in the same pass. Inside a monitored agent's subtree, all
+   * contiguous unlisted launchers up to the parent listed process count; outside one (terminal,
+   * editor, detached), only launchers up to the highest package launcher count — never the user's
+   * interactive shell (`zsh`, `bash`, `login`).
+   */
+  private collectWrappers(
+    tree: ProcessTree,
+    candidates: Candidates,
+    selfAncestors: Set<number>,
+  ): { rawByPid: Map<number, RawProcessInfo[]>; wrapperPids: Set<number> } {
+    const rawByPid = new Map<number, RawProcessInfo[]>();
+    const wrapperPids = new Set<number>();
+
+    const isEligibleWrapper = (raw: RawProcessInfo): boolean => {
+      if (raw.pid === this.selfPid || selfAncestors.has(raw.pid)) return false;
+      if (candidates.byPid.has(raw.pid) || this.terminator.isTerminating(raw.pid)) return false;
+      if (isAppOrTerminal(raw)) return false;
+      const text = `${raw.name} ${raw.cmd ?? ''}`.toLowerCase();
+      if (IGNORED_SYSTEM_PATTERNS.some((pattern) => text.includes(pattern))) return false;
+      return (
+        programNames(raw).some((name) => LAUNCHER_NAMES.has(name)) ||
+        isPackageLauncherProcess(raw)
+      );
+    };
+
+    const hasAgentAtOrAbove = (pid: number): boolean => {
+      for (const cur of tree.selfAndAncestors(pid)) {
+        if (cur === this.selfPid) return false;
+        const raw = tree.get(cur);
+        if (raw && isAppOrTerminal(raw)) return false;
+        if (candidates.byPid.get(cur)?.category === 'agent') return true;
+      }
+      return false;
+    };
+
+    for (const candidate of candidates.list) {
+      const chain: RawProcessInfo[] = [];
+      let stoppedAt: number | undefined;
+      for (const cur of tree.ancestors(candidate.raw.pid)) {
+        const above = tree.get(cur);
+        if (!above || !isEligibleWrapper(above)) {
+          stoppedAt = cur;
+          break;
+        }
+        chain.push(above);
+      }
+      if (chain.length === 0) continue;
+
+      let chosen: RawProcessInfo[];
+      if (stoppedAt !== undefined && candidates.byPid.has(stoppedAt) && hasAgentAtOrAbove(stoppedAt)) {
+        chosen = chain;
+      } else {
+        let highestPkgIdx = -1;
+        for (let i = 0; i < chain.length; i++) {
+          if (isPackageLauncherProcess(chain[i])) highestPkgIdx = i;
+        }
+        if (highestPkgIdx === -1) continue;
+        chosen = chain.slice(0, highestPkgIdx + 1);
+      }
+      rawByPid.set(candidate.raw.pid, chosen);
+      for (const wrapper of chosen) wrapperPids.add(wrapper.pid);
+    }
+    return { rawByPid, wrapperPids };
+  }
+
+  private formatWrappers(rawByPid: Map<number, RawProcessInfo[]>, now: number): Map<number, ProcessWrapper[]> {
+    const formattedByWrapperPid = new Map<number, ProcessWrapper>();
+    const result = new Map<number, ProcessWrapper[]>();
+    for (const [procPid, raws] of rawByPid) {
+      const list: ProcessWrapper[] = [];
+      for (const raw of raws) {
+        let formatted = formattedByWrapperPid.get(raw.pid);
+        if (!formatted) {
+          const { memoryMb, memorySource } = this.activity.measureWrapperMemory(raw, now);
+          formatted = {
+            pid: raw.pid,
+            cmd: formatReadableCmd(raw.name, raw.cmd ?? raw.name, { isAgent: false }),
+            memoryMb,
+            memorySource,
+          };
+          formattedByWrapperPid.set(raw.pid, formatted);
+        }
+        list.push(formatted);
+      }
+      if (list.length > 0) result.set(procPid, list);
+    }
+    return result;
   }
 
   /**
@@ -789,6 +910,7 @@ export class ProcessMonitor extends EventEmitter {
       host,
       ...(category === 'agent' ? { detectedBy: detectedBy ?? 'name' } : {}),
       agentPid,
+      ...(scan.wrappersByPid.has(raw.pid) ? { wrappers: scan.wrappersByPid.get(raw.pid) } : {}),
     };
   }
 
@@ -845,7 +967,12 @@ export class ProcessMonitor extends EventEmitter {
    * stayed stopped for good (audit 2.A, 30.11.2026). A process still alive is listed as held again
    * by the next table that has it (`addWhatAgentsStarted`).
    */
-  private forgetWhatIsGone(seenPids: Set<number>, tree: ProcessTree, heldAfterList: (pid: number) => boolean): void {
+  private forgetWhatIsGone(
+    seenPids: Set<number>,
+    activeWrapperPids: ReadonlySet<number>,
+    tree: ProcessTree,
+    heldAfterList: (pid: number) => boolean,
+  ): void {
     const gone = (pid: number): boolean => !heldAfterList(pid) && !this.processAlive(pid);
     for (const pid of Array.from(this.tracked.keys())) {
       if (!seenPids.has(pid)) {
@@ -853,7 +980,7 @@ export class ProcessMonitor extends EventEmitter {
         if (gone(pid)) this.pauseController.forgetHold(pid);
         this.alertedPids.delete(pid);
         this.orphans.delete(pid);
-        this.activity.forget(pid);
+        this.activity.forget(pid, { keepFootprint: activeWrapperPids.has(pid) });
       }
     }
     this.pauseController.forgetGoneHolds(tree, gone);
@@ -894,6 +1021,18 @@ export class ProcessMonitor extends EventEmitter {
    */
   public parentOf(pid: number): number | undefined {
     return this.lastScan.tree.parentOf(pid);
+  }
+
+  /**
+   * True when `pid` has a currently monitored descendant outside `allowedPids`, according to the
+   * last finished scan's process tree. Keeps wrappers shared with excluded processes out of a kill
+   * plan's wrapper list.
+   */
+  public hasOtherTrackedDescendant(pid: number, allowedPids: ReadonlySet<number>): boolean {
+    for (const desc of this.lastScan.tree.below([pid])) {
+      if (this.tracked.has(desc.pid) && !allowedPids.has(desc.pid)) return true;
+    }
+    return false;
   }
 
   /**

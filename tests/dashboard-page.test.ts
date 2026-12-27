@@ -564,4 +564,119 @@ describe('dashboard page', () => {
     expect(procList.innerHTML).not.toContain('<img');
     expect(procList.innerHTML).toContain('&lt;img src=x');
   });
+
+  it('shows deduplicated wrapper memory in metrics and escaped wrapper lines on process cards', () => {
+    const { api, getElementById } = loadDashboard();
+    const sharedWrapper = { pid: 200, cmd: 'npm exec dataforseo-mcp-server', memoryMb: 45, memorySource: 'footprint' };
+    api.renderStatus(
+      stateWith({
+        processes: [
+          {
+            pid: 100,
+            status: 'ACTIVE',
+            category: 'agent',
+            cmd: 'claude',
+            memoryMb: 100,
+            memorySource: 'footprint',
+            cpu: 1,
+            inWatchedRepo: true,
+          },
+          {
+            pid: 201,
+            status: 'STANDBY',
+            category: 'mcp',
+            cmd: 'node .bin/dataforseo-mcp-server',
+            memoryMb: 25,
+            memorySource: 'footprint',
+            cpu: 0,
+            inWatchedRepo: true,
+            wrappers: [sharedWrapper],
+          },
+          {
+            pid: 202,
+            status: 'STANDBY',
+            category: 'mcp',
+            cmd: 'node .bin/dataforseo-mcp-worker',
+            memoryMb: 10,
+            memorySource: 'footprint',
+            cpu: 0,
+            inWatchedRepo: true,
+            wrappers: [sharedWrapper],
+          },
+          {
+            pid: 211,
+            status: 'FROZEN',
+            category: 'mcp',
+            cmd: 'python3 /x/bin/mcp-server-fetch',
+            memoryMb: 20,
+            memorySource: 'rss',
+            cpu: 0,
+            inWatchedRepo: false,
+            host: 'detached',
+            wrappers: [{ pid: 210, cmd: 'uvx mcp-server-fetch', memoryMb: 40, memorySource: 'rss' }],
+          },
+        ],
+      }),
+    );
+
+    expect(getElementById('metric-agents-mb').textContent).toBe('100 MB');
+    // 200 (45 MB, deduplicated once) + 210 (40 MB, rss -> ~) = ~85 MB in 2 wrappers
+    expect(getElementById('metric-mcp-mb').textContent).toBe('~55 MB (+~85 MB in 2 wrappers)');
+    expect(getElementById('metric-frozen').textContent).toBe('stale/frozen · ~20 MB (+~40 MB in 1 wrapper)');
+    const markup = getElementById('process-list').innerHTML;
+    expect(markup).toContain('+ wrapper PID 200 (45.0 MB, not signalled): npm exec dataforseo-mcp-server');
+    expect(markup).toContain('+ wrapper PID 210 (~40.0 MB, not signalled): uvx mcp-server-fetch');
+
+    // Hostile wrapper cmd, bidi controls and non-numeric PID/memory are safely escaped/coerced
+    api.renderStatus(
+      stateWith({
+        processes: [
+          {
+            pid: 301,
+            status: 'STANDBY',
+            category: 'mcp',
+            cmd: 'node mcp-server',
+            memoryMb: 15,
+            memorySource: 'footprint',
+            cpu: 0,
+            inWatchedRepo: true,
+            wrappers: [
+              {
+                pid: `1); alert(1); (`,
+                cmd: `uvx ${HOSTILE} ‮evil`,
+                memoryMb: `<b>99</b>`,
+                memorySource: 'footprint',
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const hostileMarkup = getElementById('process-list').innerHTML;
+    expect(hostileMarkup).not.toContain('<img');
+    expect(hostileMarkup).not.toContain('<b>');
+    expect(hostileMarkup).not.toContain('alert(1); (');
+    expect(hostileMarkup).not.toMatch(/[؜‎‏‪-‮⁦-⁩]/);
+    expect(hostileMarkup).toContain('+ wrapper PID 0 (0.0 MB, not signalled): uvx &lt;img src=x');
+    expect(hostileMarkup).toContain('?evil');
+    // When no stale processes exist, monitored wrapper total still appears if wrappers exist
+    api.renderStatus(
+      stateWith({
+        processes: [
+          {
+            pid: 201,
+            status: 'STANDBY',
+            category: 'mcp',
+            cmd: 'node .bin/dataforseo-mcp-server',
+            memoryMb: 25,
+            memorySource: 'footprint',
+            cpu: 0,
+            inWatchedRepo: true,
+            wrappers: [sharedWrapper],
+          },
+        ],
+      }),
+    );
+    expect(getElementById('metric-frozen').textContent).toBe('none seen · 25 MB monitored (+45 MB in 1 wrapper)');
+  });
 });

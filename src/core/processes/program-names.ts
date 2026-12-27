@@ -29,6 +29,19 @@ const SUBCOMMAND_PACKAGE_LAUNCHERS: Readonly<Record<string, ReadonlySet<string>>
   deno: new Set(['run']),
   bun: new Set(['run', 'x']),
 };
+/**
+ * Package launchers that spawn a separate child process (excludes in-process script runtimes
+ * `deno run` and `bun run`, which can run an agent directly as a Rule-3 MCP client).
+ */
+const WRAPPER_SUBCOMMAND_LAUNCHERS: Readonly<Record<string, ReadonlySet<string>>> = {
+  npm: new Set(['exec']),
+  'npm-cli': new Set(['exec']),
+  pnpm: new Set(['dlx', 'exec']),
+  yarn: new Set(['dlx', 'exec']),
+  pipx: new Set(['run']),
+  uv: new Set(['run']),
+  bun: new Set(['x']),
+};
 /** Launcher flags whose value names the launched package itself (`-p` is `--python` on uv/uvx). */
 const LAUNCHER_PACKAGE_FLAGS = new Set(['-p', '--package', '--from']);
 /** Launcher flags taking a non-package value (directories, extra deps, registries). */
@@ -323,11 +336,15 @@ export function interpreterScript(
  * `deno run`, `bun run`, `bun x`, ...) starts, ignoring trailing arguments (such as URLs passed
  * to `npx mcp-remote https://...`). Shells (`sh`, `bash`, `zsh`) are never package launchers.
  */
-function launcherTargets(args: CommandArgs, startIndex: number): string[] {
+function launcherTargets(
+  args: CommandArgs,
+  startIndex: number,
+  subcommandLaunchers: Readonly<Record<string, ReadonlySet<string>>> = SUBCOMMAND_PACKAGE_LAUNCHERS,
+): string[] {
   const launcher = stripScriptExtension(baseName(args.at(startIndex) ?? ''));
   let i = startIndex + 1;
   if (!DIRECT_PACKAGE_LAUNCHERS.has(launcher)) {
-    const allowed = SUBCOMMAND_PACKAGE_LAUNCHERS[launcher];
+    const allowed = subcommandLaunchers[launcher];
     if (!allowed) return [];
     while (true) {
       const flag = args.at(i);
@@ -396,6 +413,36 @@ function launcherTargets(args: CommandArgs, startIndex: number): string[] {
 function isPackageLauncher(name: string): boolean {
   const stripped = stripScriptExtension(name);
   return DIRECT_PACKAGE_LAUNCHERS.has(stripped) || Object.hasOwn(SUBCOMMAND_PACKAGE_LAUNCHERS, stripped);
+}
+
+function isWrapperPackageLauncher(name: string): boolean {
+  const stripped = stripScriptExtension(name);
+  return DIRECT_PACKAGE_LAUNCHERS.has(stripped) || Object.hasOwn(WRAPPER_SUBCOMMAND_LAUNCHERS, stripped);
+}
+
+/**
+ * True when the process runs a package-launcher wrapper (`npx`, `npm exec`, `pnpx`, `pnpm dlx/exec`,
+ * `yarn dlx/exec`, `bunx`, `bun x`, `uvx`, `uv run`, `uv tool run`, `pipx run`, including
+ * `node .../npm-cli.js exec` or `node .../npx ...`) with a launched target. Never matches shells
+ * (`sh`, `bash`, `zsh`) or in-process script runtimes (`deno run`, `bun run`).
+ */
+export function isPackageLauncherProcess(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): boolean {
+  const { args } = parseProcessCommand(raw);
+  const firstBase = baseName(args.at(0) ?? '');
+  if (isWrapperPackageLauncher(firstBase) && launcherTargets(args, 0, WRAPPER_SUBCOMMAND_LAUNCHERS).length > 0) {
+    return true;
+  }
+  if (INTERPRETER.test(firstBase)) {
+    const script = interpreterScript(args);
+    if (
+      script &&
+      isWrapperPackageLauncher(baseName(script.path)) &&
+      launcherTargets(args, script.index, WRAPPER_SUBCOMMAND_LAUNCHERS).length > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

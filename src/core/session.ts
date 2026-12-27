@@ -10,7 +10,7 @@ import type { ActivityEvent, ActivityEventType } from './events.js';
 import { ProcessMonitor } from './process-monitor.js';
 import { homeDirectory } from './processes/cwd.js';
 import { formatMemory } from './processes/memory.js';
-import type { MonitoredProcess, PauseTarget, ProcessKilledEvent } from './processes/types.js';
+import type { MonitoredProcess, PauseTarget, ProcessKilledEvent, ProcessWrapper } from './processes/types.js';
 
 export interface MonitorSessionDeps {
   /**
@@ -92,6 +92,12 @@ export interface KillPlan {
   target: MonitoredProcess;
   /** Agents first, then the rest; each in the order of the process list. */
   alsoEnds: MonitoredProcess[];
+  /**
+   * Unlisted launcher wrappers (`npm exec`, `uvx`, intermediate shells, ...) sitting above the
+   * processes in this plan and not shared with any monitored process outside it. Shown with their
+   * memory for transparency; never signalled by `killProcess`.
+   */
+  wrappers: ProcessWrapper[];
   /**
    * strayps runs under this process (an agent that ran it, directly or further up): `killProcess`
    * refuses it, and the front ends say so instead of asking.
@@ -357,7 +363,23 @@ export class MonitorSession extends EventEmitter {
     if (!target) return null;
     const startedStrayps = this.processMonitor.startedStrayps(pid);
     const listOutdated = this.processMonitor.lastScanFailed();
-    if (target.category !== 'agent') return { target, alsoEnds: [], startedStrayps, listOutdated };
+    const collectWrappers = (planMembers: MonitoredProcess[]): ProcessWrapper[] => {
+      const planPids = new Set(planMembers.map((p) => p.pid));
+      const seen = new Set<number>();
+      const wrappers: ProcessWrapper[] = [];
+      for (const proc of planMembers) {
+        for (const wrapper of proc.wrappers ?? []) {
+          if (seen.has(wrapper.pid) || planPids.has(wrapper.pid)) continue;
+          if (this.processMonitor.hasOtherTrackedDescendant(wrapper.pid, planPids)) continue;
+          seen.add(wrapper.pid);
+          wrappers.push(wrapper);
+        }
+      }
+      return wrappers;
+    };
+    if (target.category !== 'agent') {
+      return { target, alsoEnds: [], wrappers: collectWrappers([target]), startedStrayps, listOutdated };
+    }
     const byPid = new Map(processes.map((p) => [p.pid, p]));
     const home = homeDirectory();
     const sharedDirectory = (agent: MonitoredProcess): boolean =>
@@ -398,9 +420,11 @@ export class MonitorSession extends EventEmitter {
       return false;
     };
     const members = processes.filter((p) => p.pid !== pid && belongs(p));
+    const alsoEnds = [...members.filter((p) => p.category === 'agent'), ...members.filter((p) => p.category !== 'agent')];
     return {
       target,
-      alsoEnds: [...members.filter((p) => p.category === 'agent'), ...members.filter((p) => p.category !== 'agent')],
+      alsoEnds,
+      wrappers: collectWrappers([target, ...alsoEnds]),
       startedStrayps,
       listOutdated,
     };

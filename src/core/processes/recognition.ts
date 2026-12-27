@@ -7,6 +7,7 @@ import {
   INTERPRETER,
   interpreterScript,
   isClaudeCodeInstall,
+  isPackageLauncherProcess,
   mcpIdentityParts,
   parseProcessCommand,
   programIdentity,
@@ -28,7 +29,7 @@ export const LAUNCHER_NAMES = new Set([
   // login: Terminal.app and Ghostty start the shell through it, and an MCP server run by hand in
   // such a tab made login an agent (review, 20.11.2026)
   'sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'env', 'nohup', 'timeout', 'login',
-  'npm', 'npx', 'pnpm', 'pnpx', 'yarn', 'bunx', 'corepack', 'uv', 'uvx', 'pipx',
+  'npm', 'npm-cli', 'npx', 'npx-cli', 'pnpm', 'pnpx', 'yarn', 'bunx', 'corepack', 'uv', 'uvx', 'pipx',
 ]);
 
 /**
@@ -254,7 +255,9 @@ export function findMcpClient(
     if (IGNORED_SYSTEM_PATTERNS.some((pattern) => text.toLowerCase().includes(pattern))) {
       return undefined;
     }
-    const launcher = programNames(ancestor).some((name) => LAUNCHER_NAMES.has(name));
+    const launcher =
+      programNames(ancestor).some((name) => LAUNCHER_NAMES.has(name)) ||
+      isPackageLauncherProcess(ancestor);
     if (!launcher && categoryOf(cur) !== 'mcp') return cur;
   }
   return undefined;
@@ -311,7 +314,9 @@ export function orphanedVia(
     const above = tree.get(cur);
     // Also one the `agents` setting names like a launcher (yarn): an agent is never passed
     if (!above || categoryOf(cur) === 'agent') return undefined;
-    const launcher = programNames(above).find((name) => LAUNCHER_NAMES.has(name));
+    const launcher =
+      programNames(above).find((name) => LAUNCHER_NAMES.has(name)) ??
+      (isPackageLauncherProcess(above) ? baseName(parseProcessCommand(above).args.at(0) ?? above.name) : undefined);
     if (launcher === undefined) return undefined;
     const parent = above.ppid ? tree.get(above.ppid) : undefined;
     if (lostItsParent(above, Boolean(parent && isSystemdUser(parent)))) return { pid: cur, launcher };

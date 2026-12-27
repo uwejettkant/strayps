@@ -53,6 +53,7 @@ export type {
   ProcessCategory,
   ProcessHealthStatus,
   ProcessKilledEvent,
+  ProcessWrapper,
   RawProcessInfo,
 } from './core/processes/types.js';
 export {
