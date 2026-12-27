@@ -328,9 +328,16 @@ describe('program names from a command line', () => {
     const firstParsed = parseProcessCommand(row);
     expect(parseProcessCommand(row)).toBe(firstParsed);
     row.cmd = 'node /x/node_modules/.bin/mcp-server-git';
-    expect(parseProcessCommand(row)).not.toBe(firstParsed);
+    const secondParsed = parseProcessCommand(row);
+    expect(secondParsed).not.toBe(firstParsed);
     expect(programNames(row)).toEqual(['node', 'mcp-server-git']);
     expect(mcpIdentityParts(row)).toEqual(['node', 'node', '/x/node_modules/.bin/mcp-server-git']);
+    // Mutating `name` alone with `cmd` unchanged must also invalidate the cache
+    row.name = 'Code Helper (Plugin)';
+    const thirdParsed = parseProcessCommand(row);
+    expect(thirdParsed).not.toBe(secondParsed);
+    expect(thirdParsed.file).toBe('Code Helper (Plugin)');
+    expect(programNames(row)).toContain('code helper (plugin)');
   });
 });
 

@@ -516,5 +516,52 @@ describe('dashboard page', () => {
     expect(procList.innerHtmlWrites).toBe(2);
     expect(procList.innerHTML).toContain('STALE');
     expect(procList.innerHTML).toContain('60.0 MB');
+
+    // If state changes and then reverts to the already-rendered markup while selected, clearing the
+    // selection must not flush the stale intermediate snapshot
+    const currentState = stateWith({
+      events: [
+        { id: '2', type: 'process-alert', severity: 'warn', timestamp: 1000, message: 'second' },
+        { id: '1', type: 'process-alert', severity: 'warn', timestamp: 0, message: 'first' },
+      ],
+      processes: [{ pid: 10, status: 'STALE', category: 'agent', cmd: 'claude', memoryMb: 60, cpu: 0, inWatchedRepo: false }],
+    });
+    setSelection({
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({ startContainer: { parentId: 'process-list' }, endContainer: { parentId: 'process-list' } }),
+    });
+    api.renderStatus(
+      stateWith({
+        processes: [{ pid: 10, status: 'FROZEN', category: 'agent', cmd: 'transient', memoryMb: 99, cpu: 0, inWatchedRepo: false }],
+      }),
+    );
+    api.renderStatus(currentState);
+    setSelection({
+      isCollapsed: true,
+      rangeCount: 1,
+      getRangeAt: () => ({ startContainer: { parentId: 'process-list' }, endContainer: { parentId: 'process-list' } }),
+    });
+    expect(procList.innerHtmlWrites).toBe(2);
+    expect(procList.innerHTML).not.toContain('transient');
+
+    // Hostile markup queued while selected remains escaped when flushed on selectionchange
+    setSelection({
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({ startContainer: { parentId: 'process-list' }, endContainer: { parentId: 'process-list' } }),
+    });
+    api.renderStatus(
+      stateWith({
+        processes: [{ pid: 10, status: 'ACTIVE', category: 'agent', cmd: `node ${HOSTILE}`, memoryMb: 60, cpu: 0, inWatchedRepo: true }],
+      }),
+    );
+    setSelection({
+      isCollapsed: true,
+      rangeCount: 1,
+      getRangeAt: () => ({ startContainer: { parentId: 'process-list' }, endContainer: { parentId: 'process-list' } }),
+    });
+    expect(procList.innerHTML).not.toContain('<img');
+    expect(procList.innerHTML).toContain('&lt;img src=x');
   });
 });

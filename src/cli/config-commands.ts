@@ -23,10 +23,21 @@ export interface ConfigCommandDeps {
   fail: (message: string) => never;
 }
 
+function stringifyUntrusted(value: unknown): string {
+  if (value === null || typeof value !== 'object') return String(value);
+  try {
+    return JSON.stringify(value) ?? '';
+  } catch {
+    return '[object]';
+  }
+}
+
 /** A value for the terminal; it may come from `.strayps.json`, so it is untrusted text. */
 function displayValue(value: unknown): string {
-  if (Array.isArray(value)) return sanitize(value.length > 0 ? value.join(', ') : 'none');
-  return sanitize(String(value));
+  if (Array.isArray(value)) {
+    return sanitize(value.length > 0 ? value.map(stringifyUntrusted).join(', ') : 'none');
+  }
+  return sanitize(stringifyUntrusted(value));
 }
 
 function effectiveValue(manager: ConfigManager, key: ConfigKey): string {

@@ -486,6 +486,18 @@ describe('strayps config', () => {
     const fromEmpty = await run('set', 'agents', 'vibe');
     expect(fromEmpty).toContain('agents = vibe (was none)');
     expect(fromEmpty).not.toContain('(was )');
+
+    // Poisoned JSON objects (null-prototype-like `{toString: null, valueOf: null}`) must not throw TypeError
+    writeFiles(dir, {
+      '.strayps.json': JSON.stringify({
+        agents: [{ toString: null, valueOf: null }],
+        limits: { staleSessionHours: { toString: null, valueOf: null } },
+      }),
+    });
+    const fromPoisonedAgents = await run('set', 'agents', 'vibe');
+    expect(fromPoisonedAgents).toContain('agents = vibe (was {"toString":null,"valueOf":null})');
+    const fromPoisonedLimit = await run('set', 'staleSessionHours', '25');
+    expect(fromPoisonedLimit).toContain('limits.staleSessionHours = 25 (was {"toString":null,"valueOf":null})');
     await run('set', 'AGENTS', 'vibe, opencode');
 
     expect(await run('unset', 'staleSessionHours')).toContain('Removed limits.staleSessionHours');
