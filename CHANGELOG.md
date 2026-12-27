@@ -6,8 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- **Dashboard layout for wide and tall windows:** from `lg` up the page fills the viewport height and width instead of capping at `1280px` / `460px`; the activity log takes a fixed sidebar column with wrapped messages, while the process list fills the remaining width with an auto-filling multi-column grid and multi-line wrapped reasons.
+
 ### Fixed
 
+- **Dashboard polish:** replaced invalid `py-0.2` pill padding classes with `py-px`, fixed singular/plural wording on the event count badge (`1 event`), and preserved active text selections and tooltips across live stream updates by skipping unchanged list rewrites and deferring DOM replacement while text inside a list is selected.
+- **`strayps config` output and limit validation:** `strayps config set agents …` now prints `(was none)` instead of `(was )` when replacing an empty list; `strayps config` no longer claims values come from a symlinked or unreadable `.strayps.json` or global settings file; fractional limits (such as `staleSessionHours: 1.5`) and unsafe integers in settings files, reloads and overrides are now rejected with a warning instead of being silently truncated.
+- **Long command lines during scans:** `parseProcessCommand` now tokenizes trailing arguments on demand and caches parsed commands per process record, keeping scans fast even when processes carry 300 KB argument lists.
 - **MCP servers left behind under `npm exec` / `npx` / `uvx`:** when an agent dies, only the wrapper it started moves to PID 1 (or `systemd --user`), so the server below it stayed `STANDBY` ("waiting for tool call") for good. A process is now called `FROZEN` as well when the launcher it was started through has lost its parent, and the reason names that launcher. Nothing changes while the agent, the app or the other MCP server that started it still runs.
 - **Old orphans:** a process whose parent is gone, older than `limits.staleSessionHours` and working outside the current repository, was `IDLE` for ten minutes and then `STALE`, and nothing said that its parent was gone. When it is idle, it is `FROZEN` from the first scan on now, also in `strayps status`.
 - **Orphans that are still used:** a server that a script put in the background and that its clients reach over HTTP was `FROZEN` between two requests. It is `ACTIVE` or `IDLE` now once strayps has seen it at work without its parent: it started a process, or used 8 seconds of CPU time, within the last ten minutes. What it did before its parent went does not count.
