@@ -198,7 +198,7 @@ describe('dashboard page', () => {
     expect(css.headers.get('x-content-type-options')).toBe('nosniff');
     const text = await css.text();
     // classes the page uses, also ones its script puts together at runtime
-    for (const selector of ['.max-w-7xl', '.bg-amber-950\\/60', '.lg\\:grid-cols-12', '.text-\\[10px\\]']) {
+    for (const selector of ['.lg\\:h-screen', '.bg-amber-950\\/60', '.line-clamp-3', '.col-span-full', '.py-px', '.text-\\[10px\\]']) {
       expect(text, selector).toContain(selector);
     }
     expect(text).not.toMatch(/@import|url\(\s*["']?(?:https?:)?\/\//i);

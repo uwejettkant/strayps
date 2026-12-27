@@ -11,6 +11,7 @@ interface FakeElement {
   id: string;
   textContent: string;
   innerHTML: string;
+  innerHtmlWrites: number;
   className: string;
   open: boolean;
   returnValue: string;
@@ -19,6 +20,13 @@ interface FakeElement {
   attributes: Record<string, string>;
   /** Set by the script; a stand-in element starts without it (undefined), like a missing attribute. */
   hidden?: boolean;
+  contains: (node: unknown) => boolean;
+}
+
+interface FakeSelection {
+  isCollapsed: boolean;
+  rangeCount: number;
+  getRangeAt: (index: number) => { startContainer: unknown; endContainer: unknown };
 }
 
 /**
@@ -32,32 +40,47 @@ function loadDashboard() {
   const elements = new Map<string, FakeElement>();
   const requests: Array<{ url: string; init?: { method?: string; headers?: Record<string, string>; body?: string } }> = [];
   const documentListeners: Record<string, Array<(event: unknown) => unknown>> = {};
+  let currentSelection: FakeSelection | null = null;
 
-  const makeElement = (id: string): FakeElement & Record<string, unknown> => ({
-    id,
-    textContent: '',
-    innerHTML: '',
-    className: '',
-    open: false,
-    returnValue: '',
-    content: '',
-    listeners: {},
-    attributes: {},
-    addEventListener(name: string, fn: (event: unknown) => unknown) {
-      (this.listeners[name] ??= []).push(fn);
-    },
-    getAttribute(name: string) {
-      return this.attributes[name] ?? null;
-    },
-    getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0 }),
-    showModal() {
-      this.open = true;
-    },
-    close() {
-      this.open = false;
-    },
-    classList: { toggle() {}, add() {}, remove() {} },
-  });
+  const makeElement = (id: string): FakeElement & Record<string, unknown> => {
+    let rawInnerHtml = '';
+    const el: FakeElement & Record<string, unknown> = {
+      id,
+      textContent: '',
+      get innerHTML() {
+        return rawInnerHtml;
+      },
+      set innerHTML(value: string) {
+        rawInnerHtml = value;
+        el.innerHtmlWrites += 1;
+      },
+      innerHtmlWrites: 0,
+      className: '',
+      open: false,
+      returnValue: '',
+      content: '',
+      listeners: {},
+      attributes: {},
+      contains(node: unknown) {
+        return node === el || (Boolean(node) && typeof node === 'object' && (node as { parentId?: string }).parentId === id);
+      },
+      addEventListener(name: string, fn: (event: unknown) => unknown) {
+        (this.listeners[name] ??= []).push(fn);
+      },
+      getAttribute(name: string) {
+        return this.attributes[name] ?? null;
+      },
+      getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0 }),
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        this.open = false;
+      },
+      classList: { toggle() {}, add() {}, remove() {} },
+    };
+    return el;
+  };
 
   const getElementById = (id: string) => {
     if (!elements.has(id)) elements.set(id, makeElement(id));
@@ -87,6 +110,7 @@ function loadDashboard() {
     },
     document: {
       getElementById,
+      getSelection: () => currentSelection,
       querySelector: () => null,
       querySelectorAll: () => [],
       addEventListener(name: string, fn: (event: unknown) => unknown) {
@@ -100,7 +124,20 @@ function loadDashboard() {
     renderStatus: (state: unknown) => void;
     esc: (value: unknown) => string;
   };
-  return { api, context: context as Record<string, unknown>, elements, getElementById, requests, documentListeners, streams };
+  const setSelection = (selection: FakeSelection | null) => {
+    currentSelection = selection;
+    for (const fn of documentListeners.selectionchange ?? []) fn({});
+  };
+  return {
+    api,
+    context: context as Record<string, unknown>,
+    elements,
+    getElementById,
+    requests,
+    documentListeners,
+    streams,
+    setSelection,
+  };
 }
 
 const HOSTILE = `<img src=x onerror="fetch('/api/panic',{method:'POST'})">`;
@@ -394,5 +431,90 @@ describe('dashboard page', () => {
     api.renderStatus(stateWith());
     expect(getElementById('metric-frozen').textContent).toBe('none seen · 0 MB monitored');
     expect(getElementById('activity-list').innerHTML).toContain('No activity yet');
+  });
+
+  it('uses valid pill padding classes and singular/plural for the event count badge', () => {
+    expect(html).not.toContain('py-0.2');
+    const { api, getElementById } = loadDashboard();
+    const ev = (id: string) => ({ id, type: 'process-alert', severity: 'warn', timestamp: 0, message: `msg ${id}` });
+
+    api.renderStatus(stateWith({ events: [] }));
+    expect(getElementById('event-count-badge').textContent).toBe('0 events');
+
+    api.renderStatus(stateWith({ events: [ev('1')] }));
+    expect(getElementById('event-count-badge').textContent).toBe('1 event');
+
+    api.renderStatus(stateWith({ events: [ev('1'), ev('2')] }));
+    expect(getElementById('event-count-badge').textContent).toBe('2 events');
+
+    api.renderStatus(
+      stateWith({
+        processes: [
+          { pid: 1, status: 'ACTIVE', category: 'agent', cmd: 'claude', memoryMb: 1, cpu: 0, inWatchedRepo: true, pauseTarget: true, host: 'VS Code' },
+        ],
+      }),
+    );
+    expect(getElementById('process-list').innerHTML).not.toContain('py-0.2');
+    expect(getElementById('process-list').innerHTML).toContain('py-px');
+  });
+
+  it('keeps text selections intact across live updates and skips identical re-renders', () => {
+    const { api, getElementById, setSelection } = loadDashboard();
+    const initial = stateWith({
+      events: [{ id: '1', type: 'process-alert', severity: 'warn', timestamp: 0, message: 'first' }],
+      processes: [{ pid: 10, status: 'ACTIVE', category: 'agent', cmd: 'claude', memoryMb: 50, cpu: 1, inWatchedRepo: true }],
+    });
+    api.renderStatus(initial);
+    const procList = getElementById('process-list');
+    const actList = getElementById('activity-list');
+    expect(procList.innerHtmlWrites).toBe(1);
+    expect(actList.innerHtmlWrites).toBe(1);
+
+    // Unchanged state must not rewrite innerHTML (keeps selection and native title tooltips)
+    api.renderStatus(initial);
+    expect(procList.innerHtmlWrites).toBe(1);
+    expect(actList.innerHtmlWrites).toBe(1);
+
+    // Active non-collapsed selection inside process-list defers updates to it without blocking activity-list
+    setSelection({
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({ startContainer: { parentId: 'process-list' }, endContainer: { parentId: 'process-list' } }),
+    });
+    api.renderStatus(
+      stateWith({
+        events: [
+          { id: '2', type: 'process-alert', severity: 'warn', timestamp: 1000, message: 'second' },
+          { id: '1', type: 'process-alert', severity: 'warn', timestamp: 0, message: 'first' },
+        ],
+        processes: [{ pid: 10, status: 'IDLE', category: 'agent', cmd: 'claude', memoryMb: 55, cpu: 0, inWatchedRepo: true }],
+      }),
+    );
+    expect(actList.innerHtmlWrites).toBe(2);
+    expect(actList.innerHTML).toContain('second');
+    expect(procList.innerHtmlWrites).toBe(1);
+    expect(procList.innerHTML).toContain('ACTIVE');
+
+    // A second update while still selected replaces the deferred snapshot with the latest one
+    api.renderStatus(
+      stateWith({
+        events: [
+          { id: '2', type: 'process-alert', severity: 'warn', timestamp: 1000, message: 'second' },
+          { id: '1', type: 'process-alert', severity: 'warn', timestamp: 0, message: 'first' },
+        ],
+        processes: [{ pid: 10, status: 'STALE', category: 'agent', cmd: 'claude', memoryMb: 60, cpu: 0, inWatchedRepo: false }],
+      }),
+    );
+    expect(procList.innerHtmlWrites).toBe(1);
+
+    // Once the user clears the selection, the latest deferred markup is flushed immediately
+    setSelection({
+      isCollapsed: true,
+      rangeCount: 1,
+      getRangeAt: () => ({ startContainer: { parentId: 'process-list' }, endContainer: { parentId: 'process-list' } }),
+    });
+    expect(procList.innerHtmlWrites).toBe(2);
+    expect(procList.innerHTML).toContain('STALE');
+    expect(procList.innerHTML).toContain('60.0 MB');
   });
 });

@@ -40,9 +40,10 @@
   </style>
 </head>
 <body class="antialiased selection:bg-[#5BE49B]/25 selection:text-[#F2F7F4]">
-  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+  <!-- From lg on the page fills the window: the two lists take the height that is left and scroll inside -->
+  <div class="mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6 lg:flex lg:flex-col lg:h-screen lg:min-h-[56rem]">
     <!-- Top Terminal Bar -->
-    <header class="console-card overflow-hidden">
+    <header class="console-card overflow-hidden lg:shrink-0">
       <div class="console-header px-4 py-2.5 flex items-center justify-between text-xs text-[#8FA197]">
         <div class="flex items-center gap-2">
           <span class="w-2.5 h-2.5 rounded-full bg-[#2A3A31] inline-block"></span>
@@ -86,7 +87,7 @@
     </header>
 
     <!-- Key Metrics Bar -->
-    <section class="grid grid-cols-1 sm:grid-cols-3 gap-4" aria-label="Process metrics">
+    <section class="grid grid-cols-1 sm:grid-cols-3 gap-4 lg:shrink-0" aria-label="Process metrics">
       <div class="console-card p-4">
         <div class="text-xs text-[#8FA197] uppercase">agent sessions</div>
         <div class="flex items-baseline gap-2 mt-1">
@@ -115,23 +116,23 @@
       </div>
     </section>
 
-    <!-- Main 2-Column Grid: Live Activity Ticker & Process/MCP Monitor -->
-    <main class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+    <!-- Main 2-Column Grid: Live Activity Ticker (a column of fixed width) & Process/MCP Monitor (the rest) -->
+    <main class="grid grid-cols-1 lg:grid-cols-[26rem_minmax(0,1fr)] 2xl:grid-cols-[30rem_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] gap-6 lg:flex-1 lg:min-h-0">
       <!-- Live Activity Ticker -->
-      <section class="console-card lg:col-span-7 flex flex-col overflow-hidden" aria-labelledby="ticker-heading">
-        <div class="console-header px-4 py-3 flex items-center justify-between">
-          <div>
+      <section class="console-card flex flex-col overflow-hidden lg:min-h-0" aria-labelledby="ticker-heading">
+        <div class="console-header px-4 py-3">
+          <div class="flex items-center justify-between gap-3">
             <h2 id="ticker-heading" class="text-sm font-semibold text-[#F2F7F4]">
               <span class="text-[#5BE49B]">$</span> activity log
             </h2>
-            <p class="text-xs text-[#8FA197]">Stale and orphaned processes, ended sessions, pauses</p>
+            <span id="event-count-badge" class="text-xs px-2 py-px rounded bg-[#16201B] text-[#B4C3BA] border border-[#1F2C25]">
+              0 events
+            </span>
           </div>
-          <span id="event-count-badge" class="text-xs px-2 py-0.5 rounded bg-[#16201B] text-[#B4C3BA] border border-[#1F2C25]">
-            0 events
-          </span>
+          <p class="text-xs text-[#8FA197]">Stale and orphaned processes, ended sessions, pauses</p>
         </div>
 
-        <div id="activity-list" class="divide-y divide-[#16201B] max-h-[460px] overflow-y-auto p-2 space-y-1">
+        <div id="activity-list" class="divide-y divide-[#16201B] max-h-[460px] lg:max-h-none lg:flex-1 lg:min-h-0 overflow-y-auto p-2 space-y-1">
           <div class="p-6 text-center text-xs text-[#8FA197]">
             Waiting for agent and MCP events...
           </div>
@@ -139,7 +140,7 @@
       </section>
 
       <!-- MCP & Process Heartbeat Monitor -->
-      <section class="console-card lg:col-span-5 flex flex-col overflow-hidden" aria-labelledby="proc-heading">
+      <section class="console-card flex flex-col overflow-hidden lg:min-h-0" aria-labelledby="proc-heading">
         <div class="console-header px-4 py-3 flex items-center justify-between">
           <div>
             <h2 id="proc-heading" class="text-sm font-semibold text-[#F2F7F4]">
@@ -149,8 +150,9 @@
           </div>
         </div>
 
-        <div id="process-list" class="divide-y divide-[#16201B] max-h-[460px] overflow-y-auto p-2 space-y-1">
-          <div class="p-6 text-center text-xs text-[#8FA197]">
+        <!-- As many columns of rows as fit: a wide window shows more processes at once -->
+        <div id="process-list" class="grid grid-cols-[repeat(auto-fill,minmax(min(26rem,100%),1fr))] content-start gap-1.5 max-h-[460px] lg:max-h-none lg:flex-1 lg:min-h-0 overflow-y-auto p-2">
+          <div class="col-span-full p-6 text-center text-xs text-[#8FA197]">
             Scanning for active MCP &amp; agent child processes...
           </div>
         </div>
@@ -158,7 +160,7 @@
     </main>
 
     <!-- Settings Footer -->
-    <footer class="console-card px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-[#8FA197]">
+    <footer class="console-card px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-[#8FA197] lg:shrink-0">
       <div>
         <span class="text-[#5BE49B]">extra agent names:</span>
         <span id="agent-names" class="text-[#C9D6CE] ml-1">none</span>
@@ -226,18 +228,58 @@
       renderProcesses(procs, Boolean(state.rootDir));
     }
 
+    // Skip rewriting a list when nothing changed, and defer while text inside it is selected so
+    // live stream updates do not drop the user's selection or tooltips
+    const renderedMarkup = new Map();
+    const deferredMarkup = new Map();
+
+    function hasSelectionInside(container) {
+      if (typeof document.getSelection !== 'function' || typeof container.contains !== 'function') return false;
+      const sel = document.getSelection();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
+      for (let i = 0; i < sel.rangeCount; i++) {
+        const range = sel.getRangeAt(i);
+        if (container.contains(range.startContainer) || container.contains(range.endContainer)) return true;
+      }
+      return false;
+    }
+
+    function updateList(container, markup) {
+      if (renderedMarkup.get(container.id) === markup) {
+        deferredMarkup.delete(container.id);
+        return;
+      }
+      if (hasSelectionInside(container)) {
+        deferredMarkup.set(container.id, markup);
+        return;
+      }
+      deferredMarkup.delete(container.id);
+      renderedMarkup.set(container.id, markup);
+      container.innerHTML = markup;
+    }
+
+    document.addEventListener('selectionchange', () => {
+      for (const [id, markup] of deferredMarkup.entries()) {
+        const container = document.getElementById(id);
+        if (!container || hasSelectionInside(container)) continue;
+        deferredMarkup.delete(id);
+        renderedMarkup.set(id, markup);
+        container.innerHTML = markup;
+      }
+    });
+
     function renderEvents(events) {
       const container = document.getElementById('activity-list');
       const badge = document.getElementById('event-count-badge');
-      if (badge) badge.textContent = events.length + ' events';
+      if (badge) badge.textContent = events.length + (events.length === 1 ? ' event' : ' events');
       if (!container) return;
 
       if (events.length === 0) {
-        container.innerHTML = '<div class="p-6 text-center text-xs text-[#8FA197]">No activity yet.</div>';
+        updateList(container, '<div class="p-6 text-center text-xs text-[#8FA197]">No activity yet.</div>');
         return;
       }
 
-      container.innerHTML = events
+      const markup = events
         .map((ev) => {
           const time = new Date(ev.timestamp).toLocaleTimeString();
           const badgeColor =
@@ -248,16 +290,17 @@
               : 'bg-[#16201B] text-[#5BE49B] border-[#1F2C25]';
 
           return `
-            <div class="px-3 py-2 rounded-lg hover:bg-[#0B0F0D] flex items-center justify-between gap-3 text-xs">
-              <div class="flex items-center gap-2.5 min-w-0">
+            <div class="px-3 py-2 rounded-lg hover:bg-[#0B0F0D] text-xs">
+              <div class="flex items-center gap-2.5">
                 <span class="text-[#8FA197] shrink-0">${esc(time)}</span>
                 <span class="px-1.5 py-0.5 rounded border text-[10px] uppercase font-semibold shrink-0 ${badgeColor}">${esc(ev.type)}</span>
-                <span class="text-[#E4ECE7] truncate" title="${esc(ev.message)}">${esc(ev.message)}</span>
               </div>
+              <div class="mt-1 text-[#E4ECE7] break-words">${esc(ev.message)}</div>
             </div>
           `;
         })
         .join('');
+      updateList(container, markup);
     }
 
     // Without a current repository "elsewhere" would say nothing true about any row: no pill then
@@ -266,11 +309,14 @@
       if (!container) return;
 
       if (procs.length === 0) {
-        container.innerHTML = '<div class="p-6 text-center text-xs text-[#8FA197]">No active MCP or agent child processes detected.</div>';
+        updateList(
+          container,
+          '<div class="col-span-full p-6 text-center text-xs text-[#8FA197]">No active MCP or agent child processes detected.</div>',
+        );
         return;
       }
 
-      container.innerHTML = procs
+      const markup = procs
         .map((proc) => {
           const flagged = isStaleOrFrozen(proc);
           const statusBadge =
@@ -285,29 +331,29 @@
               : 'bg-[#0B0F0D] text-[#8FA197] border-[#1F2C25]';
 
           const wherePill = proc.inWatchedRepo
-            ? '<span class="px-1.5 py-0.2 rounded bg-[#16201B] text-[#5BE49B] border border-[#2E4237] text-[10px]">THIS REPO</span>'
+            ? '<span class="px-1.5 py-px rounded bg-[#16201B] text-[#5BE49B] border border-[#2E4237] text-[10px]">THIS REPO</span>'
             : proc.host === 'detached'
-            ? '<span class="px-1.5 py-0.2 rounded bg-[#0B0F0D] text-[#B4C3BA] border border-[#2E4237] text-[10px]">DETACHED</span>'
+            ? '<span class="px-1.5 py-px rounded bg-[#0B0F0D] text-[#B4C3BA] border border-[#2E4237] text-[10px]">DETACHED</span>'
             : hasRepository
-            ? '<span class="px-1.5 py-0.2 rounded bg-[#0B0F0D] text-[#B4C3BA] border border-[#2E4237] text-[10px]">ELSEWHERE</span>'
+            ? '<span class="px-1.5 py-px rounded bg-[#0B0F0D] text-[#B4C3BA] border border-[#2E4237] text-[10px]">ELSEWHERE</span>'
             : '';
           const pausePill = proc.paused
-            ? '<span class="px-1.5 py-0.2 rounded bg-amber-950/60 text-amber-300 border border-amber-500/40 text-[10px]">PAUSED</span>'
+            ? '<span class="px-1.5 py-px rounded bg-amber-950/60 text-amber-300 border border-amber-500/40 text-[10px]">PAUSED</span>'
             : proc.pauseTarget
-            ? '<span class="px-1.5 py-0.2 rounded bg-[#0B0F0D] text-amber-300 border border-amber-500/30 text-[10px]" title="Pause holds this process">AGENT TREE</span>'
+            ? '<span class="px-1.5 py-px rounded bg-[#0B0F0D] text-amber-300 border border-amber-500/30 text-[10px]" title="Pause holds this process">AGENT TREE</span>'
             : '';
 
           const hostPill =
             proc.host && proc.host !== 'detached'
-              ? `<span class="px-1.5 py-0.2 rounded bg-[#0B0F0D] text-[#B4C3BA] border border-[#2E4237] text-[10px]">${esc(proc.host)}</span>`
+              ? `<span class="px-1.5 py-px rounded bg-[#0B0F0D] text-[#B4C3BA] border border-[#2E4237] text-[10px]">${esc(proc.host)}</span>`
               : '';
 
           const cwdLine = proc.cwd
-            ? `<div class="text-[11px] ${flagged ? 'text-amber-300' : 'text-[#5BE49B]'} truncate max-w-md" title="${esc(proc.cwd)}">cwd: ${esc(proc.cwd)}</div>`
+            ? `<div class="text-[11px] ${flagged ? 'text-amber-300' : 'text-[#5BE49B]'} truncate" title="${esc(proc.cwd)}">cwd: ${esc(proc.cwd)}</div>`
             : '';
 
           const reasonLine = proc.reason
-            ? `<div class="text-[11px] ${flagged ? 'text-amber-300' : 'text-[#8FA197]'} truncate max-w-md" title="${esc(proc.reason)}">${esc(proc.reason)}</div>`
+            ? `<div class="text-[11px] ${flagged ? 'text-amber-300' : 'text-[#8FA197]'} line-clamp-3 break-words" title="${esc(proc.reason)}">${esc(proc.reason)}</div>`
             : '';
 
           const mbDisplay = memoryOf([proc], 1);
@@ -315,17 +361,17 @@
           const pid = Number(proc.pid) || 0;
 
           return `
-            <div class="px-3 py-2.5 rounded-lg ${flagged ? 'bg-amber-950/10 border border-amber-500/20' : 'hover:bg-[#0B0F0D]'} flex items-center justify-between gap-3 text-xs">
+            <div class="px-3 py-2.5 rounded-lg border ${flagged ? 'bg-amber-950/10 border-amber-500/20' : 'border-[#16201B] hover:bg-[#0B0F0D]'} text-xs">
               <div class="min-w-0 space-y-0.5">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="font-semibold text-[#F2F7F4]">PID ${pid}</span>
-                  <span class="px-1.5 py-0.2 rounded border text-[10px] uppercase ${statusBadge}">${esc(proc.status)}</span>
+                  <span class="px-1.5 py-px rounded border text-[10px] uppercase ${statusBadge}">${esc(proc.status)}</span>
                   ${wherePill}
                   ${pausePill}
                   ${hostPill}
                   <span class="text-[#8FA197]">[${esc(proc.category)}]</span>
                 </div>
-                <div class="text-[#C9D6CE] truncate max-w-md" title="${esc(proc.cmd)}">${esc(proc.cmd)}</div>
+                <div class="text-[#C9D6CE] truncate" title="${esc(proc.cmd)}">${esc(proc.cmd)}</div>
                 ${cwdLine}
                 <div class="text-[11px] text-[#8FA197]">
                   Memory: <span class="text-[#F2F7F4] font-semibold">${esc(mbDisplay)}</span> · Age: <span class="text-[#C9D6CE]">${esc(uptimeDisplay)}</span> · CPU: ${(Number(proc.cpu) || 0).toFixed(1)}%
@@ -336,6 +382,7 @@
           `;
         })
         .join('');
+      updateList(container, markup);
     }
 
     async function fetchStatus() {
