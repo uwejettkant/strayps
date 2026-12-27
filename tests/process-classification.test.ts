@@ -2385,3 +2385,99 @@ describe('orphans behind a launcher', () => {
     expect(byPid.get(822)).toMatchObject({ status: 'STANDBY', host: undefined });
   });
 });
+
+describe('Claude Code MCP server modes', () => {
+  const VSCODE_BIN = '/Applications/Visual Studio Code.app/Contents/MacOS/Code';
+  const VSCODE_EXT_CLAUDE =
+    '/Users/dev/.vscode/extensions/anthropic.claude-code-2.1.353/resources/native-binary/claude';
+  const SPACED_CLAUDE =
+    '/Users/dev/Library/Application Support/Claude/claude-code/2.1.353/claude.app/Contents/MacOS/claude';
+  const NODE_CLAUDE_CLI = '/opt/tools/node_modules/@anthropic-ai/claude-code/cli.js';
+  const old = { etime: '01-20:00:00', cpu: 0, cpuTimeSec: 12 };
+
+  it('classifies --claude-in-chrome-mcp and mcp serve as mcp servers: STANDBY under an open editor, never STALE or a pause target', async () => {
+    // Real incident (23.12.2026): VS Code's Claude Code extension starts `<claude> --claude-in-chrome-mcp`.
+    // Recognized as `agent`, it turned STALE after 6 h + 10 min idle, became a pauseTarget when its
+    // cwd happened to be the watched repo, and `kill` announced "Its agent session ends."
+    const { monitor } = setup([
+      { pid: 500, ppid: 1, pgid: 500, name: 'Code', cmd: VSCODE_BIN },
+      { pid: 501, ppid: 500, pgid: 500, name: VSCODE_HELPER, cmd: VSCODE_HELPER },
+      // Native VS Code extension binary with cwd in another repo
+      { pid: 601, ppid: 501, pgid: 500, name: VSCODE_EXT_CLAUDE, cmd: `${VSCODE_EXT_CLAUDE} --claude-in-chrome-mcp`, cwd: OTHER, ...old },
+      // Spaced macOS install path running in the watched repo: must never be a pauseTarget
+      { pid: 602, ppid: 501, pgid: 500, name: SPACED_CLAUDE, cmd: `${SPACED_CLAUDE} --claude-in-chrome-mcp`, cwd: REPO, ...old },
+      // `claude mcp serve` with trailing flag
+      { pid: 603, ppid: 501, pgid: 500, name: 'claude', cmd: 'claude mcp serve --debug', cwd: OTHER, ...old },
+      // Node-launched Claude Code CLI for both modes
+      { pid: 604, ppid: 501, pgid: 500, name: 'node', cmd: `node ${NODE_CLAUDE_CLI} --claude-in-chrome-mcp`, cwd: OTHER, ...old },
+      { pid: 605, ppid: 501, pgid: 500, name: 'node', cmd: `node --no-warnings ${NODE_CLAUDE_CLI} mcp serve`, cwd: OTHER, ...old },
+    ]);
+    const t0 = 5_000_000;
+    for (const offsetSec of [0, 46, STALE_QUIET_SEC, STALE_QUIET_SEC + 7200]) {
+      const list = await monitor.scan(t0 + offsetSec * 1000);
+      for (const pid of [601, 602, 603, 604, 605]) {
+        const proc = list.find((p) => p.pid === pid)!;
+        expect(proc, `pid ${pid} at +${offsetSec}s`).toMatchObject({
+          category: 'mcp',
+          status: 'STANDBY',
+          host: 'VS Code',
+          pauseTarget: false,
+        });
+        expect(proc.detectedBy, `pid ${pid}`).toBeUndefined();
+        // Not shortened to plain "claude-code", so the user sees it is the bridge/server
+        expect(proc.cmd, `pid ${pid}`).not.toBe('claude-code');
+      }
+      expect(monitor.getFrozenProcesses(), `+${offsetSec}s`).toHaveLength(0);
+    }
+  });
+
+  it('flags an orphaned Chrome bridge or mcp serve as FROZEN, and links one started by an agent to that agent', async () => {
+    const { monitor } = setup([
+      { pid: 1, ppid: 0, pgid: 1, name: 'launchd', cmd: '/sbin/launchd' },
+      // Left behind after VS Code exited: orphaned, older than 6 h -> FROZEN on the first scan
+      { pid: 701, ppid: 1, pgid: 500, name: VSCODE_EXT_CLAUDE, cmd: `${VSCODE_EXT_CLAUDE} --claude-in-chrome-mcp`, cwd: OTHER, ...old },
+      { pid: 702, ppid: 1, pgid: 500, name: 'claude', cmd: 'claude mcp serve', cwd: OTHER, ...old },
+      // Started by another agent in the watched repo -> tied to that agent via agentPid & pauseTarget
+      agent(800, REPO, { name: 'codex', cmd: 'codex', cpu: 2, cpuTimeSec: 20 }),
+      { pid: 801, ppid: 800, pgid: 800, name: 'claude', cmd: 'claude mcp serve', cwd: REPO, etime: '00:10:00', cpu: 0, cpuTimeSec: 1 },
+    ]);
+    const list = await monitor.scan(5_000_000);
+    const byPid = new Map(list.map((p) => [p.pid, p]));
+    expect(byPid.get(701)).toMatchObject({ category: 'mcp', status: 'FROZEN', host: 'detached', pauseTarget: false });
+    expect(byPid.get(702)).toMatchObject({ category: 'mcp', status: 'FROZEN', host: 'detached', pauseTarget: false });
+    expect(byPid.get(801)).toMatchObject({ category: 'mcp', status: 'STANDBY', agentPid: 800, pauseTarget: true, inWatchedRepo: true });
+  });
+
+  it('keeps real Claude sessions as agents when those tokens appear in prompts or later flags, and ignores non-Claude programs', async () => {
+    const { monitor } = setup([
+      { pid: 500, ppid: 1, pgid: 500, name: 'Code', cmd: VSCODE_BIN },
+      { pid: 501, ppid: 500, pgid: 500, name: VSCODE_HELPER, cmd: VSCODE_HELPER },
+      { pid: 901, ppid: 501, pgid: 500, name: 'claude', cmd: 'claude -p "debug --claude-in-chrome-mcp"', cwd: OTHER, ...old },
+      { pid: 902, ppid: 501, pgid: 500, name: 'claude', cmd: 'claude -p "explain mcp serve"', cwd: OTHER, ...old },
+      { pid: 903, ppid: 501, pgid: 500, name: 'claude', cmd: 'claude --model sonnet --mcp-config /tmp/mcp.json', cwd: OTHER, ...old },
+      { pid: 904, ppid: 501, pgid: 500, name: 'claude', cmd: 'claude --resume abc --claude-in-chrome-mcp', cwd: OTHER, ...old },
+      { pid: 905, ppid: 501, pgid: 500, name: 'claude', cmd: 'claude mcp list', cwd: OTHER, ...old },
+      { pid: 906, ppid: 501, pgid: 500, name: 'claude', cmd: 'claude mcp', cwd: OTHER, ...old },
+      { pid: 907, ppid: 501, pgid: 500, name: 'node', cmd: `node ${NODE_CLAUDE_CLI} -p "--claude-in-chrome-mcp"`, cwd: OTHER, ...old },
+      // Another configured agent with the same flag stays an agent
+      { pid: 908, ppid: 501, pgid: 500, name: 'vibe', cmd: 'vibe --claude-in-chrome-mcp', cwd: OTHER, ...old },
+      // Non-Claude programs must not be matched by the Claude MCP-mode list
+      { pid: 909, ppid: 501, pgid: 500, name: 'python3', cmd: 'python3 /opt/app/tool.py mcp serve', cwd: OTHER, ...old },
+      { pid: 910, ppid: 501, pgid: 500, name: 'sh', cmd: '/bin/sh -c "claude --claude-in-chrome-mcp"', cwd: OTHER, ...old },
+      { pid: 911, ppid: 501, pgid: 500, name: 'npm exec claude --claude-in-chrome-mcp', cmd: 'npm exec claude --claude-in-chrome-mcp', cwd: OTHER, ...old },
+    ]);
+    monitor.setAgentNames(['vibe']);
+    const t0 = 5_000_000;
+    await monitor.scan(t0);
+    const late = await monitor.scan(t0 + STALE_QUIET_SEC * 1000);
+    const byPid = new Map(late.map((p) => [p.pid, p]));
+
+    for (const pid of [901, 902, 903, 904, 905, 906, 907]) {
+      expect(byPid.get(pid), `pid ${pid}`).toMatchObject({ category: 'agent', detectedBy: 'name', status: 'STALE' });
+    }
+    expect(byPid.get(908)).toMatchObject({ category: 'agent', detectedBy: 'setting', status: 'STALE' });
+    for (const pid of [909, 910, 911]) {
+      expect(byPid.get(pid), `pid ${pid} must not be listed`).toBeUndefined();
+    }
+  });
+});

@@ -10,6 +10,7 @@ import {
   mcpIdentityParts,
   parseProcessCommand,
   programIdentity,
+  programLeadingArgs,
   programNames,
 } from './program-names.js';
 import type { ProcessTree } from './tree.js';
@@ -191,6 +192,10 @@ export function recognizeProcess(
     return null;
   }
 
+  if (isClaudeMcpServerMode(raw)) {
+    return { category: 'mcp' };
+  }
+
   const detectedBy = agentByName(raw, agentNames);
   if (detectedBy) {
     return { category: 'agent', detectedBy };
@@ -200,6 +205,18 @@ export function recognizeProcess(
     return { category: 'mcp' };
   }
   return null;
+}
+
+/**
+ * Narrow closed list of MCP-server modes of Claude Code itself (maintainer decision, 27.12.2026).
+ * VS Code's Claude Code extension starts `<claude> --claude-in-chrome-mcp`, and `claude mcp serve`
+ * runs Claude Code as an MCP server: neither is an interactive agent session. Checked only on the
+ * immediate leading argument position of a Claude process so prompts and later flags never match.
+ */
+function isClaudeMcpServerMode(raw: RawProcessInfo): boolean {
+  if (!isClaudeCodeInstall(raw) && !programNames(raw).includes('claude')) return false;
+  const [arg1, arg2] = programLeadingArgs(raw);
+  return arg1 === '--claude-in-chrome-mcp' || (arg1 === 'mcp' && arg2 === 'serve');
 }
 
 /** An agent recognized by its program name: a built-in name, or one from the `agents` setting. */

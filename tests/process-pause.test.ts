@@ -1563,4 +1563,34 @@ describe('ProcessMonitor pause: what a confirmed agent starts while the question
     const target = monitor.getPauseTargets().find((t) => t.pid === 105);
     expect(target?.cmd).toBe('tail -f /Users/dev/.local/claude-code/debug.log');
   });
+
+  it('never holds an editor Chrome bridge in the watched repo, but holds claude mcp serve started by a confirmed agent', async () => {
+    const vscodeBin = '/Applications/Visual Studio Code.app/Contents/MacOS/Code';
+    const bridgeBin = '/Users/dev/.vscode/extensions/anthropic.claude-code-2.1.353/resources/native-binary/claude';
+    const { monitor, kills, procs, alive } = setup([
+      { pid: 500, ppid: 1, pgid: 500, name: 'Code', cmd: vscodeBin },
+      { pid: 501, ppid: 500, pgid: 500, name: VSCODE_HELPER, cmd: VSCODE_HELPER },
+      // Directly under VS Code in the watched repo: must never be a pause target
+      { pid: 502, ppid: 501, pgid: 500, name: bridgeBin, cmd: `${bridgeBin} --claude-in-chrome-mcp`, cwd: REPO, etime: '01:00:00' },
+      agent(100, REPO, { cpu: 1 }),
+    ]);
+    await monitor.scan(1_000);
+    const asked = monitor.getPauseTargets();
+    expect(asked.map((t) => t.pid)).toEqual([100]);
+
+    // If the confirmed agent starts `claude mcp serve` while the question is open, pause holds it as
+    // an MCP server of that agent rather than treating it as a new unasked agent.
+    procs.push({ pid: 105, ppid: 100, pgid: 100, name: 'claude', cmd: 'claude mcp serve', cwd: REPO, etime: '00:01' });
+    alive.add(105);
+    expect(monitor.pauseTargets(asked)).toEqual({
+      pids: [100, 105],
+      gone: [],
+      notAsked: [],
+      alsoHeld: [105],
+      belowEnding: [],
+      notHeld: [],
+    });
+    expect(kills.map((k) => k.pid)).toEqual([100, 105]);
+    monitor.resumePaused();
+  });
 });

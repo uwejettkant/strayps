@@ -287,6 +287,47 @@ describe('running commands against a session', () => {
     expect(h.kills.map((k) => k.pid).sort()).toEqual([300, 301, 302, 303, 304, 305]);
   });
 
+  it('does not announce Claude Code MCP server modes as agent sessions in the kill confirmation', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 500, ppid: 1, pgid: 500, name: 'Code', cmd: '/Applications/Visual Studio Code.app/Contents/MacOS/Code' },
+        {
+          pid: 501,
+          ppid: 500,
+          pgid: 500,
+          name: 'Code Helper (Plugin)',
+          cmd: '/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)',
+        },
+        {
+          pid: 601,
+          ppid: 501,
+          pgid: 500,
+          name: '/Users/dev/.vscode/extensions/anthropic.claude-code-2.1.353/resources/native-binary/claude',
+          cmd: '/Users/dev/.vscode/extensions/anthropic.claude-code-2.1.353/resources/native-binary/claude --claude-in-chrome-mcp',
+          cwd: OTHER,
+          rssKb: 30_000,
+          etime: '01-20:00:00',
+        },
+        { pid: 602, ppid: 501, pgid: 500, name: 'claude', cmd: 'claude mcp serve', cwd: OTHER, rssKb: 25_000, etime: '01:00:00' },
+        // Counter-direction: a real session still announces that its agent session ends
+        { pid: 603, ppid: 501, pgid: 500, name: 'claude', cmd: 'claude -p "debug --claude-in-chrome-mcp"', cwd: OTHER, rssKb: 100_000, etime: '01:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+
+    const killBridge = runCommand(h.session, parseCommand('kill 601'));
+    expect(killBridge.confirm?.prompt).not.toContain('agent session');
+    expect(killBridge.confirm?.details?.[0]).toContain('PID 601  mcp');
+
+    const killServe = runCommand(h.session, parseCommand('kill 602'));
+    expect(killServe.confirm?.prompt).not.toContain('agent session');
+    expect(killServe.confirm?.details?.[0]).toContain('PID 602  mcp');
+
+    const killAgent = runCommand(h.session, parseCommand('kill 603'));
+    expect(killAgent.confirm?.prompt).toContain('Its agent session ends.');
+    expect(killAgent.confirm?.details?.[0]).toContain('PID 603  agent');
+  });
+
   it('ends only the process the question named: a PID another process took over meanwhile is refused', async () => {
     const t0 = Date.now();
     const single = createHarness({

@@ -470,6 +470,19 @@ export function isClaudeCodeInstall(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): 
 }
 
 /**
+ * Immediate arguments passed to a program itself: after `args[0]` for a native binary, or after the
+ * interpreter script when launched via `node .../claude-code/cli.js ...`. Never inspects later
+ * arguments or prompts.
+ */
+export function programLeadingArgs(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): [string?, string?] {
+  const { args } = parseProcessCommand(raw);
+  const firstBase = baseName(args.at(0) ?? '');
+  const argStart = INTERPRETER.test(firstBase) ? interpreterScript(args)?.index : 0;
+  if (argStart === undefined) return [];
+  return [args.at(argStart + 1), args.at(argStart + 2)];
+}
+
+/**
  * The resolved program/script name and its immediate subcommand, for dev-server matching.
  * Never inspects flags or arguments after the immediate subcommand.
  */
