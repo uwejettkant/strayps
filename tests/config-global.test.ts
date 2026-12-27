@@ -109,7 +109,7 @@ describe('the global settings file', () => {
     const manager = new ConfigManager(repo, undefined, { globalConfigPath: global });
     expect(manager.getWarningLines()).toEqual([
       '.strayps.json: limits must be an object, using the defaults',
-      `${global}: limits.staleSessionHours must be a number >= 1 (got 0), using 6`,
+      `${global}: limits.staleSessionHours must be a whole number >= 1 (got 0), using 6`,
     ]);
   });
 
@@ -174,6 +174,7 @@ describe('the global settings file', () => {
 
     const manager = new ConfigManager(null, undefined, { globalConfigPath: global });
     expect(manager.getConfig()).toEqual(DEFAULT_CONFIG);
+    expect(manager.getFileStates()).toEqual({ repo: 'missing', global: 'invalid' });
     expect(manager.getSources()['limits.staleSessionHours']).toBe('default');
     expect(manager.getWarningLines()).toEqual([
       `${global}: its folder is a symbolic link; strayps reads only a plain file in a folder of its own there, using the defaults`,
@@ -224,7 +225,7 @@ describe('a running session with a global file', () => {
     expect(configEvents(h.session.getSnapshot().events).map((e) => [e.severity, e.message]).reverse()).toEqual([
       ['warn', 'Settings from .strayps.json: limits.staleSessionHours = 9'],
       ['warn', `Settings from ${global}: agents = vibe`],
-      ['warn', `${global}: limits.mcpSilenceTimeoutSec must be a number >= 1 (got 0), using 45`],
+      ['warn', `${global}: limits.mcpSilenceTimeoutSec must be a whole number >= 1 (got 0), using 45`],
     ]);
   });
 

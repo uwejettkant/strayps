@@ -94,7 +94,14 @@ describe('reloading a changed file', () => {
     writeJson(dir, { limits: { staleSessionHours: 30, mcpSilenceTimeoutSec: 0 } });
     const invalid = manager.reload();
     expect(invalid.applied).toBe(false);
-    expect(invalid.warnings).toEqual(['limits.mcpSilenceTimeoutSec must be a number >= 1 (got 0)']);
+    expect(invalid.warnings).toEqual(['limits.mcpSilenceTimeoutSec must be a whole number >= 1 (got 0)']);
+    expect(manager.getConfig()).toEqual(before);
+
+    // fractional values are rejected on reload too, never silently rounded down
+    writeJson(dir, { limits: { staleSessionHours: 1.5 } });
+    const fractional = manager.reload();
+    expect(fractional.applied).toBe(false);
+    expect(fractional.warnings).toEqual(['limits.staleSessionHours must be a whole number >= 1 (got 1.5)']);
     expect(manager.getConfig()).toEqual(before);
 
     writeJson(dir, { limits: [] });
