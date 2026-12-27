@@ -116,7 +116,7 @@ export function isAppOrTerminal(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): bool
   const rawName = (raw.name ?? '').trim();
   const cmd = (raw.cmd ?? '').trim();
   const { file: nameFile, args } = parseProcessCommand(raw);
-  const first = args[0] ?? '';
+  const first = args.at(0) ?? '';
 
   // Claude Code's native binary lives under .../claude-code/.../claude.app/Contents/MacOS/claude:
   // that is the coding agent, never Claude Desktop (/Applications/Claude.app).

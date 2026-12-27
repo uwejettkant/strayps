@@ -5,6 +5,7 @@ import { parseFootprintJson } from '../src/core/processes/memory.js';
 import {
   isClaudeCodeInstall,
   mcpIdentityParts,
+  parseProcessCommand,
   programCommand,
   programIdentity,
   programNames,
@@ -303,6 +304,33 @@ describe('program names from a command line', () => {
         cmd: 'npm exec some-mcp --cwd /work/vite',
       }),
     ).toEqual({ file: 'npm', program: 'npm', subcommand: 'exec' });
+  });
+
+  it('parses 300 KB trailing argument lists lazily without splitting the tail, and invalidates its cache on mutation', () => {
+    const bigTail = 'word '.repeat(60_000);
+    const row = {
+      name: 'node',
+      cmd: `node /opt/app/worker.js --payload ${bigTail}`,
+    };
+    const started = performance.now();
+    // Fresh objects simulate separate processes in a scan: eager splitting of 60,000 tokens each
+    // takes hundreds of milliseconds, while lazy prefix tokenization finishes in a few ms.
+    for (let i = 0; i < 30; i++) {
+      const fresh = { ...row };
+      expect(programNames(fresh)).toEqual(['node', 'worker']);
+      expect(mcpIdentityParts(fresh)).toEqual(['node', 'node', '/opt/app/worker.js']);
+      expect(isClaudeCodeInstall(fresh)).toBe(false);
+      expect(programCommand(fresh)).toEqual({ file: 'worker.js', program: 'worker', subcommand: '--payload' });
+    }
+    expect(performance.now() - started).toBeLessThan(150);
+
+    // Same object reference with updated name/cmd must not return stale cached results
+    const firstParsed = parseProcessCommand(row);
+    expect(parseProcessCommand(row)).toBe(firstParsed);
+    row.cmd = 'node /x/node_modules/.bin/mcp-server-git';
+    expect(parseProcessCommand(row)).not.toBe(firstParsed);
+    expect(programNames(row)).toEqual(['node', 'mcp-server-git']);
+    expect(mcpIdentityParts(row)).toEqual(['node', 'node', '/x/node_modules/.bin/mcp-server-git']);
   });
 });
 
