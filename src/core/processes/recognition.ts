@@ -255,6 +255,8 @@ export function findMcpClient(
     if (IGNORED_SYSTEM_PATTERNS.some((pattern) => text.toLowerCase().includes(pattern))) {
       return undefined;
     }
+    // An ancestor already recognized as an agent (e.g. `agents: ['yarn']`) is itself the client
+    if (categoryOf(cur) === 'agent') return cur;
     const launcher =
       programNames(ancestor).some((name) => LAUNCHER_NAMES.has(name)) ||
       isPackageLauncherProcess(ancestor);

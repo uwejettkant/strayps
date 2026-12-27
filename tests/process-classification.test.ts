@@ -2657,4 +2657,129 @@ describe('unlisted package-launcher wrappers', () => {
     expect(list.find((p) => p.pid === 421)?.wrappers).toBeUndefined();
     expect(list.find((p) => p.pid === 431)?.wrappers?.map((w) => w.pid)).toEqual([430]);
   });
+
+  it('drops stale cached footprint on PID reuse across the listed <-> wrapper boundary', async () => {
+    const t0 = 5_000_000;
+    // Direction 1: listed process (500 MB) exits and its PID is reused by a new wrapper within 15 s
+    const procs1: RawProcessInfo[] = [
+      agent(100, REPO, { rssKb: 100_000, etime: '02:00:00' }),
+      agent(250, OTHER, { rssKb: 200_000, etime: '02:00:00' }),
+    ];
+    const m1 = new ProcessMonitor({
+      rootDir: REPO,
+      selfPid: 999_999,
+      processLister: async () => procs1.map((p) => ({ ...p })),
+      memoryReader: async (pids) =>
+        new Map(pids.filter((pid) => pid === 250).map((pid) => [pid, 500 * 1024 * 1024])),
+    });
+    const a1 = await m1.scan(t0);
+    expect(a1.find((p) => p.pid === 250)).toMatchObject({ memoryMb: 500, memorySource: 'footprint' });
+
+    procs1.splice(
+      1,
+      1,
+      { pid: 250, ppid: 100, name: 'uvx', cmd: 'uvx mcp-server-fetch', rssKb: 12_288, etime: '00:01' },
+      { pid: 251, ppid: 250, name: 'python3', cmd: 'python3 /x/bin/mcp-server-fetch', rssKb: 20_480, etime: '00:01' },
+    );
+    const a2 = await m1.scan(t0 + 2_000);
+    expect(a2.find((p) => p.pid === 251)?.wrappers).toEqual([
+      { pid: 250, cmd: 'uvx mcp-server-fetch', memoryMb: 12, memorySource: 'rss' },
+    ]);
+
+    // Direction 2: wrapper (48 MB) exits and its PID is reused by a new listed agent within 15 s
+    const procs2: RawProcessInfo[] = [
+      agent(100, REPO, { rssKb: 100_000, etime: '02:00:00' }),
+      { pid: 260, ppid: 100, name: 'npm', cmd: 'npm exec dataforseo-mcp-server', rssKb: 10_000, etime: '02:00:00' },
+      mcp(261, 260, { rssKb: 12_000, etime: '02:00:00' }),
+    ];
+    const m2 = new ProcessMonitor({
+      rootDir: REPO,
+      selfPid: 999_999,
+      processLister: async () => procs2.map((p) => ({ ...p })),
+      memoryReader: async (pids) =>
+        new Map(pids.filter((pid) => pid === 260).map((pid) => [pid, 48 * 1024 * 1024])),
+    });
+    const b1 = await m2.scan(t0);
+    expect(b1.find((p) => p.pid === 261)?.wrappers).toEqual([
+      { pid: 260, cmd: 'npm exec dataforseo-mcp-server', memoryMb: 48, memorySource: 'footprint' },
+    ]);
+
+    procs2.splice(1, 2, agent(260, OTHER, { rssKb: 163_840, etime: '00:01' }));
+    const b2 = await m2.scan(t0 + 2_000);
+    expect(b2.find((p) => p.pid === 260)).toMatchObject({ category: 'agent', memoryMb: 160, memorySource: 'rss' });
+  });
+
+  it('stops findMcpClient at a configured agent named like a launcher instead of promoting its parent', async () => {
+    const { monitor } = setup([
+      { pid: 90, ppid: 1, pgid: 90, name: 'node', cmd: 'node /opt/supervisor.js', cwd: REPO, etime: '02:00:00' },
+      { pid: 91, ppid: 90, pgid: 90, name: 'node', cmd: 'node /opt/unrelated-worker.js', cwd: REPO, etime: '02:00:00' },
+      { pid: 100, ppid: 90, pgid: 100, name: 'yarn', cmd: 'yarn my-agent', cwd: OTHER, etime: '01:00:00' },
+      mcp(200, 100, { pgid: 100, etime: '01:00:00' }),
+    ]);
+    monitor.setAgentNames(['yarn']);
+    const list = await monitor.scan(5_000_000);
+    const byPid = new Map(list.map((p) => [p.pid, p]));
+    expect(byPid.has(90)).toBe(false);
+    expect(byPid.has(91)).toBe(false);
+    expect(byPid.get(100)).toMatchObject({ category: 'agent', detectedBy: 'setting' });
+    expect(byPid.get(200)).toMatchObject({ category: 'mcp', agentPid: 100 });
+  });
+
+  it('deduplicates ancestors on a racy wrapper PID cycle and flags orphaned bun x via orphanedVia', async () => {
+    const { monitor } = setup([
+      { pid: 1, ppid: 0, pgid: 1, name: '/sbin/launchd', cmd: '/sbin/launchd', etime: '20-00:00:00' },
+      // Racy cycle between two wrappers above a real MCP server
+      { pid: 200, ppid: 201, pgid: 50, name: 'npx', cmd: 'npx mcp-server-cycle', rssKb: 30_000, etime: '01:00:00' },
+      { pid: 201, ppid: 200, pgid: 50, name: 'npm', cmd: 'npm exec mcp-server-cycle', rssKb: 40_000, etime: '01:00:00' },
+      { pid: 202, ppid: 201, pgid: 50, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-cycle', rssKb: 20_000, etime: '01:00:00' },
+      // Orphaned `bun x` (recognized via isPackageLauncherProcess, absent from LAUNCHER_NAMES)
+      { pid: 210, ppid: 1, pgid: 50, name: 'bun', cmd: 'bun x @modelcontextprotocol/server-memory', rssKb: 35_000, etime: '01:00:00' },
+      { pid: 211, ppid: 210, pgid: 50, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-memory', rssKb: 20_000, etime: '01:00:00' },
+    ]);
+    const list = await monitor.scan(5_000_000);
+    const byPid = new Map(list.map((p) => [p.pid, p]));
+    expect(byPid.get(202)?.wrappers?.map((w) => w.pid)).toEqual([201, 200]);
+    expect(byPid.has(210)).toBe(false);
+    expect(byPid.get(211)).toMatchObject({ category: 'mcp', status: 'FROZEN', host: 'detached' });
+    expect(byPid.get(211)?.reason).toContain('the launcher that started it (bun, PID 210) lost its parent');
+    expect(byPid.get(211)?.wrappers?.map((w) => w.pid)).toEqual([210]);
+  });
+
+  it('omits a wrapper killed mid-scan while transitioning from listed to wrapper', async () => {
+    const procs: RawProcessInfo[] = [
+      agent(100, REPO, { etime: '01:00:00' }),
+      { pid: 250, ppid: 100, name: 'uvx', cmd: 'uvx mcp-server-fetch', etime: '01:00:00' },
+    ];
+    let releaseCwd: (() => void) | null = null;
+    let blockCwd = false;
+    const monitor = new ProcessMonitor({
+      rootDir: REPO,
+      selfPid: 999_999,
+      killGraceMs: 3000,
+      processLister: async () => procs.map((p) => ({ ...p })),
+      processKiller: () => true,
+      processAlive: () => true,
+      cwdResolver: async () => {
+        if (blockCwd) {
+          await new Promise<void>((resolve) => {
+            releaseCwd = resolve;
+          });
+        }
+        return new Map<number, string>();
+      },
+    });
+    await monitor.scan(5_000_000);
+    expect(monitor.isTracked(250)).toBe(true);
+
+    // Child spawns so scan 2 classifies 250 as a wrapper; user kills 250 while scan 2 awaits cwdResolver
+    procs.push({ pid: 251, ppid: 250, name: 'python3', cmd: 'python3 /x/bin/mcp-server-fetch', etime: '00:01' });
+    blockCwd = true;
+    const scan2 = monitor.scan(5_002_000);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(monitor.killProcess(250)).toBe(true);
+    releaseCwd!();
+    const list = await scan2;
+    expect(list.find((p) => p.pid === 251)?.wrappers).toBeUndefined();
+    monitor.stop();
+  });
 });

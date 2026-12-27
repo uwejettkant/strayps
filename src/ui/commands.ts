@@ -69,7 +69,9 @@ function describeForConfirmation(proc: MonitoredProcess): string {
 
 /** One line per unlisted wrapper in a kill confirmation: shown for memory, never signalled. */
 function describeWrapper(wrapper: ProcessWrapper): string {
-  return `PID ${wrapper.pid}  wrapper  ${sanitize(shortName(wrapper))}  ${formatMemory(wrapper.memoryMb, wrapper.memorySource !== 'footprint', 0)}  not signalled (usually exits with it)`;
+  // `(not signalled)` comes before the variable-length program name so narrow 80-column terminals
+  // never clip the notice under `ENDS WHEN YOU ANSWER y`
+  return `PID ${wrapper.pid}  wrapper (not signalled)  ${formatMemory(wrapper.memoryMb, wrapper.memorySource !== 'footprint', 0)}  ${sanitize(shortName(wrapper))}`;
 }
 
 const EXIT_WORDS = new Set(['exit', 'quit', 'q', ':q', 'stop', 'bye']);

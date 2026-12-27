@@ -48,8 +48,11 @@ export class ProcessActivityTracker {
   public readonly children: Map<number, { known: Set<number>; lastNewAt?: number }> = new Map();
   /** Footprint in bytes per PID from the last read, for processes still listed or wrapped. */
   public footprints: Map<number, number> = new Map();
-  /** Last seen elapsed seconds per active wrapper PID, to detect PID reuse between footprint reads. */
-  private readonly wrapperElapsedSec: Map<number, number> = new Map();
+  /**
+   * Last seen elapsed seconds per active PID (listed or wrapped), to detect PID reuse between
+   * footprint reads including across the listed <-> wrapper boundary.
+   */
+  private readonly footprintElapsedSec: Map<number, number> = new Map();
   private lastMemoryReadAt = -Infinity;
 
   constructor(options: ProcessActivityTrackerOptions) {
@@ -70,8 +73,8 @@ export class ProcessActivityTracker {
     for (const pid of this.footprints.keys()) {
       if (!activePids.has(pid)) this.footprints.delete(pid);
     }
-    for (const pid of this.wrapperElapsedSec.keys()) {
-      if (!activePids.has(pid)) this.wrapperElapsedSec.delete(pid);
+    for (const pid of this.footprintElapsedSec.keys()) {
+      if (!activePids.has(pid)) this.footprintElapsedSec.delete(pid);
     }
     if (this.memoryReader && now - this.lastMemoryReadAt >= MEMORY_READ_INTERVAL_MS) {
       this.lastMemoryReadAt = now;
@@ -90,18 +93,22 @@ export class ProcessActivityTracker {
    * dropping any stale cached footprint if the PID was reused since the last scan.
    */
   public measureWrapperMemory(raw: RawProcessInfo, now: number): { memoryMb: number; memorySource: MemorySource } {
-    const prevElapsed = this.wrapperElapsedSec.get(raw.pid);
+    this.dropFootprintIfPidReused(raw, now);
+    return this.resolveMemory(raw);
+  }
+
+  private dropFootprintIfPidReused(raw: RawProcessInfo, now: number): void {
+    const prevElapsed = this.footprintElapsedSec.get(raw.pid);
     const currentElapsed = raw.etime !== undefined ? parseElapsedTime(raw.etime).elapsedSec : undefined;
     const reused = prevElapsed !== undefined && currentElapsed !== undefined && currentElapsed + 2 < prevElapsed;
     if (reused && this.lastMemoryReadAt !== now) {
       this.footprints.delete(raw.pid);
     }
     if (currentElapsed !== undefined) {
-      this.wrapperElapsedSec.set(raw.pid, currentElapsed);
+      this.footprintElapsedSec.set(raw.pid, currentElapsed);
     } else {
-      this.wrapperElapsedSec.delete(raw.pid);
+      this.footprintElapsedSec.delete(raw.pid);
     }
-    return this.resolveMemory(raw);
   }
 
   private resolveMemory(raw: RawProcessInfo): { memoryMb: number; memorySource: MemorySource } {
@@ -138,6 +145,8 @@ export class ProcessActivityTracker {
       // A footprint read in this scan is the new process's own; an older one is not
       if (this.lastMemoryReadAt !== now) this.footprints.delete(raw.pid);
     }
+    // Also catches PID reuse across the wrapper -> listed boundary where `previous` is undefined
+    this.dropFootprintIfPidReused(raw, now);
 
     const { memoryMb, memorySource } = this.resolveMemory(raw);
     const existing = reusedPid ? undefined : previous;
@@ -178,7 +187,7 @@ export class ProcessActivityTracker {
     this.children.delete(pid);
     if (!options?.keepFootprint) {
       this.footprints.delete(pid);
-      this.wrapperElapsedSec.delete(pid);
+      this.footprintElapsedSec.delete(pid);
     }
   }
 

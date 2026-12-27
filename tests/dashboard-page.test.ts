@@ -647,6 +647,18 @@ describe('dashboard page', () => {
                 memoryMb: `<b>99</b>`,
                 memorySource: 'footprint',
               },
+              {
+                pid: Number.POSITIVE_INFINITY,
+                cmd: 'uvx inf-wrapper',
+                memoryMb: Number.POSITIVE_INFINITY,
+                memorySource: 'footprint',
+              },
+              {
+                pid: -5,
+                cmd: 'uvx neg-wrapper',
+                memoryMb: -10,
+                memorySource: 'footprint',
+              },
             ],
           },
         ],
@@ -656,9 +668,14 @@ describe('dashboard page', () => {
     expect(hostileMarkup).not.toContain('<img');
     expect(hostileMarkup).not.toContain('<b>');
     expect(hostileMarkup).not.toContain('alert(1); (');
+    expect(hostileMarkup).not.toContain('Infinity');
+    expect(hostileMarkup).not.toContain('-10.0 MB');
+    expect(hostileMarkup).not.toContain('PID -5');
     expect(hostileMarkup).not.toMatch(/[؜‎‏‪-‮⁦-⁩]/);
     expect(hostileMarkup).toContain('+ wrapper PID 0 (0.0 MB, not signalled): uvx &lt;img src=x');
     expect(hostileMarkup).toContain('?evil');
+    // Invalid/non-positive PIDs are excluded from wrapper metric counts
+    expect(getElementById('metric-mcp-mb').textContent).toBe('15 MB');
     // When no stale processes exist, monitored wrapper total still appears if wrappers exist
     api.renderStatus(
       stateWith({

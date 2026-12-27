@@ -454,7 +454,7 @@ export class ProcessMonitor extends EventEmitter {
     if (lookup.failed) this.emit('cwd-error', lookup.error);
     await this.activity.refreshFootprints([...memoryPids], memoryPids, now);
 
-    const wrappersByPid = this.formatWrappers(wrapperRawByPid, now);
+    const { wrappersByPid, activeWrapperPids } = this.formatWrappers(wrapperRawByPid, now);
 
     const scan: ScanContext = {
       now,
@@ -500,7 +500,7 @@ export class ProcessMonitor extends EventEmitter {
       this.reportStatusChange(monitored);
     }
 
-    this.forgetWhatIsGone(seenPids, wrapperPids, tree, heldAfterList);
+    this.forgetWhatIsGone(seenPids, activeWrapperPids, tree, heldAfterList);
     this.pauseController.refreshUnlistedTargets(tree, selfAncestors, listedAt);
     // With the list it belongs to: set while a scan waits, it paired a new tree with the old list
     this.lastScan = { at: listedAt, tree };
@@ -664,8 +664,11 @@ export class ProcessMonitor extends EventEmitter {
 
     for (const candidate of candidates.list) {
       const chain: RawProcessInfo[] = [];
+      const seen = new Set<number>([candidate.raw.pid]);
       let stoppedAt: number | undefined;
       for (const cur of tree.ancestors(candidate.raw.pid)) {
+        if (seen.has(cur)) break;
+        seen.add(cur);
         const above = tree.get(cur);
         if (!above || !isEligibleWrapper(above)) {
           stoppedAt = cur;
@@ -692,12 +695,19 @@ export class ProcessMonitor extends EventEmitter {
     return { rawByPid, wrapperPids };
   }
 
-  private formatWrappers(rawByPid: Map<number, RawProcessInfo[]>, now: number): Map<number, ProcessWrapper[]> {
+  private formatWrappers(
+    rawByPid: Map<number, RawProcessInfo[]>,
+    now: number,
+  ): { wrappersByPid: Map<number, ProcessWrapper[]>; activeWrapperPids: Set<number> } {
     const formattedByWrapperPid = new Map<number, ProcessWrapper>();
-    const result = new Map<number, ProcessWrapper[]>();
+    const wrappersByPid = new Map<number, ProcessWrapper[]>();
+    const activeWrapperPids = new Set<number>();
     for (const [procPid, raws] of rawByPid) {
       const list: ProcessWrapper[] = [];
       for (const raw of raws) {
+        // Re-check after async cwd/memory awaits: a wrapper killed while transitioning from listed
+        // must not appear in `wrappers` labeled as not signalled or keep its cached footprint
+        if (this.terminator.isTerminating(raw.pid)) continue;
         let formatted = formattedByWrapperPid.get(raw.pid);
         if (!formatted) {
           const { memoryMb, memorySource } = this.activity.measureWrapperMemory(raw, now);
@@ -709,11 +719,12 @@ export class ProcessMonitor extends EventEmitter {
           };
           formattedByWrapperPid.set(raw.pid, formatted);
         }
+        activeWrapperPids.add(raw.pid);
         list.push(formatted);
       }
-      if (list.length > 0) result.set(procPid, list);
+      if (list.length > 0) wrappersByPid.set(procPid, list);
     }
-    return result;
+    return { wrappersByPid, activeWrapperPids };
   }
 
   /**

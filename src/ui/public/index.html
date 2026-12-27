@@ -187,14 +187,24 @@
     // An observation (old, orphaned, silent), never a verdict that a process may be killed
     const isStaleOrFrozen = (p) => p.status === 'FROZEN' || p.status === 'STALE';
 
+    function safePid(value) {
+      const n = Number(value);
+      return Number.isInteger(n) && n > 0 ? n : 0;
+    }
+
+    function safeNonNeg(value) {
+      const n = Number(value);
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    }
+
     // "~" marks RSS, shown where the physical footprint (Activity Monitor's Memory) cannot be read
     function memoryOf(list, digits) {
-      const mb = list.reduce((sum, p) => sum + (Number(p.memoryMb) || 0), 0);
+      const mb = list.reduce((sum, p) => sum + safeNonNeg(p.memoryMb), 0);
       const approximate = list.some((p) => p.memorySource !== 'footprint');
       return (approximate ? '~' : '') + mb.toFixed(digits) + ' MB';
     }
 
-    // Deduplicated unlisted launcher wrappers across a process slice, by numeric PID
+    // Deduplicated unlisted launcher wrappers across a process slice, by positive integer PID
     function uniqueWrappers(list) {
       const seen = new Set();
       const out = [];
@@ -202,7 +212,7 @@
         if (!Array.isArray(p.wrappers)) continue;
         for (const w of p.wrappers) {
           if (!w || typeof w !== 'object') continue;
-          const pid = Number(w.pid) || 0;
+          const pid = safePid(w.pid);
           if (!pid || seen.has(pid)) continue;
           seen.add(pid);
           out.push(w);
@@ -382,7 +392,7 @@
             ? proc.wrappers
                 .filter((w) => w && typeof w === 'object')
                 .map((w) => {
-                  const wPid = Number(w.pid) || 0;
+                  const wPid = safePid(w.pid);
                   const wMem = memoryOf([w], 1);
                   return `<div class="text-[11px] text-[#8FA197] truncate" title="${esc(w.cmd)}">+ wrapper PID ${wPid} (${esc(wMem)}, not signalled): ${esc(w.cmd)}</div>`;
                 })
@@ -390,8 +400,8 @@
             : '';
 
           const mbDisplay = memoryOf([proc], 1);
-          const uptimeDisplay = proc.uptime || (Number(proc.silenceSec) || 0) + 's';
-          const pid = Number(proc.pid) || 0;
+          const uptimeDisplay = proc.uptime || safeNonNeg(proc.silenceSec) + 's';
+          const pid = safePid(proc.pid);
 
           return `
             <div class="px-3 py-2.5 rounded-lg border ${flagged ? 'bg-amber-950/10 border-amber-500/20' : 'border-[#16201B] hover:bg-[#0B0F0D]'} text-xs">
@@ -407,7 +417,7 @@
                 <div class="text-[#C9D6CE] truncate" title="${esc(proc.cmd)}">${esc(proc.cmd)}</div>
                 ${cwdLine}
                 <div class="text-[11px] text-[#8FA197]">
-                  Memory: <span class="text-[#F2F7F4] font-semibold">${esc(mbDisplay)}</span> · Age: <span class="text-[#C9D6CE]">${esc(uptimeDisplay)}</span> · CPU: ${(Number(proc.cpu) || 0).toFixed(1)}%
+                  Memory: <span class="text-[#F2F7F4] font-semibold">${esc(mbDisplay)}</span> · Age: <span class="text-[#C9D6CE]">${esc(uptimeDisplay)}</span> · CPU: ${safeNonNeg(proc.cpu).toFixed(1)}%
                 </div>
                 ${wrapperLines}
                 ${reasonLine}

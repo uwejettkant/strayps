@@ -339,6 +339,8 @@ describe('running commands against a session', () => {
         { pid: 321, ppid: 320, pgid: 50, name: 'python3', cmd: 'python3 /x/bin/mcp-server-fetch', rssKb: 20_480, etime: '02:00:00' },
         { pid: 330, ppid: 1, pgid: 330, name: 'npx', cmd: 'npx codex', rssKb: 40_960, etime: '02:00:00' },
         { pid: 331, ppid: 330, pgid: 330, name: 'codex', cmd: 'codex', cwd: OTHER, rssKb: 102_400, etime: '02:00:00' },
+        { pid: 340, ppid: 1, pgid: 50, name: 'uvx', cmd: `uvx /x/node_modules/.bin/very-long-mcp-server-wrapper-binary-name-${'x'.repeat(40)}`, rssKb: 40_960, etime: '02:00:00' },
+        { pid: 341, ppid: 340, pgid: 50, name: 'python3', cmd: 'python3 /x/bin/mcp-server-long', rssKb: 20_480, etime: '02:00:00' },
       ],
     });
     await h.monitor.scan();
@@ -347,7 +349,7 @@ describe('running commands against a session', () => {
     const killAgent = runCommand(h.session, parseCommand('kill 300'));
     expect(killAgent.confirm?.prompt).toBe('End PID 300 + 1 started (170 MB incl. 1 wrapper)?');
     expect(killAgent.confirm?.details?.join('\n')).toContain(
-      'PID 310  wrapper  npm  45 MB  not signalled (usually exits with it)',
+      'PID 310  wrapper (not signalled)  45 MB  npm',
     );
     expect(killAgent.confirm?.details?.join('\n')).not.toContain('sk-1234567890123456789012');
 
@@ -355,7 +357,7 @@ describe('running commands against a session', () => {
     const killMcp = runCommand(h.session, parseCommand('kill 321'));
     expect(killMcp.confirm?.prompt).toBe('Terminate PID 321 (60 MB incl. 1 wrapper)?');
     expect(killMcp.confirm?.details?.join('\n')).toContain(
-      'PID 320  wrapper  mcp-?]0;pwned??  40 MB  not signalled (usually exits with it)',
+      'PID 320  wrapper (not signalled)  40 MB  mcp-?]0;pwned??',
     );
     for (const line of [killMcp.confirm!.prompt, ...(killMcp.confirm!.details ?? [])]) {
       expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/);
@@ -365,11 +367,30 @@ describe('running commands against a session', () => {
     const killWrappedAgent = runCommand(h.session, parseCommand('kill 331'));
     expect(killWrappedAgent.confirm?.prompt).toBe('End PID 331 (140 MB incl. 1 wrapper)? Its agent session ends.');
     expect(killWrappedAgent.confirm?.details?.join('\n')).toContain(
-      'PID 330  wrapper  npx  40 MB  not signalled (usually exits with it)',
+      'PID 330  wrapper (not signalled)  40 MB  npx',
     );
 
+    // Long wrapper name still keeps "(not signalled)" visible on an 80-column confirmation screen
+    const killLongWrapper = runCommand(h.session, parseCommand('kill 341'));
+    const longFrame = renderFrame({
+      snapshot: h.session.getSnapshot(),
+      cols: 80,
+      rows: 24,
+      version: '9.9.9',
+      dashboardUrl: null,
+      demo: false,
+      input: '',
+      notice: null,
+      confirmPrompt: killLongWrapper.confirm!.prompt,
+      confirmDetails: killLongWrapper.confirm!.details,
+      overlay: null,
+      palette: createPalette(false),
+      now: Date.now(),
+    });
+    expect(longFrame.lines.join('\n')).toContain('PID 340  wrapper (not signalled)  40 MB');
+
     // All three confirmation prompts keep [y/N] visible on an 80-column terminal
-    for (const confirm of [killAgent.confirm!, killMcp.confirm!, killWrappedAgent.confirm!]) {
+    for (const confirm of [killAgent.confirm!, killMcp.confirm!, killWrappedAgent.confirm!, killLongWrapper.confirm!]) {
       const frame = renderFrame({
         snapshot: h.session.getSnapshot(),
         cols: 80,
