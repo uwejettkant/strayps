@@ -139,9 +139,11 @@ function summaryLines(
         ? `${Math.floor(seconds / 60)}m ${seconds % 60}s`
         : `${seconds}s`;
   const snapshot = session.getSnapshot();
+  const alertCount = n('process-alert');
+  const killedCount = n('process-killed');
   const lines = [
     `${palette.accent('strayps')} stopped after ${duration} — ${session.rootDir === null ? 'no current repository' : sanitize(tildify(session.rootDir))}`,
-    `  ${n('process-alert')} process alerts · ${n('process-killed')} processes terminated`,
+    `  ${alertCount} process alert${alertCount === 1 ? '' : 's'} · ${killedCount} process${killedCount === 1 ? '' : 'es'} terminated`,
   ];
   // The last alert may still say "Paused": without this line a person may think they are still held
   if (continuedOnExit.length > 0) {

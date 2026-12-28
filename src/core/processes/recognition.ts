@@ -4,6 +4,7 @@
 
 import {
   baseName,
+  claudeMcpServerMode,
   INTERPRETER,
   interpreterScript,
   isClaudeCodeInstall,
@@ -11,7 +12,6 @@ import {
   mcpIdentityParts,
   parseProcessCommand,
   programIdentity,
-  programLeadingArgs,
   programNames,
 } from './program-names.js';
 import type { ProcessTree } from './tree.js';
@@ -216,8 +216,7 @@ export function recognizeProcess(
  */
 function isClaudeMcpServerMode(raw: RawProcessInfo): boolean {
   if (!isClaudeCodeInstall(raw) && !programNames(raw).includes('claude')) return false;
-  const [arg1, arg2] = programLeadingArgs(raw);
-  return arg1 === '--claude-in-chrome-mcp' || (arg1 === 'mcp' && arg2 === 'serve');
+  return claudeMcpServerMode(raw) !== undefined;
 }
 
 /** An agent recognized by its program name: a built-in name, or one from the `agents` setting. */

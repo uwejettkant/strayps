@@ -13,7 +13,7 @@ strayps keeps no list of AI products. A process is a coding agent when one of th
 
 | # | How | `detectedBy` |
 | :--- | :--- | :--- |
-| 1 | Its program name is built in: `claude`, `codex`, `aider` (`BUILT_IN_AGENT_NAMES`), or its executable or interpreter script lies in a Claude Code install (`isClaudeCodeInstall`: `/claude-code/`, `anthropic.claude-code`, `/native-binary/claude`, never arguments such as `vim .../claude-code/README.md`) | `name` |
+| 1 | Its program name is built in: `claude`, `codex`, `aider` (`BUILT_IN_AGENT_NAMES`), or its executable or interpreter script lies in a Claude Code install (`isClaudeCodeInstall`: `/claude-code/`, `anthropic.claude-code`, `/native-binary/claude`, or `/claude-code-*/.../claude` for Claude Desktop's copy, never arguments such as `vim .../claude-code/README.md`) | `name` |
 | 2 | Its program name is in the `agents` setting of `.strayps.json` | `setting` |
 | 3 | It started an MCP server: the server's first ancestor that is not a launcher (shell, npm, npx, uvx, …) and not another MCP process | `mcp-client` |
 

@@ -4,6 +4,19 @@ All notable changes to `strayps` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Dependency ranges:** raised the minimum ranges in `package.json` to `@hono/node-server@^2.1.13` and `hono@^5.0.3` to match the security updates already resolved in `package-lock.json`.
+
+### Fixed
+
+- **Claude Code labels and macOS spaced paths:** Claude Code running in its MCP-server modes (`--claude-in-chrome-mcp`, `mcp serve`) is now shown by mode (`claude-code --claude-in-chrome-mcp`, `claude-code mcp serve`) instead of a truncated install path (`…/resources/native-bin...`), sessions started from Claude Desktop's `claude-code-*` copy are shortened to `claude-code`, and `kill` confirmations extract the executable filename rather than the first space-delimited segment (e.g. `Application`) for macOS paths containing spaces.
+- **`watch` during the first ten minutes (`staleUnknown`):** the full-screen terminal view, the `status` command inside a running `watch`, and the web dashboard now report how many processes older than `limits.staleSessionHours` cannot be judged as `STALE` yet (`stale not known yet for N (takes 10m)`), dimming `none seen` until the 10-minute window has elapsed; the full-screen metric grid also stacks into four rows automatically whenever a wide `LEFT BEHIND` cell would push `PAUSED` past the right edge.
+- **Dashboard selection indicator:** when live updates to the activity log or process list are deferred while text inside it is selected, the list subtitle now shows `waits while text in it is selected` in amber without shifting layout.
+- **Shutdown summary wording:** fixed singular/plural grammar (`1 process alert`, `1 process terminated`) in the exit summary line.
+
 ## [0.1.3] - 2026-12-28
 
 ### Changed

@@ -20,6 +20,7 @@ interface FakeElement {
   attributes: Record<string, string>;
   /** Set by the script; a stand-in element starts without it (undefined), like a missing attribute. */
   hidden?: boolean;
+  style: Record<string, string>;
   contains: (node: unknown) => boolean;
 }
 
@@ -78,6 +79,7 @@ function loadDashboard() {
         this.open = false;
       },
       classList: { toggle() {}, add() {}, remove() {} },
+      style: {},
     };
     return el;
   };
@@ -433,6 +435,39 @@ describe('dashboard page', () => {
     expect(getElementById('activity-list').innerHTML).toContain('No activity yet');
   });
 
+  it('says for how many processes stale is not known yet, instead of "none seen" alone', () => {
+    // Audit of 28.12.2026: for its first ten minutes strayps watch said "none seen" of
+    // sessions that it called STALE right after
+    const { api, getElementById } = loadDashboard();
+    const old = (pid: number, extra: Record<string, unknown> = {}) => ({
+      pid,
+      status: 'IDLE',
+      category: 'agent',
+      cmd: 'claude',
+      memoryMb: 100,
+      memorySource: 'footprint',
+      cpu: 0,
+      inWatchedRepo: false,
+      ...extra,
+    });
+    const text = () => getElementById('metric-frozen').textContent;
+
+    api.renderStatus(stateWith({ processes: [old(10, { staleUnknown: true }), old(11, { staleUnknown: true }), old(12)] }));
+    expect(getElementById('metric-procs').textContent).toBe('0');
+    expect(text()).toBe('none seen · stale not known yet for 2 (takes 10m) · 300 MB monitored');
+
+    // Next to what is known already
+    api.renderStatus(stateWith({ processes: [old(10, { staleUnknown: true }), old(11, { status: 'FROZEN' }), old(12)] }));
+    expect(getElementById('metric-procs').textContent).toBe('1');
+    expect(text()).toBe('stale/frozen · 100 MB · stale not known yet for 1 (takes 10m)');
+
+    // Watched long enough: the note goes; a value that is not `true` never counts
+    api.renderStatus(stateWith({ processes: [old(10, { status: 'STALE' }), old(11, { staleUnknown: 'yes' }), old(12)] }));
+    expect(text()).toBe('stale/frozen · 100 MB');
+    api.renderStatus(stateWith({ processes: [old(12)] }));
+    expect(text()).toBe('none seen · 100 MB monitored');
+  });
+
   it('uses valid pill padding classes and singular/plural for the event count badge', () => {
     expect(html).not.toContain('py-0.2');
     const { api, getElementById } = loadDashboard();
@@ -563,6 +598,68 @@ describe('dashboard page', () => {
     });
     expect(procList.innerHTML).not.toContain('<img');
     expect(procList.innerHTML).toContain('&lt;img src=x');
+  });
+
+  it('says in the heading of a list that it waits while text in it is selected', () => {
+    // Audit of 28.12.2026: with text selected the rows stood still without a word, while
+    // the numbers above them went on
+    // Not "paused" or "held": those are words for processes in this tool. The note lies over the
+    // line that says what the list is, so the heading keeps its height
+    for (const id of ['process-list', 'activity-list']) {
+      expect(html).toMatch(
+        new RegExp(
+          `<p class="relative [^"]*">\\s*<span id="${id}-about">[^<]+</span>\\s*<span id="${id}-waits" class="absolute inset-0 [^"]*"[^>]*\\shidden>waits while text in it is selected</span>\\s*</p>`,
+        ),
+      );
+    }
+    const { api, getElementById, setSelection } = loadDashboard();
+    const selectedIn = (id: string, isCollapsed = false) =>
+      setSelection({
+        isCollapsed,
+        rangeCount: 1,
+        getRangeAt: () => ({ startContainer: { parentId: id }, endContainer: { parentId: id } }),
+      });
+    const row = (memoryMb: number) => ({ pid: 10, status: 'ACTIVE', category: 'agent', cmd: 'claude', memoryMb, cpu: 1, inWatchedRepo: true });
+    const event = (id: string) => ({ id, type: 'process-alert', severity: 'warn', timestamp: 0, message: `event ${id}` });
+    const held = () => [getElementById('process-list-waits').hidden, getElementById('activity-list-waits').hidden];
+    const aboutShown = () => ['process-list-about', 'activity-list-about'].map((id) => getElementById(id).style.visibility !== 'hidden');
+
+    api.renderStatus(stateWith({ events: [event('1')], processes: [row(50)] }));
+    expect(held()).toEqual([true, true]);
+
+    // Selected, but nothing new to show: nothing waits
+    selectedIn('process-list');
+    api.renderStatus(stateWith({ events: [event('1')], processes: [row(50)] }));
+    expect(held()).toEqual([true, true]);
+
+    // A new row waits for the selection; the other list is written as before
+    api.renderStatus(stateWith({ events: [event('2'), event('1')], processes: [row(51)] }));
+    expect(held()).toEqual([false, true]);
+    expect(aboutShown()).toEqual([false, true]);
+    expect(getElementById('process-list').innerHTML).toContain('>~50.0 MB<');
+    expect(getElementById('activity-list').innerHTML).toContain('event 2');
+
+    // The state the list shows comes back: nothing waits any more
+    api.renderStatus(stateWith({ events: [event('2'), event('1')], processes: [row(50)] }));
+    expect(held()).toEqual([true, true]);
+
+    // The selection ends: the waiting rows are written, and the note goes
+    api.renderStatus(stateWith({ events: [event('2'), event('1')], processes: [row(52)] }));
+    expect(held()).toEqual([false, true]);
+    selectedIn('process-list', true);
+    expect(held()).toEqual([true, true]);
+    expect(getElementById('process-list').innerHTML).toContain('>~52.0 MB<');
+
+    // The same for the activity log
+    selectedIn('activity-list');
+    api.renderStatus(stateWith({ events: [event('3'), event('2'), event('1')], processes: [row(53)] }));
+    expect(held()).toEqual([true, false]);
+    expect(getElementById('activity-list').innerHTML).not.toContain('event 3');
+    expect(aboutShown()).toEqual([true, false]);
+    selectedIn('activity-list', true);
+    expect(held()).toEqual([true, true]);
+    expect(aboutShown()).toEqual([true, true]);
+    expect(getElementById('activity-list').innerHTML).toContain('event 3');
   });
 
   it('shows deduplicated wrapper memory in metrics and escaped wrapper lines on process cards', () => {

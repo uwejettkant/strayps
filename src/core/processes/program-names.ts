@@ -66,8 +66,15 @@ const LAUNCHER_VALUE_FLAGS = new Set([
   '--node-options',
 ]);
 
-/** Claude Code install paths, matched only against the executable or interpreter script. */
-const CLAUDE_CODE_INSTALL = /\/claude-code\/|anthropic\.claude-code|\/native-binary\/claude(?:$|\/)/i;
+/**
+ * Claude Code install paths, matched only against the executable or interpreter script. The last
+ * form is the copy the Claude desktop app starts its sessions from (seen on 28.12.2026:
+ * `…/Claude/claude-code-fixed/a/claude.app/Contents/MacOS/claude`): a program file named `claude`
+ * below a directory whose name starts with `claude-code-`. Such a file is an agent by its name
+ * already, so this form changes what the row is called, never what is listed.
+ */
+const CLAUDE_CODE_INSTALL =
+  /\/claude-code\/|anthropic\.claude-code|\/native-binary\/claude(?:$|\/)|\/claude-code-[^/]+\/(?:[^/]+\/)*claude$/i;
 /** Standard Unix bin paths never contain spaces, so never scan past them into relative arguments. */
 const STANDARD_BIN_PATH = /^\/(?:usr\/(?:local\/)?s?bin|s?bin|opt\/homebrew\/s?bin)\/[^/\s]+$/i;
 const SCRIPT_FILE_EXT = /\.(?:m?js|cjs|m?ts|cts|py|rb)$/i;
@@ -527,6 +534,19 @@ export function programLeadingArgs(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): [
   const argStart = INTERPRETER.test(firstBase) ? interpreterScript(args)?.index : 0;
   if (argStart === undefined) return [];
   return [args.at(argStart + 1), args.at(argStart + 2)];
+}
+
+/**
+ * The MCP-server mode a Claude process runs in, in the words of its own command line
+ * (`--claude-in-chrome-mcp`, `mcp serve`), or undefined: then it is a session. A narrow closed list
+ * (maintainer decision, 27.12.2026), read only from the immediate leading argument position, so
+ * prompts and later flags never match. The caller checks that the program is Claude Code.
+ */
+export function claudeMcpServerMode(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): string | undefined {
+  const [arg1, arg2] = programLeadingArgs(raw);
+  if (arg1 === '--claude-in-chrome-mcp') return arg1;
+  if (arg1 === 'mcp' && arg2 === 'serve') return 'mcp serve';
+  return undefined;
 }
 
 /**

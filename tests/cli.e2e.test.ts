@@ -173,7 +173,10 @@ describe('strayps CLI', () => {
     expect(await run.exit).toEqual({ code: 0, signal: null });
     expect(run.output()).toContain('Shutting down strayps (command)');
     expect(run.output()).toMatch(/strayps stopped after \d+s/);
-    expect(run.output()).toMatch(/\d+ process alerts · \d+ processes terminated/);
+    // "1 process alerts" was printed for a single alert: the noun follows the count
+    expect(run.output()).toMatch(
+      /  (?:1 process alert|(?:0|[2-9]|\d{2,}) process alerts) · (?:1 process|(?:0|[2-9]|\d{2,}) processes) terminated/,
+    );
     expect(run.output()).not.toMatch(/file edits|protected-file|checkpoint/);
   });
 

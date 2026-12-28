@@ -284,8 +284,9 @@ export function formatStatusReport(
   { oneScan = false }: { oneScan?: boolean } = {},
 ): string[] {
   const totals = processTotals(snapshot.processes, 1);
-  const unknown = oneScan ? snapshot.processes.filter((p) => p.staleUnknown).length : 0;
-  const counted = unknown > 0 ? 'frozen' : 'stale/frozen';
+  const unknown = staleUnknownCount(snapshot.processes);
+  // A running watch counts what is stale by now, next to what it cannot tell yet
+  const counted = oneScan && unknown > 0 ? 'frozen' : 'stale/frozen';
   const repo =
     snapshot.rootDir === null
       ? [`  Repo:        none. ${NO_REPOSITORY_NOTICE}`, `               ${NO_REPOSITORY_HINT}`]
@@ -301,17 +302,39 @@ export function formatStatusReport(
   const lines = [
     ...repo,
     `  Processes:   ${totals.count} monitored (${totals.total}${wrapperSuffix}) · ${totals.staleCount} ${counted} (${totals.stale}${staleWrapperSuffix})`,
-    ...(unknown > 0 ? staleUnknownLines(unknown, snapshot.config.limits.staleSessionHours) : []),
+    ...(unknown > 0 ? staleUnknownLines(unknown, snapshot.config.limits.staleSessionHours, oneScan) : []),
     '',
     ...formatProcessTable(snapshot.processes, palette, width, snapshot.rootDir !== null),
   ];
   return lines;
 }
 
-function staleUnknownLines(count: number, staleSessionHours: number): string[] {
-  const [processes, what] = count === 1 ? ['process', 'whether it is idle'] : ['processes', 'which of them are idle'];
-  return [
-    `  Stale:       not known for ${count} ${processes} older than ${staleSessionHours} h.`,
-    `               strayps watch tells after ${STALE_QUIET_SEC / 60} minutes ${what}.`,
-  ];
+/**
+ * How many processes are old enough to be stale but were not watched for the quiet window yet
+ * (`MonitoredProcess.staleUnknown`). For its first ten minutes `strayps watch` said "none seen"
+ * and "0 stale/frozen" of them, in the terminal and on the dashboard (audit, 28.12.2026).
+ */
+export function staleUnknownCount(processes: MonitoredProcess[]): number {
+  return processes.filter((p) => p.staleUnknown).length;
+}
+
+/** The same in a few words for a line of numbers; empty when every process is judged. */
+export function staleUnknownNote(processes: MonitoredProcess[]): string {
+  const count = staleUnknownCount(processes);
+  return count > 0 ? `stale not known yet for ${count} (takes ${STALE_QUIET_SEC / 60}m)` : '';
+}
+
+function staleUnknownLines(count: number, staleSessionHours: number, oneScan: boolean): string[] {
+  const [processes, what, them] =
+    count === 1 ? ['process', 'whether it is idle', 'it'] : ['processes', 'which of them are idle', 'them'];
+  // A running watch sends nobody to strayps watch: it says when it will know
+  return oneScan
+    ? [
+        `  Stale:       not known for ${count} ${processes} older than ${staleSessionHours} h.`,
+        `               strayps watch tells after ${STALE_QUIET_SEC / 60} minutes ${what}.`,
+      ]
+    : [
+        `  Stale:       not known yet for ${count} ${processes} older than ${staleSessionHours} h.`,
+        `               Known once strayps has watched ${them} for ${STALE_QUIET_SEC / 60} minutes.`,
+      ];
 }
