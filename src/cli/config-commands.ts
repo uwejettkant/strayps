@@ -23,9 +23,21 @@ export interface ConfigCommandDeps {
   fail: (message: string) => never;
 }
 
+function stringifyUntrusted(value: unknown): string {
+  if (value === null || typeof value !== 'object') return String(value);
+  try {
+    return JSON.stringify(value) ?? '';
+  } catch {
+    return '[object]';
+  }
+}
+
 /** A value for the terminal; it may come from `.strayps.json`, so it is untrusted text. */
 function displayValue(value: unknown): string {
-  return sanitize(Array.isArray(value) ? value.join(', ') : String(value));
+  if (Array.isArray(value)) {
+    return sanitize(value.length > 0 ? value.map(stringifyUntrusted).join(', ') : 'none');
+  }
+  return sanitize(stringifyUntrusted(value));
 }
 
 function effectiveValue(manager: ConfigManager, key: ConfigKey): string {
@@ -89,8 +101,7 @@ export function runConfigShow(dir: string, deps: ConfigCommandDeps): void {
   const globalPath = sanitize(tildify(manager.globalConfigPath ?? defaultGlobalConfigPath()));
   const palette = createPalette(shouldUseColor(process.stdout), supportsTruecolor());
   const sources = manager.getSources();
-  const hasRepoFile = manager.hasConfigFile();
-  const hasGlobalFile = manager.hasGlobalConfigFile();
+  const { repo: repoState, global: globalState } = manager.getFileStates();
   const lines: string[] = [
     '',
     rootDir === null
@@ -99,16 +110,20 @@ export function runConfigShow(dir: string, deps: ConfigCommandDeps): void {
   ];
   if (rootDir !== null) {
     lines.push(
-      hasRepoFile
+      repoState === 'ok'
         ? `  ${CONFIG_FILENAME} found; values marked (repo) come from it.`
-        : `  No ${CONFIG_FILENAME} in this repository.`,
+        : repoState === 'invalid'
+          ? `  ${CONFIG_FILENAME} found, but could not be read (see problems below); none of its values apply.`
+          : `  No ${CONFIG_FILENAME} in this repository.`,
     );
   }
   lines.push(
-    hasGlobalFile
+    globalState === 'ok'
       ? `  Global settings ${globalPath} found; values marked (global) come from it${rootDir === null ? '' : ' where the repository file does not set them'}.`
-      : `  No global settings file (${globalPath}).`,
-    hasRepoFile || hasGlobalFile ? '  All other values are built-in defaults.' : '  Every value is a built-in default.',
+      : globalState === 'invalid'
+        ? `  Global settings ${globalPath} could not be read (see problems below); none of its values apply.`
+        : `  No global settings file (${globalPath}).`,
+    repoState === 'ok' || globalState === 'ok' ? '  All other values are built-in defaults.' : '  Every value is a built-in default.',
   );
   const legacy = rootDir === null ? null : legacyConfigNotice(rootDir);
   if (legacy) lines.push(palette.warn(`  ${legacy}`));

@@ -16,6 +16,7 @@ import {
   tildify,
   truncate,
   truncateStart,
+  uniqueWrappers,
   whereLabel,
 } from './format.js';
 
@@ -96,27 +97,36 @@ export interface Frame {
   hiddenConfirmDetails: number;
 }
 
+function wrapperParen(count: number, total: string): string {
+  return count > 0 ? ` (+${total} in ${count} wrapper${count === 1 ? '' : 's'})` : '';
+}
+
 function metricCells(view: FrameView): Seg[][] {
   const { snapshot, palette: p } = view;
   const totals = processTotals(snapshot.processes);
   const agents = snapshot.processes.filter((proc) => proc.category === 'agent');
   const mcp = snapshot.processes.filter((proc) => proc.category === 'mcp');
+  const agentWrappers = uniqueWrappers(agents);
+  const mcpWrappers = uniqueWrappers(mcp);
   const paused = snapshot.processes.filter((proc) => proc.paused).length;
 
   const agentCell: Seg[] = [
     seg(' AGENTS     ', p.dim),
     seg(`${agents.length} session${agents.length === 1 ? '' : 's'}`, p.strong),
-    seg(`  ${sumMemory(agents)}`, p.dim),
+    seg(`  ${sumMemory(agents)}${wrapperParen(agentWrappers.length, sumMemory(agentWrappers))}`, p.dim),
   ];
   const mcpCell: Seg[] = [
     seg(' MCP        ', p.dim),
     seg(`${mcp.length} server${mcp.length === 1 ? '' : 's'}`, p.strong),
-    seg(`  ${sumMemory(mcp)}`, p.dim),
+    seg(`  ${sumMemory(mcp)}${wrapperParen(mcpWrappers.length, sumMemory(mcpWrappers))}`, p.dim),
   ];
   const leftCell: Seg[] = [
     seg(' LEFT BEHIND', p.dim),
     totals.staleCount > 0
-      ? seg(` ${totals.staleCount} stale/frozen · ${totals.stale}`, p.warn)
+      ? seg(
+          ` ${totals.staleCount} stale/frozen · ${totals.stale}${wrapperParen(totals.staleWrapperCount, totals.staleWrapperTotal)}`,
+          p.warn,
+        )
       : seg(' none seen', p.ok),
   ];
   const pausedCell: Seg[] = [
@@ -236,11 +246,15 @@ function splitRows(view: FrameView, room: number): { activity: number; processes
 function processOverlayRows(view: FrameView, available: number): Seg[][] {
   const p = view.palette;
   const totals = processTotals(view.snapshot.processes);
+  const staleWrapperNote =
+    totals.staleWrapperCount > 0
+      ? ` + ${totals.staleWrapperTotal} in ${totals.staleWrapperCount} wrapper${totals.staleWrapperCount === 1 ? '' : 's'}`
+      : '';
   const rows: Seg[][] = [
     [
       seg(' ALL PROCESSES', p.strong),
       seg(
-        `  ${totals.count} monitored · ${totals.total} · ${totals.staleCount} stale/frozen (${totals.stale})`,
+        `  ${totals.count} monitored · ${totals.total}${wrapperParen(totals.wrapperCount, totals.wrapperTotal)} · ${totals.staleCount} stale/frozen (${totals.stale}${staleWrapperNote})`,
         p.dim,
       ),
     ],
@@ -414,7 +428,7 @@ export function renderFrame(view: FrameView): Frame {
     body.push([seg('')]);
     body.push([
       seg(' PROCESSES', p.strong),
-      seg(`  ${totals.count} monitored · ${totals.total}`, p.dim),
+      seg(`  ${totals.count} monitored · ${totals.total}${wrapperParen(totals.wrapperCount, totals.wrapperTotal)}`, p.dim),
     ]);
     body.push(...processRows(view, procRowCount));
   }

@@ -378,7 +378,8 @@ async function runStatus(dir: string): Promise<void> {
 export function statusOutput(snapshot: StatusSnapshot, palette: Palette, width: number): string {
   const failure = statusScanFailure(snapshot);
   if (failure) throw new CliError(failure);
-  return `\n${palette.accent('strayps status')}\n${formatStatusReport(snapshot, palette, width).join('\n')}\n\n`;
+  const report = formatStatusReport(snapshot, palette, width, { oneScan: true });
+  return `\n${palette.accent('strayps status')}\n${report.join('\n')}\n\n`;
 }
 
 /**
@@ -431,7 +432,7 @@ export function createCliProgram(): Command {
 
   program
     .command('status')
-    .description('Print a one-time table of active, standby, and stale agent/MCP processes')
+    .description('Print a one-time table of the coding agents and MCP servers and the status one scan can tell')
     .argument('[dir]', 'Directory whose repository counts as the current one', '.')
     .action((dir: string) => runStatus(dir));
 

@@ -381,7 +381,7 @@ describe('strayps CLI', () => {
     await run.waitFor(READY);
     await run.waitFor('"mode" no longer exists and is ignored');
     expect(run.output()).toContain('"protectedFiles" no longer exists and is ignored');
-    expect(run.output()).toContain('limits.staleSessionHours must be a number >= 1 (got -1), using 6');
+    expect(run.output()).toContain('limits.staleSessionHours must be a whole number >= 1 (got -1), using 6');
     expect(run.output()).toContain('stale after 6h');
     run.child.kill('SIGINT');
     await run.exit;
@@ -451,6 +451,16 @@ describe('strayps config', () => {
     expect(withFile.output()).toMatch(/limits\.staleSessionHours = 20 {2}\(repo\)/);
     expect(withFile.output()).toMatch(/limits\.mcpSilenceTimeoutSec = 45 {2}\(default\)/);
     expect(withFile.output()).toContain('limits.maxFilesWarn is not a known setting and is ignored');
+
+    // A symlinked or broken .strayps.json must not claim values marked (repo) come from it
+    const linked = makeRepoDir();
+    fs.symlinkSync('missing-target.json', configFile(linked));
+    const showLinked = runCli(['config', linked]);
+    expect(await showLinked.exit).toEqual({ code: 0, signal: null });
+    expect(showLinked.output()).toContain('.strayps.json found, but could not be read (see problems below); none of its values apply.');
+    expect(showLinked.output()).not.toContain('values marked (repo) come from it');
+    expect(showLinked.output()).toContain('Every value is a built-in default.');
+    expect(showLinked.output()).toContain('symbolic link');
   });
 
   it('sets and removes one value at a time and keeps the rest of the file', async () => {
@@ -470,6 +480,25 @@ describe('strayps config', () => {
     await run('set', 'AGENTS', 'vibe, opencode');
     expect(await run('set', 'limits.staleSessionHours', '25')).toContain('Updated');
     expect(JSON.parse(read(dir, '.strayps.json'))).toEqual({ agents: ['vibe', 'opencode'], limits: { staleSessionHours: 25 } });
+
+    // Replacing an empty agents list (as written by `strayps init`) says "(was none)", not "(was )"
+    writeFiles(dir, { '.strayps.json': JSON.stringify({ agents: [], limits: { staleSessionHours: 25 } }) });
+    const fromEmpty = await run('set', 'agents', 'vibe');
+    expect(fromEmpty).toContain('agents = vibe (was none)');
+    expect(fromEmpty).not.toContain('(was )');
+
+    // Poisoned JSON objects (null-prototype-like `{toString: null, valueOf: null}`) must not throw TypeError
+    writeFiles(dir, {
+      '.strayps.json': JSON.stringify({
+        agents: [{ toString: null, valueOf: null }],
+        limits: { staleSessionHours: { toString: null, valueOf: null } },
+      }),
+    });
+    const fromPoisonedAgents = await run('set', 'agents', 'vibe');
+    expect(fromPoisonedAgents).toContain('agents = vibe (was {"toString":null,"valueOf":null})');
+    const fromPoisonedLimit = await run('set', 'staleSessionHours', '25');
+    expect(fromPoisonedLimit).toContain('limits.staleSessionHours = 25 (was {"toString":null,"valueOf":null})');
+    await run('set', 'AGENTS', 'vibe, opencode');
 
     expect(await run('unset', 'staleSessionHours')).toContain('Removed limits.staleSessionHours');
     // an empty "limits" object is removed with its last key
@@ -773,15 +802,20 @@ describe('strayps outside a repository', () => {
 
     const init = runCli(['init', '--global', '--force', outside]);
     const set = runCli(['config', 'set', '--global', 'agents', 'vibe', '-C', outside]);
-    const results = await Promise.all([init.exit, set.exit]);
+    const show = runCli(['config', outside]);
+    const results = await Promise.all([init.exit, set.exit, show.exit]);
     expect(results).toEqual([
       { code: 1, signal: null },
       { code: 1, signal: null },
+      { code: 0, signal: null },
     ]);
     expect(fs.existsSync(victim), 'the linked repository keeps its file').toBe(true);
     expect(fs.readFileSync(victim, 'utf-8')).toBe('{"keep":true}\n');
     expect(init.output()).toContain('is a symbolic link');
     expect(set.output()).toContain('is a symbolic link');
+    expect(show.output()).toContain(`Global settings ${globalFile()} could not be read (see problems below); none of its values apply.`);
+    expect(show.output()).not.toContain('values marked (global) come from it');
+    expect(show.output()).toContain('Every value is a built-in default.');
   });
 
   it('applies edits to the global file while watching, and logs them as warnings', async () => {

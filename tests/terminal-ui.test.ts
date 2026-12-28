@@ -20,7 +20,9 @@ import {
 } from '../src/ui/format.js';
 import { ConfigManager } from '../src/core/config.js';
 import { ProcessMonitor } from '../src/core/process-monitor.js';
-import { MonitorSession } from '../src/core/session.js';
+import { STALE_QUIET_SEC } from '../src/core/processes/classify.js';
+import type { RawProcessInfo } from '../src/core/processes/types.js';
+import { MonitorSession, type StatusSnapshot } from '../src/core/session.js';
 import { CliError, statusOutput, stopWaiting, terminationWaitLine } from '../src/program.js';
 import { PlainReporter } from '../src/ui/plain.js';
 import { type FrameView, renderFrame, TerminalUI } from '../src/ui/terminal.js';
@@ -283,6 +285,134 @@ describe('running commands against a session', () => {
       message: 'Sent SIGTERM to PID 300 and the 5 processes it started; PID 306 was not in the confirmation and keeps running',
     });
     expect(h.kills.map((k) => k.pid).sort()).toEqual([300, 301, 302, 303, 304, 305]);
+  });
+
+  it('does not announce Claude Code MCP server modes as agent sessions in the kill confirmation', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 500, ppid: 1, pgid: 500, name: 'Code', cmd: '/Applications/Visual Studio Code.app/Contents/MacOS/Code' },
+        {
+          pid: 501,
+          ppid: 500,
+          pgid: 500,
+          name: 'Code Helper (Plugin)',
+          cmd: '/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)',
+        },
+        {
+          pid: 601,
+          ppid: 501,
+          pgid: 500,
+          name: '/Users/dev/.vscode/extensions/anthropic.claude-code-2.1.353/resources/native-binary/claude',
+          cmd: '/Users/dev/.vscode/extensions/anthropic.claude-code-2.1.353/resources/native-binary/claude --claude-in-chrome-mcp',
+          cwd: OTHER,
+          rssKb: 30_000,
+          etime: '01-20:00:00',
+        },
+        { pid: 602, ppid: 501, pgid: 500, name: 'claude', cmd: 'claude mcp serve', cwd: OTHER, rssKb: 25_000, etime: '01:00:00' },
+        // Counter-direction: a real session still announces that its agent session ends
+        { pid: 603, ppid: 501, pgid: 500, name: 'claude', cmd: 'claude -p "debug --claude-in-chrome-mcp"', cwd: OTHER, rssKb: 100_000, etime: '01:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+
+    const killBridge = runCommand(h.session, parseCommand('kill 601'));
+    expect(killBridge.confirm?.prompt).not.toContain('agent session');
+    expect(killBridge.confirm?.details?.[0]).toContain('PID 601  mcp');
+
+    const killServe = runCommand(h.session, parseCommand('kill 602'));
+    expect(killServe.confirm?.prompt).not.toContain('agent session');
+    expect(killServe.confirm?.details?.[0]).toContain('PID 602  mcp');
+
+    const killAgent = runCommand(h.session, parseCommand('kill 603'));
+    expect(killAgent.confirm?.prompt).toContain('Its agent session ends.');
+    expect(killAgent.confirm?.details?.[0]).toContain('PID 603  agent');
+  });
+
+  it('names unlisted wrappers and their memory in kill confirmations without signalling them, sanitizing hostile commands', async () => {
+    const hostile = '\u001b]0;pwned\u0007\u202e';
+    const h = createHarness({
+      procs: [
+        { pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, rssKb: 102_400, etime: '02:00:00' },
+        { pid: 310, ppid: 300, name: 'npm', cmd: `npm exec dataforseo-mcp-server --token=sk-1234567890123456789012`, rssKb: 46_080, etime: '02:00:00' },
+        { pid: 311, ppid: 310, name: 'node', cmd: 'node /x/node_modules/.bin/dataforseo-mcp-server', rssKb: 25_600, etime: '02:00:00' },
+        { pid: 320, ppid: 1, pgid: 50, name: 'uvx', cmd: `uvx /x/node_modules/.bin/mcp-${hostile}`, rssKb: 40_960, etime: '02:00:00' },
+        { pid: 321, ppid: 320, pgid: 50, name: 'python3', cmd: 'python3 /x/bin/mcp-server-fetch', rssKb: 20_480, etime: '02:00:00' },
+        { pid: 330, ppid: 1, pgid: 330, name: 'npx', cmd: 'npx codex', rssKb: 40_960, etime: '02:00:00' },
+        { pid: 331, ppid: 330, pgid: 330, name: 'codex', cmd: 'codex', cwd: OTHER, rssKb: 102_400, etime: '02:00:00' },
+        { pid: 340, ppid: 1, pgid: 50, name: 'uvx', cmd: `uvx /x/node_modules/.bin/very-long-mcp-server-wrapper-binary-name-${'x'.repeat(40)}`, rssKb: 40_960, etime: '02:00:00' },
+        { pid: 341, ppid: 340, pgid: 50, name: 'python3', cmd: 'python3 /x/bin/mcp-server-long', rssKb: 20_480, etime: '02:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+
+    // Agent session with 1 child + 1 wrapper
+    const killAgent = runCommand(h.session, parseCommand('kill 300'));
+    expect(killAgent.confirm?.prompt).toBe('End PID 300 + 1 started (170 MB incl. 1 wrapper)?');
+    expect(killAgent.confirm?.details?.join('\n')).toContain(
+      'PID 310  wrapper (not signalled)  45 MB  npm',
+    );
+    expect(killAgent.confirm?.details?.join('\n')).not.toContain('sk-1234567890123456789012');
+
+    // Single orphaned MCP server with 1 wrapper (hostile .bin target in shortName is sanitized)
+    const killMcp = runCommand(h.session, parseCommand('kill 321'));
+    expect(killMcp.confirm?.prompt).toBe('Terminate PID 321 (60 MB incl. 1 wrapper)?');
+    expect(killMcp.confirm?.details?.join('\n')).toContain(
+      'PID 320  wrapper (not signalled)  40 MB  mcp-?]0;pwned??',
+    );
+    for (const line of [killMcp.confirm!.prompt, ...(killMcp.confirm!.details ?? [])]) {
+      expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/);
+    }
+
+    // Single agent wrapped by npx (no children): keeps agent-session warning and fits 80 columns
+    const killWrappedAgent = runCommand(h.session, parseCommand('kill 331'));
+    expect(killWrappedAgent.confirm?.prompt).toBe('End PID 331 (140 MB incl. 1 wrapper)? Its agent session ends.');
+    expect(killWrappedAgent.confirm?.details?.join('\n')).toContain(
+      'PID 330  wrapper (not signalled)  40 MB  npx',
+    );
+
+    // Long wrapper name still keeps "(not signalled)" visible on an 80-column confirmation screen
+    const killLongWrapper = runCommand(h.session, parseCommand('kill 341'));
+    const longFrame = renderFrame({
+      snapshot: h.session.getSnapshot(),
+      cols: 80,
+      rows: 24,
+      version: '9.9.9',
+      dashboardUrl: null,
+      demo: false,
+      input: '',
+      notice: null,
+      confirmPrompt: killLongWrapper.confirm!.prompt,
+      confirmDetails: killLongWrapper.confirm!.details,
+      overlay: null,
+      palette: createPalette(false),
+      now: Date.now(),
+    });
+    expect(longFrame.lines.join('\n')).toContain('PID 340  wrapper (not signalled)  40 MB');
+
+    // All three confirmation prompts keep [y/N] visible on an 80-column terminal
+    for (const confirm of [killAgent.confirm!, killMcp.confirm!, killWrappedAgent.confirm!, killLongWrapper.confirm!]) {
+      const frame = renderFrame({
+        snapshot: h.session.getSnapshot(),
+        cols: 80,
+        rows: 24,
+        version: '9.9.9',
+        dashboardUrl: null,
+        demo: false,
+        input: '',
+        notice: null,
+        confirmPrompt: confirm.prompt,
+        confirmDetails: confirm.details,
+        overlay: null,
+        palette: createPalette(false),
+        now: Date.now(),
+      });
+      expect(frame.lines.at(-2), confirm.prompt).toContain('[y/N]');
+    }
+
+    // Confirming never sends a signal to wrapper PID 310 or 320
+    expect(killAgent.confirm!.run().level).toBe('info');
+    expect(killMcp.confirm!.run().level).toBe('info');
+    expect(h.kills.map((k) => k.pid).sort((a, b) => a - b)).toEqual([300, 311, 321]);
   });
 
   it('ends only the process the question named: a PID another process took over meanwhile is refused', async () => {
@@ -705,6 +835,37 @@ describe('full-screen frame', () => {
     expect(screen).toContain('No agent or MCP processes found.');
     expect(screen).toContain('dashboard off');
     expect(screen).toContain('DEMO');
+  });
+
+  it('shows wrapper memory in status report, metric cells, process header and ALL PROCESSES overlay, deduplicated by PID', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 100, name: 'claude', cmd: 'claude', cwd: OTHER, rssKb: 102_400, etime: '02:00:00' },
+        // Shared wrapper for two MCP servers -> counted once (45 MB, not 90 MB)
+        { pid: 200, ppid: 100, name: 'npm', cmd: 'npm exec dataforseo-mcp-server', rssKb: 46_080, etime: '02:00:00' },
+        { pid: 201, ppid: 200, name: 'node', cmd: 'node /x/node_modules/.bin/dataforseo-mcp-server', rssKb: 25_600, etime: '02:00:00' },
+        { pid: 202, ppid: 200, name: 'node', cmd: 'node /x/node_modules/.bin/dataforseo-mcp-worker', rssKb: 10_240, etime: '02:00:00' },
+        // Orphaned MCP server with uvx wrapper -> counted in both overall and stale/frozen wrapper totals
+        { pid: 210, ppid: 1, pgid: 50, name: 'uvx', cmd: 'uvx mcp-server-fetch', rssKb: 40_960, etime: '02:00:00' },
+        { pid: 211, ppid: 210, pgid: 50, name: 'python3', cmd: 'python3 /x/bin/mcp-server-fetch', rssKb: 20_480, etime: '02:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+
+    const report = formatStatusReport(h.session.getSnapshot(), createPalette(false)).join('\n');
+    expect(report).toContain(
+      '  Processes:   4 monitored (155.0 MB + 85.0 MB in 2 wrappers) · 1 stale/frozen (20.0 MB + 40.0 MB in 1 wrapper)',
+    );
+
+    const screen = renderFrame(viewFor(h, { cols: 140 })).lines.join('\n');
+    expect(screen).toMatch(/MCP\s+3 servers\s+55 MB \(\+85 MB in 2 wrappers\)/);
+    expect(screen).toContain('LEFT BEHIND 1 stale/frozen · 20 MB (+40 MB in 1 wrapper)');
+    expect(screen).toContain('PROCESSES  4 monitored · 155 MB (+85 MB in 2 wrappers)');
+
+    const overlay = renderFrame(viewFor(h, { cols: 140, overlay: 'processes' })).lines.join('\n');
+    expect(overlay).toContain(
+      'ALL PROCESSES  4 monitored · 155 MB (+85 MB in 2 wrappers) · 1 stale/frozen (20 MB + 40 MB in 1 wrapper)',
+    );
   });
 });
 
@@ -1167,15 +1328,74 @@ describe('plain output', () => {
 });
 
 describe('strayps status', () => {
-  const statusOf = async (lister: () => Promise<[]>) => {
+  const scanned = async (lister: () => Promise<RawProcessInfo[]>, watchedSec = 0) => {
     const configManager = new ConfigManager(null, undefined, { readOnly: true, globalConfigPath: null });
     const processMonitor = new ProcessMonitor({ rootDir: null, selfPid: 999_999, processLister: lister, processKiller: () => false });
     const session = new MonitorSession({ rootDir: null, configManager, processMonitor });
-    await processMonitor.scan();
+    await processMonitor.scan(5_000_000);
+    if (watchedSec > 0) await processMonitor.scan(5_000_000 + watchedSec * 1000);
+    return session;
+  };
+  const statusOf = async (lister: () => Promise<RawProcessInfo[]>) => {
+    const session = await scanned(lister);
     const snapshot = session.getSnapshot();
     session.dispose();
     return snapshot;
   };
+  /** What `strayps status` says between the repository and the table. */
+  const summary = (snapshot: StatusSnapshot) => {
+    const lines = statusOutput(snapshot, createPalette(false), 120).split('\n').slice(4);
+    return lines.slice(0, lines.indexOf(''));
+  };
+
+  // 23.12.2026: `strayps watch` called processes STALE of which `strayps status` said "0 stale/frozen"
+  const old = { cwd: '/work/other', cpu: 0, cpuTimeSec: 1, rssKb: 10_240, etime: '07:00:00' };
+  const oldTable: RawProcessInfo[] = [
+    { pid: 100, ppid: 90, pgid: 100, name: 'claude', cmd: 'claude', ...old },
+    // waits for its agent, and turns stale with it
+    { pid: 101, ppid: 100, pgid: 100, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', ...old },
+    { pid: 200, ppid: 91, pgid: 200, name: 'codex', cmd: 'codex', ...old },
+    // orphaned: that is known at once
+    { pid: 300, ppid: 1, pgid: 50, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-fetch', ...old },
+  ];
+
+  it('says for how many processes one scan cannot tell whether they are stale, instead of "0 stale"', async () => {
+    expect(summary(await statusOf(async () => oldTable))).toEqual([
+      '  Processes:   4 monitored (~40.0 MB) · 1 frozen (~10.0 MB)',
+      '  Stale:       not known for 3 processes older than 6 h.',
+      '               strayps watch tells after 10 minutes which of them are idle.',
+    ]);
+    expect(summary(await statusOf(async () => oldTable.slice(2))).slice(1)).toEqual([
+      '  Stale:       not known for 1 process older than 6 h.',
+      '               strayps watch tells after 10 minutes whether it is idle.',
+    ]);
+    // nothing is old enough to be stale: then "stale/frozen" is what one scan can count
+    expect(summary(await statusOf(async () => oldTable.map((p) => ({ ...p, etime: '01:00:00' }))))).toEqual([
+      '  Processes:   4 monitored (~40.0 MB) · 1 stale/frozen (~10.0 MB)',
+    ]);
+  });
+
+  it('names the configured age, not the default', async () => {
+    const snapshot = await statusOf(async () => oldTable.slice(2));
+    const config = { ...snapshot.config, limits: { ...snapshot.config.limits, staleSessionHours: 2 } };
+    expect(summary({ ...snapshot, config })[1]).toBe('  Stale:       not known for 1 process older than 2 h.');
+  });
+
+  it('sends nobody from a running watch to strayps watch: its status command counts what is stale by now', async () => {
+    for (const [watchedSec, count] of [[0, '1 stale/frozen (~10.0 MB)'], [STALE_QUIET_SEC, '4 stale/frozen (~40.0 MB)']] as const) {
+      const session = await scanned(async () => oldTable, watchedSec);
+      const lines: string[] = [];
+      const input = new PassThrough();
+      const reporter = new PlainReporter({ session, write: (line) => lines.push(line), input, onExit: vi.fn() });
+      reporter.start();
+      input.write('status\n');
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(lines).toContain(`  Processes:   4 monitored (~40.0 MB) · ${count}`);
+      expect(lines.join('\n')).not.toContain('Stale:');
+      reporter.stop();
+      session.dispose();
+    }
+  });
 
   it('fails when the process table cannot be read, instead of reporting a machine without agents', async () => {
     // It printed "No agent or MCP processes found." and exited with 0 (audit 2.A, 30.11.2026)

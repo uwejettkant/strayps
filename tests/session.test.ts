@@ -1171,4 +1171,54 @@ describe('MonitorSession', () => {
     expect(h.session.getKillPlan(202)).toBeNull();
     expect(h.session.getPauseTargets()).toEqual([]);
   });
+
+  it('lists unlisted wrappers in KillPlan for transparency, deduplicates shared ones, excludes elsewhere-shared ones, and NEVER signals them', async () => {
+    const h = createHarness({
+      procs: [
+        { pid: 400, name: 'claude', cmd: 'claude', cwd: OTHER, rssKb: 128_000, etime: '03-00:00:00' },
+        // Package-launcher wrappers under the agent
+        { pid: 410, ppid: 400, name: 'npm', cmd: 'npm exec dataforseo-mcp-server@latest', rssKb: 45_000, etime: '03-00:00:00' },
+        { pid: 411, ppid: 410, name: 'node', cmd: 'node /x/node_modules/.bin/dataforseo-mcp-server', rssKb: 25_000, etime: '03-00:00:00' },
+        { pid: 420, ppid: 400, name: 'uv', cmd: 'uv tool run mcp-server-fetch', rssKb: 40_000, etime: '03-00:00:00' },
+        { pid: 421, ppid: 420, name: 'python3', cmd: 'python3 /x/bin/mcp-server-fetch', rssKb: 20_000, etime: '03-00:00:00' },
+        // One intermediate shell shared by two children that BOTH belong to the plan -> listed ONCE
+        { pid: 430, ppid: 400, name: 'sh', cmd: 'sh -c "mcp-a & mcp-b"', rssKb: 6_000, etime: '02-00:00:00' },
+        { pid: 431, ppid: 430, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-a', rssKb: 15_000, etime: '02-00:00:00' },
+        { pid: 432, ppid: 430, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-b', rssKb: 15_000, etime: '02-00:00:00' },
+        // Intermediate shell shared by a plan child AND an excluded elsewhere child -> excluded from plan.wrappers
+        { pid: 440, ppid: 400, name: 'zsh', cmd: '/bin/zsh -c "vite & gemini"', cwd: OTHER, rssKb: 8_000, etime: '02-00:00:00' },
+        { pid: 441, ppid: 440, name: 'node', cmd: 'node node_modules/.bin/vite', cwd: OTHER, rssKb: 60_000, etime: '02-00:00:00' },
+        { pid: 442, ppid: 440, name: 'gemini', cmd: 'gemini', cwd: '/work/third-repo', rssKb: 50_000, etime: '02-00:00:00' },
+        // Standalone MCP server in a user's terminal tab (no package launcher)
+        { pid: 500, ppid: 1, pgid: 500, name: '/Applications/Warp.app/Contents/MacOS/stable', cmd: '/Applications/Warp.app/Contents/MacOS/stable', etime: '03-00:00:00' },
+        { pid: 501, ppid: 500, pgid: 501, name: '-zsh', cmd: '-zsh', etime: '03-00:00:00' },
+        { pid: 502, ppid: 501, pgid: 502, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', rssKb: 20_000, etime: '01-00:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+
+    const plan = h.session.getKillPlan(400)!;
+    expect(plan.alsoEnds.map((p) => p.pid).sort((a, b) => a - b)).toEqual([411, 421, 431, 432, 441]);
+    expect(plan.wrappers.map((w) => w.pid).sort((a, b) => a - b)).toEqual([410, 420, 430]);
+    expect(plan.wrappers.find((w) => w.pid === 410)?.memorySource).toBe('footprint');
+
+    // Single MCP server under npm exec names its package-launcher wrapper; one under -zsh names none
+    expect(h.session.getKillPlan(411)!.wrappers.map((w) => w.pid)).toEqual([410]);
+    expect(h.session.getKillPlan(502)!.wrappers).toEqual([]);
+    // Single MCP server sharing sh (430) with sibling 432 excludes shared wrapper 430
+    expect(h.session.getKillPlan(431)!.wrappers).toEqual([]);
+
+    // Confirming kill NEVER signals any wrapper PID, even if a caller injects a wrapper PID in `also`
+    const shown = [
+      ...plan.alsoEnds.map((p) => ({ pid: p.pid, firstSeenAt: p.firstSeenAt })),
+      { pid: 410, firstSeenAt: 0 },
+      { pid: 420, firstSeenAt: 0 },
+    ];
+    const result = h.session.killProcess(400, { firstSeenAt: plan.target.firstSeenAt, also: shown });
+    expect(result).toMatchObject({ ok: true, notFound: [410, 420], leftRunning: [], failed: [] });
+    expect(h.kills.map((k) => k.pid).sort((a, b) => a - b)).toEqual([400, 411, 421, 431, 432, 441]);
+    for (const wPid of [410, 420, 430, 440]) {
+      expect(h.monitor.killProcess(wPid), `monitor refuses wrapper ${wPid}`).toBe(false);
+    }
+  });
 });

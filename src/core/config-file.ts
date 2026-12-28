@@ -266,7 +266,7 @@ export function readConfigFile(
         const valid = schema.validLimit(value);
         if (valid === null) {
           result.errors.push({
-            message: `limits.${key} must be a number >= 1 (got ${JSON.stringify(value)})`,
+            message: `limits.${key} must be a whole number >= 1 (got ${JSON.stringify(value)})`,
             startupSuffix: `, using ${schema.defaultLimits[limitKey]}`,
           });
         } else {

@@ -29,6 +29,7 @@ export function setup(
     rootDir?: string | null;
     cwdResolver?: ProcessMonitorOptions['cwdResolver'];
     isScanHelper?: (pid: number) => boolean;
+    monotonicNow?: () => number;
   } = {},
 ): Setup {
   const kills: Setup['kills'] = [];
@@ -56,6 +57,7 @@ export function setup(
     processTree: 'processTree' in options ? options.processTree : () => table.filter((p) => alive.has(p.pid)),
     cwdResolver: options.cwdResolver,
     isScanHelper: options.isScanHelper,
+    monotonicNow: options.monotonicNow,
   });
   return { monitor, kills, procs: table, alive, refused, setReadable: (value) => (readable = value) };
 }

@@ -11,6 +11,7 @@ interface FakeElement {
   id: string;
   textContent: string;
   innerHTML: string;
+  innerHtmlWrites: number;
   className: string;
   open: boolean;
   returnValue: string;
@@ -19,6 +20,13 @@ interface FakeElement {
   attributes: Record<string, string>;
   /** Set by the script; a stand-in element starts without it (undefined), like a missing attribute. */
   hidden?: boolean;
+  contains: (node: unknown) => boolean;
+}
+
+interface FakeSelection {
+  isCollapsed: boolean;
+  rangeCount: number;
+  getRangeAt: (index: number) => { startContainer: unknown; endContainer: unknown };
 }
 
 /**
@@ -32,32 +40,47 @@ function loadDashboard() {
   const elements = new Map<string, FakeElement>();
   const requests: Array<{ url: string; init?: { method?: string; headers?: Record<string, string>; body?: string } }> = [];
   const documentListeners: Record<string, Array<(event: unknown) => unknown>> = {};
+  let currentSelection: FakeSelection | null = null;
 
-  const makeElement = (id: string): FakeElement & Record<string, unknown> => ({
-    id,
-    textContent: '',
-    innerHTML: '',
-    className: '',
-    open: false,
-    returnValue: '',
-    content: '',
-    listeners: {},
-    attributes: {},
-    addEventListener(name: string, fn: (event: unknown) => unknown) {
-      (this.listeners[name] ??= []).push(fn);
-    },
-    getAttribute(name: string) {
-      return this.attributes[name] ?? null;
-    },
-    getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0 }),
-    showModal() {
-      this.open = true;
-    },
-    close() {
-      this.open = false;
-    },
-    classList: { toggle() {}, add() {}, remove() {} },
-  });
+  const makeElement = (id: string): FakeElement & Record<string, unknown> => {
+    let rawInnerHtml = '';
+    const el: FakeElement & Record<string, unknown> = {
+      id,
+      textContent: '',
+      get innerHTML() {
+        return rawInnerHtml;
+      },
+      set innerHTML(value: string) {
+        rawInnerHtml = value;
+        el.innerHtmlWrites += 1;
+      },
+      innerHtmlWrites: 0,
+      className: '',
+      open: false,
+      returnValue: '',
+      content: '',
+      listeners: {},
+      attributes: {},
+      contains(node: unknown) {
+        return node === el || (Boolean(node) && typeof node === 'object' && (node as { parentId?: string }).parentId === id);
+      },
+      addEventListener(name: string, fn: (event: unknown) => unknown) {
+        (this.listeners[name] ??= []).push(fn);
+      },
+      getAttribute(name: string) {
+        return this.attributes[name] ?? null;
+      },
+      getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0 }),
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        this.open = false;
+      },
+      classList: { toggle() {}, add() {}, remove() {} },
+    };
+    return el;
+  };
 
   const getElementById = (id: string) => {
     if (!elements.has(id)) elements.set(id, makeElement(id));
@@ -87,6 +110,7 @@ function loadDashboard() {
     },
     document: {
       getElementById,
+      getSelection: () => currentSelection,
       querySelector: () => null,
       querySelectorAll: () => [],
       addEventListener(name: string, fn: (event: unknown) => unknown) {
@@ -100,7 +124,20 @@ function loadDashboard() {
     renderStatus: (state: unknown) => void;
     esc: (value: unknown) => string;
   };
-  return { api, context: context as Record<string, unknown>, elements, getElementById, requests, documentListeners, streams };
+  const setSelection = (selection: FakeSelection | null) => {
+    currentSelection = selection;
+    for (const fn of documentListeners.selectionchange ?? []) fn({});
+  };
+  return {
+    api,
+    context: context as Record<string, unknown>,
+    elements,
+    getElementById,
+    requests,
+    documentListeners,
+    streams,
+    setSelection,
+  };
 }
 
 const HOSTILE = `<img src=x onerror="fetch('/api/panic',{method:'POST'})">`;
@@ -259,7 +296,7 @@ describe('dashboard page', () => {
       expect(getElementById(id).innerHTML, id).toBe('');
     }
     const limit = getElementById('metric-silence-limit');
-    expect(limit.textContent).toContain('quiet for <i>45</i>s');
+    expect(limit.textContent).toContain('orphaned for <i>45</i>s');
     expect(limit.textContent).toContain('older than <u>6</u>h');
     expect(limit.innerHTML).toBe('');
   });
@@ -355,13 +392,13 @@ describe('dashboard page', () => {
     expect(markup.match(/DETACHED/g)).toHaveLength(1);
     // every session is judged by the same rules then, not only those in another repository
     expect(getElementById('metric-silence-limit').textContent).toBe(
-      'frozen: orphaned and quiet for 45s · stale: older than 6h and idle for 10m',
+      'frozen: orphaned for 45s and idle · stale: older than 6h and idle for 10m',
     );
 
     api.renderStatus(stateWith({ processes }));
     expect(getElementById('process-list').innerHTML.match(/ELSEWHERE/g)).toHaveLength(1);
     expect(getElementById('metric-silence-limit').textContent).toBe(
-      'frozen: orphaned and quiet for 45s · stale: other repo, older than 6h and idle for 10m',
+      'frozen: orphaned for 45s and idle · stale: other repo, older than 6h and idle for 10m',
     );
   });
 
@@ -394,5 +431,269 @@ describe('dashboard page', () => {
     api.renderStatus(stateWith());
     expect(getElementById('metric-frozen').textContent).toBe('none seen · 0 MB monitored');
     expect(getElementById('activity-list').innerHTML).toContain('No activity yet');
+  });
+
+  it('uses valid pill padding classes and singular/plural for the event count badge', () => {
+    expect(html).not.toContain('py-0.2');
+    const { api, getElementById } = loadDashboard();
+    const ev = (id: string) => ({ id, type: 'process-alert', severity: 'warn', timestamp: 0, message: `msg ${id}` });
+
+    api.renderStatus(stateWith({ events: [] }));
+    expect(getElementById('event-count-badge').textContent).toBe('0 events');
+
+    api.renderStatus(stateWith({ events: [ev('1')] }));
+    expect(getElementById('event-count-badge').textContent).toBe('1 event');
+
+    api.renderStatus(stateWith({ events: [ev('1'), ev('2')] }));
+    expect(getElementById('event-count-badge').textContent).toBe('2 events');
+
+    api.renderStatus(
+      stateWith({
+        processes: [
+          { pid: 1, status: 'ACTIVE', category: 'agent', cmd: 'claude', memoryMb: 1, cpu: 0, inWatchedRepo: true, pauseTarget: true, host: 'VS Code' },
+        ],
+      }),
+    );
+    expect(getElementById('process-list').innerHTML).not.toContain('py-0.2');
+    expect(getElementById('process-list').innerHTML).toContain('py-px');
+  });
+
+  it('keeps text selections intact across live updates and skips identical re-renders', () => {
+    const { api, getElementById, setSelection } = loadDashboard();
+    const initial = stateWith({
+      events: [{ id: '1', type: 'process-alert', severity: 'warn', timestamp: 0, message: 'first' }],
+      processes: [{ pid: 10, status: 'ACTIVE', category: 'agent', cmd: 'claude', memoryMb: 50, cpu: 1, inWatchedRepo: true }],
+    });
+    api.renderStatus(initial);
+    const procList = getElementById('process-list');
+    const actList = getElementById('activity-list');
+    expect(procList.innerHtmlWrites).toBe(1);
+    expect(actList.innerHtmlWrites).toBe(1);
+
+    // Unchanged state must not rewrite innerHTML (keeps selection and native title tooltips)
+    api.renderStatus(initial);
+    expect(procList.innerHtmlWrites).toBe(1);
+    expect(actList.innerHtmlWrites).toBe(1);
+
+    // Active non-collapsed selection inside process-list defers updates to it without blocking activity-list
+    setSelection({
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({ startContainer: { parentId: 'process-list' }, endContainer: { parentId: 'process-list' } }),
+    });
+    api.renderStatus(
+      stateWith({
+        events: [
+          { id: '2', type: 'process-alert', severity: 'warn', timestamp: 1000, message: 'second' },
+          { id: '1', type: 'process-alert', severity: 'warn', timestamp: 0, message: 'first' },
+        ],
+        processes: [{ pid: 10, status: 'IDLE', category: 'agent', cmd: 'claude', memoryMb: 55, cpu: 0, inWatchedRepo: true }],
+      }),
+    );
+    expect(actList.innerHtmlWrites).toBe(2);
+    expect(actList.innerHTML).toContain('second');
+    expect(procList.innerHtmlWrites).toBe(1);
+    expect(procList.innerHTML).toContain('ACTIVE');
+
+    // A second update while still selected replaces the deferred snapshot with the latest one
+    api.renderStatus(
+      stateWith({
+        events: [
+          { id: '2', type: 'process-alert', severity: 'warn', timestamp: 1000, message: 'second' },
+          { id: '1', type: 'process-alert', severity: 'warn', timestamp: 0, message: 'first' },
+        ],
+        processes: [{ pid: 10, status: 'STALE', category: 'agent', cmd: 'claude', memoryMb: 60, cpu: 0, inWatchedRepo: false }],
+      }),
+    );
+    expect(procList.innerHtmlWrites).toBe(1);
+
+    // Once the user clears the selection, the latest deferred markup is flushed immediately
+    setSelection({
+      isCollapsed: true,
+      rangeCount: 1,
+      getRangeAt: () => ({ startContainer: { parentId: 'process-list' }, endContainer: { parentId: 'process-list' } }),
+    });
+    expect(procList.innerHtmlWrites).toBe(2);
+    expect(procList.innerHTML).toContain('STALE');
+    expect(procList.innerHTML).toContain('60.0 MB');
+
+    // If state changes and then reverts to the already-rendered markup while selected, clearing the
+    // selection must not flush the stale intermediate snapshot
+    const currentState = stateWith({
+      events: [
+        { id: '2', type: 'process-alert', severity: 'warn', timestamp: 1000, message: 'second' },
+        { id: '1', type: 'process-alert', severity: 'warn', timestamp: 0, message: 'first' },
+      ],
+      processes: [{ pid: 10, status: 'STALE', category: 'agent', cmd: 'claude', memoryMb: 60, cpu: 0, inWatchedRepo: false }],
+    });
+    setSelection({
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({ startContainer: { parentId: 'process-list' }, endContainer: { parentId: 'process-list' } }),
+    });
+    api.renderStatus(
+      stateWith({
+        processes: [{ pid: 10, status: 'FROZEN', category: 'agent', cmd: 'transient', memoryMb: 99, cpu: 0, inWatchedRepo: false }],
+      }),
+    );
+    api.renderStatus(currentState);
+    setSelection({
+      isCollapsed: true,
+      rangeCount: 1,
+      getRangeAt: () => ({ startContainer: { parentId: 'process-list' }, endContainer: { parentId: 'process-list' } }),
+    });
+    expect(procList.innerHtmlWrites).toBe(2);
+    expect(procList.innerHTML).not.toContain('transient');
+
+    // Hostile markup queued while selected remains escaped when flushed on selectionchange
+    setSelection({
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({ startContainer: { parentId: 'process-list' }, endContainer: { parentId: 'process-list' } }),
+    });
+    api.renderStatus(
+      stateWith({
+        processes: [{ pid: 10, status: 'ACTIVE', category: 'agent', cmd: `node ${HOSTILE}`, memoryMb: 60, cpu: 0, inWatchedRepo: true }],
+      }),
+    );
+    setSelection({
+      isCollapsed: true,
+      rangeCount: 1,
+      getRangeAt: () => ({ startContainer: { parentId: 'process-list' }, endContainer: { parentId: 'process-list' } }),
+    });
+    expect(procList.innerHTML).not.toContain('<img');
+    expect(procList.innerHTML).toContain('&lt;img src=x');
+  });
+
+  it('shows deduplicated wrapper memory in metrics and escaped wrapper lines on process cards', () => {
+    const { api, getElementById } = loadDashboard();
+    const sharedWrapper = { pid: 200, cmd: 'npm exec dataforseo-mcp-server', memoryMb: 45, memorySource: 'footprint' };
+    api.renderStatus(
+      stateWith({
+        processes: [
+          {
+            pid: 100,
+            status: 'ACTIVE',
+            category: 'agent',
+            cmd: 'claude',
+            memoryMb: 100,
+            memorySource: 'footprint',
+            cpu: 1,
+            inWatchedRepo: true,
+          },
+          {
+            pid: 201,
+            status: 'STANDBY',
+            category: 'mcp',
+            cmd: 'node .bin/dataforseo-mcp-server',
+            memoryMb: 25,
+            memorySource: 'footprint',
+            cpu: 0,
+            inWatchedRepo: true,
+            wrappers: [sharedWrapper],
+          },
+          {
+            pid: 202,
+            status: 'STANDBY',
+            category: 'mcp',
+            cmd: 'node .bin/dataforseo-mcp-worker',
+            memoryMb: 10,
+            memorySource: 'footprint',
+            cpu: 0,
+            inWatchedRepo: true,
+            wrappers: [sharedWrapper],
+          },
+          {
+            pid: 211,
+            status: 'FROZEN',
+            category: 'mcp',
+            cmd: 'python3 /x/bin/mcp-server-fetch',
+            memoryMb: 20,
+            memorySource: 'rss',
+            cpu: 0,
+            inWatchedRepo: false,
+            host: 'detached',
+            wrappers: [{ pid: 210, cmd: 'uvx mcp-server-fetch', memoryMb: 40, memorySource: 'rss' }],
+          },
+        ],
+      }),
+    );
+
+    expect(getElementById('metric-agents-mb').textContent).toBe('100 MB');
+    // 200 (45 MB, deduplicated once) + 210 (40 MB, rss -> ~) = ~85 MB in 2 wrappers
+    expect(getElementById('metric-mcp-mb').textContent).toBe('~55 MB (+~85 MB in 2 wrappers)');
+    expect(getElementById('metric-frozen').textContent).toBe('stale/frozen · ~20 MB (+~40 MB in 1 wrapper)');
+    const markup = getElementById('process-list').innerHTML;
+    expect(markup).toContain('+ wrapper PID 200 (45.0 MB, not signalled): npm exec dataforseo-mcp-server');
+    expect(markup).toContain('+ wrapper PID 210 (~40.0 MB, not signalled): uvx mcp-server-fetch');
+
+    // Hostile wrapper cmd, bidi controls and non-numeric PID/memory are safely escaped/coerced
+    api.renderStatus(
+      stateWith({
+        processes: [
+          {
+            pid: 301,
+            status: 'STANDBY',
+            category: 'mcp',
+            cmd: 'node mcp-server',
+            memoryMb: 15,
+            memorySource: 'footprint',
+            cpu: 0,
+            inWatchedRepo: true,
+            wrappers: [
+              {
+                pid: `1); alert(1); (`,
+                cmd: `uvx ${HOSTILE} ‮evil`,
+                memoryMb: `<b>99</b>`,
+                memorySource: 'footprint',
+              },
+              {
+                pid: Number.POSITIVE_INFINITY,
+                cmd: 'uvx inf-wrapper',
+                memoryMb: Number.POSITIVE_INFINITY,
+                memorySource: 'footprint',
+              },
+              {
+                pid: -5,
+                cmd: 'uvx neg-wrapper',
+                memoryMb: -10,
+                memorySource: 'footprint',
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const hostileMarkup = getElementById('process-list').innerHTML;
+    expect(hostileMarkup).not.toContain('<img');
+    expect(hostileMarkup).not.toContain('<b>');
+    expect(hostileMarkup).not.toContain('alert(1); (');
+    expect(hostileMarkup).not.toContain('Infinity');
+    expect(hostileMarkup).not.toContain('-10.0 MB');
+    expect(hostileMarkup).not.toContain('PID -5');
+    expect(hostileMarkup).not.toMatch(/[؜‎‏‪-‮⁦-⁩]/);
+    expect(hostileMarkup).toContain('+ wrapper PID 0 (0.0 MB, not signalled): uvx &lt;img src=x');
+    expect(hostileMarkup).toContain('?evil');
+    // Invalid/non-positive PIDs are excluded from wrapper metric counts
+    expect(getElementById('metric-mcp-mb').textContent).toBe('15 MB');
+    // When no stale processes exist, monitored wrapper total still appears if wrappers exist
+    api.renderStatus(
+      stateWith({
+        processes: [
+          {
+            pid: 201,
+            status: 'STANDBY',
+            category: 'mcp',
+            cmd: 'node .bin/dataforseo-mcp-server',
+            memoryMb: 25,
+            memorySource: 'footprint',
+            cpu: 0,
+            inWatchedRepo: true,
+            wrappers: [sharedWrapper],
+          },
+        ],
+      }),
+    );
+    expect(getElementById('metric-frozen').textContent).toBe('none seen · 25 MB monitored (+45 MB in 1 wrapper)');
   });
 });

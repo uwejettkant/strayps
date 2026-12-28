@@ -62,8 +62,15 @@ describe('.strayps.json', () => {
     const manager = managerWith({ limits: { staleSessionHours: -1, mcpSilenceTimeoutSec: null } });
     expect(manager.getConfig()).toEqual(DEFAULT_CONFIG);
     const warnings = manager.getWarnings().join('\n');
-    expect(warnings).toContain('limits.staleSessionHours must be a number >= 1 (got -1)');
-    expect(warnings).toContain('limits.mcpSilenceTimeoutSec must be a number >= 1 (got null)');
+    expect(warnings).toContain('limits.staleSessionHours must be a whole number >= 1 (got -1)');
+    expect(warnings).toContain('limits.mcpSilenceTimeoutSec must be a whole number >= 1 (got null)');
+
+    // Fractional limits and unsafe integers match `config set`: never silently truncated to 1
+    const fractional = managerWith({ limits: { staleSessionHours: 1.5, mcpSilenceTimeoutSec: Number.MAX_SAFE_INTEGER + 1 } });
+    expect(fractional.getConfig()).toEqual(DEFAULT_CONFIG);
+    const fractionalWarnings = fractional.getWarnings().join('\n');
+    expect(fractionalWarnings).toContain('limits.staleSessionHours must be a whole number >= 1 (got 1.5)');
+    expect(fractionalWarnings).toContain('limits.mcpSilenceTimeoutSec must be a whole number >= 1');
 
     const nonObjectLimits = managerWith({ limits: ['staleSessionHours'] });
     expect(nonObjectLimits.getConfig()).toEqual(DEFAULT_CONFIG);
@@ -78,19 +85,19 @@ describe('.strayps.json', () => {
     expect(warnings).toContain('limits.maxFilesWarn is not a known setting and is ignored');
   });
 
-  it('rounds fractional limits down and keeps overrides above the file', () => {
+  it('refuses fractional limits and keeps valid overrides above the file', () => {
     const dir = makeTmpDir();
-    writeFiles(dir, { [CONFIG_FILENAME]: JSON.stringify({ limits: { staleSessionHours: 7.9, mcpSilenceTimeoutSec: 30 } }) });
+    writeFiles(dir, { [CONFIG_FILENAME]: JSON.stringify({ limits: { staleSessionHours: 7, mcpSilenceTimeoutSec: 30 } }) });
     const manager = new ConfigManager(dir, { limits: { mcpSilenceTimeoutSec: 50 } });
     expect(manager.getConfig().limits.staleSessionHours).toBe(7);
     expect(manager.getConfig().limits.mcpSilenceTimeoutSec).toBe(50);
 
     const invalidOverride = new ConfigManager(dir, {
-      limits: { staleSessionHours: Number.POSITIVE_INFINITY, mcpSilenceTimeoutSec: 0 },
+      limits: { staleSessionHours: 1.5, mcpSilenceTimeoutSec: Number.POSITIVE_INFINITY },
     });
     expect(invalidOverride.getConfig().limits).toEqual({ staleSessionHours: 7, mcpSilenceTimeoutSec: 30 });
-    expect(invalidOverride.getWarnings().join('\n')).toContain('limits.staleSessionHours override must be a number >= 1');
-    expect(invalidOverride.getWarnings().join('\n')).toContain('limits.mcpSilenceTimeoutSec override must be a number >= 1');
+    expect(invalidOverride.getWarnings().join('\n')).toContain('limits.staleSessionHours override must be a whole number >= 1');
+    expect(invalidOverride.getWarnings().join('\n')).toContain('limits.mcpSilenceTimeoutSec override must be a whole number >= 1');
   });
 });
 

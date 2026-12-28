@@ -1,5 +1,5 @@
 import { formatMemory, sumMemory } from '../core/processes/memory.js';
-import type { MonitoredProcess, PauseTarget } from '../core/processes/types.js';
+import type { MonitoredProcess, PauseTarget, ProcessWrapper } from '../core/processes/types.js';
 import { LIST_OUTDATED_ERROR, type MonitorSession } from '../core/session.js';
 import { sanitize } from './format.js';
 
@@ -65,6 +65,13 @@ function describePauseTarget(target: PauseTarget): string {
 function describeForConfirmation(proc: MonitoredProcess): string {
   const where = proc.cwd ? `  ${sanitize(proc.cwd)}` : '';
   return `PID ${proc.pid}  ${proc.category}  ${sanitize(shortName(proc))}${where}  ${formatMemory(proc.memoryMb, proc.memorySource !== 'footprint', 0)}`;
+}
+
+/** One line per unlisted wrapper in a kill confirmation: shown for memory, never signalled. */
+function describeWrapper(wrapper: ProcessWrapper): string {
+  // `(not signalled)` comes before the variable-length program name so narrow 80-column terminals
+  // never clip the notice under `ENDS WHEN YOU ANSWER y`
+  return `PID ${wrapper.pid}  wrapper (not signalled)  ${formatMemory(wrapper.memoryMb, wrapper.memorySource !== 'footprint', 0)}  ${sanitize(shortName(wrapper))}`;
 }
 
 const EXIT_WORDS = new Set(['exit', 'quit', 'q', ':q', 'stop', 'bye']);
@@ -166,6 +173,8 @@ export function runCommand(session: MonitorSession, command: LeashCommand): Comm
       }
       const attached =
         proc.host && proc.host !== 'detached' ? ` It is attached to ${sanitize(proc.host)}.` : '';
+      const wrappers = plan.wrappers;
+      const wrapperLabel = `${wrappers.length} wrapper${wrappers.length === 1 ? '' : 's'}`;
       if (plan.alsoEnds.length > 0) {
         // The question stays short and the processes go into lines of their own: the question is
         // one line in the full-screen view, and a list in it was cut off at the terminal width
@@ -177,10 +186,14 @@ export function runCommand(session: MonitorSession, command: LeashCommand): Comm
           level: 'warn',
           confirm: {
             // Short enough that [y/N] stays visible at 80 columns
-            prompt: `End PID ${proc.pid} and the ${count} it started (${sumMemory([proc, ...others])})?`,
+            prompt:
+              wrappers.length > 0
+                ? `End PID ${proc.pid} + ${others.length} started (${sumMemory([proc, ...others, ...wrappers])} incl. ${wrapperLabel})?`
+                : `End PID ${proc.pid} and the ${count} it started (${sumMemory([proc, ...others])})?`,
             details: [
               `${describeForConfirmation(proc)}${proc.host && proc.host !== 'detached' ? `  attached to ${sanitize(proc.host)}` : ''}`,
               ...others.map(describeForConfirmation),
+              ...wrappers.map(describeWrapper),
             ],
             run: () => {
               const result = session.killProcess(proc.pid, { firstSeenAt: proc.firstSeenAt, also: confirmations });
@@ -210,13 +223,21 @@ export function runCommand(session: MonitorSession, command: LeashCommand): Comm
         };
       }
       const agentNote = proc.category === 'agent' ? ' Its agent session ends.' : '';
+      const singlePrompt =
+        wrappers.length > 0
+          ? `${proc.category === 'agent' ? 'End' : 'Terminate'} PID ${proc.pid} (${sumMemory([proc, ...wrappers])} incl. ${wrapperLabel})?${agentNote}`
+          : `Terminate PID ${proc.pid} (${formatMemory(proc.memoryMb, proc.memorySource !== 'footprint', 0)})?${agentNote}`;
       return {
         message: '',
         level: 'warn',
         confirm: {
           // Short, so that [y/N] stays visible at 80 columns; what the process is goes into its own lines
-          prompt: `Terminate PID ${proc.pid} (${formatMemory(proc.memoryMb, proc.memorySource !== 'footprint', 0)})?${agentNote}`,
-          details: [`${describeForConfirmation(proc)}${attached ? `  attached to ${sanitize(proc.host)}` : ''}`, `  ${sanitize(proc.cmd)}`],
+          prompt: singlePrompt,
+          details: [
+            `${describeForConfirmation(proc)}${attached ? `  attached to ${sanitize(proc.host)}` : ''}`,
+            `  ${sanitize(proc.cmd)}`,
+            ...wrappers.map(describeWrapper),
+          ],
           run: () => {
             const result = session.killProcess(proc.pid, { firstSeenAt: proc.firstSeenAt });
             return result.ok

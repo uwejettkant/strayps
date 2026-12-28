@@ -29,6 +29,19 @@ const SUBCOMMAND_PACKAGE_LAUNCHERS: Readonly<Record<string, ReadonlySet<string>>
   deno: new Set(['run']),
   bun: new Set(['run', 'x']),
 };
+/**
+ * Package launchers that spawn a separate child process (excludes in-process script runtimes
+ * `deno run` and `bun run`, which can run an agent directly as a Rule-3 MCP client).
+ */
+const WRAPPER_SUBCOMMAND_LAUNCHERS: Readonly<Record<string, ReadonlySet<string>>> = {
+  npm: new Set(['exec']),
+  'npm-cli': new Set(['exec']),
+  pnpm: new Set(['dlx', 'exec']),
+  yarn: new Set(['dlx', 'exec']),
+  pipx: new Set(['run']),
+  uv: new Set(['run']),
+  bun: new Set(['x']),
+};
 /** Launcher flags whose value names the launched package itself (`-p` is `--python` on uv/uvx). */
 const LAUNCHER_PACKAGE_FLAGS = new Set(['-p', '--package', '--from']);
 /** Launcher flags taking a non-package value (directories, extra deps, registries). */
@@ -82,7 +95,8 @@ function executablePathInCmd(name: string, cmd: string): string {
   if (name.includes('/') && (trimmed === name || trimmed.startsWith(`${name} `) || trimmed.startsWith(`${name}\t`))) {
     return name;
   }
-  const first = trimmed.split(/\s+/, 1)[0] ?? '';
+  NON_SPACE.lastIndex = 0;
+  const first = NON_SPACE.exec(trimmed)?.[0] ?? '';
   const shortName = baseName(name);
   if (
     shortName &&
@@ -136,28 +150,84 @@ function isProcessTitle(name: string, cmd?: string): boolean {
   return trimmedCmd.length > 0 && trimmedCmd.startsWith(trimmedName);
 }
 
+/** Read-only indexed view over whitespace-separated command tokens. */
+export interface CommandArgs {
+  at(index: number): string | undefined;
+}
+
+export interface ParsedProcessCommand {
+  file: string;
+  args: CommandArgs;
+}
+
+const NON_SPACE = /\S+/g;
+
 /**
- * Splits `cmd` into `[executable, ...rest]` while preserving spaces inside the executable path,
- * and returns the non-title executable name (`file`) from `ps -o comm` (`''` when `comm` is a
- * process title, so callers never mistake title arguments for a path or program name).
+ * Tokenizes the tail of a command line on demand so a 300 KB trailing argument list is never split
+ * when callers only inspect the executable, interpreter script or launcher target.
  */
-export function parseProcessCommand(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): { file: string; args: string[] } {
+class LazyCommandArgs implements CommandArgs {
+  private readonly tokens: string[];
+  private readonly rest: string;
+  private pos = 0;
+
+  constructor(execPath: string, rest: string) {
+    this.tokens = execPath ? [execPath] : [];
+    this.rest = rest;
+  }
+
+  public at(index: number): string | undefined {
+    if (index < 0) return undefined;
+    while (this.tokens.length <= index && this.pos < this.rest.length) {
+      NON_SPACE.lastIndex = this.pos;
+      const match = NON_SPACE.exec(this.rest);
+      if (!match) {
+        this.pos = this.rest.length;
+        break;
+      }
+      this.tokens.push(match[0]);
+      this.pos = match.index + match[0].length;
+    }
+    return this.tokens[index];
+  }
+}
+
+interface CachedParsedCommand {
+  rawName: string | undefined;
+  rawCmd: string | undefined;
+  parsed: ParsedProcessCommand;
+}
+
+/** Per-RawProcessInfo cache; validated against `name` and `cmd` so in-place mutations never stay stale. */
+const parsedCommandCache = new WeakMap<object, CachedParsedCommand>();
+
+/**
+ * Splits `cmd` into `[executable, ...rest]` on demand while preserving spaces inside the
+ * executable path, and returns the non-title executable name (`file`) from `ps -o comm` (`''` when
+ * `comm` is a process title, so callers never mistake title arguments for a path or program name).
+ */
+export function parseProcessCommand(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): ParsedProcessCommand {
+  const cached = parsedCommandCache.get(raw);
+  if (cached && cached.rawName === raw.name && cached.rawCmd === raw.cmd) {
+    return cached.parsed;
+  }
   const name = (raw.name ?? '').trim();
   const cmd = (raw.cmd ?? '').trim();
   const title = isProcessTitle(name, cmd);
   const file = title ? '' : name;
   const effectiveCmd = cmd || (title ? name : '');
-  return { file, args: splitCommandArgs(file, effectiveCmd) };
+  const parsed: ParsedProcessCommand = { file, args: splitCommandArgs(file, effectiveCmd) };
+  parsedCommandCache.set(raw, { rawName: raw.name, rawCmd: raw.cmd, parsed });
+  return parsed;
 }
 
-/** Splits `cmd` into `[executable, ...rest]` while preserving spaces inside the executable path. */
-function splitCommandArgs(name: string, cmd: string): string[] {
+/** Splits `cmd` into `[executable, ...rest]` lazily while preserving spaces inside the executable path. */
+function splitCommandArgs(name: string, cmd: string): CommandArgs {
   const trimmed = cmd.trim();
-  if (!trimmed) return [];
+  if (!trimmed) return new LazyCommandArgs('', '');
   const execPath = executablePathInCmd(name, trimmed);
-  if (!execPath) return trimmed.split(/\s+/).filter(Boolean);
-  const rest = trimmed.slice(execPath.length).trim();
-  return rest ? [execPath, ...rest.split(/\s+/).filter(Boolean)] : [execPath];
+  if (!execPath) return new LazyCommandArgs('', trimmed);
+  return new LazyCommandArgs(execPath, trimmed.slice(execPath.length));
 }
 
 function isInterpreterInlineFlag(arg: string): boolean {
@@ -180,15 +250,17 @@ function isLauncherInlineFlag(arg: string): boolean {
  * Rejoins a script path that `ps` split on spaces (e.g. `~/Library/Application Support/.../index.js`
  * or `~/My Projects/app/node_modules/.bin/vite`) without ever crossing into flags or other arguments.
  */
-function joinSpacedScript(args: string[], startIndex: number): { path: string; module: false; index: number } {
-  const first = args[startIndex];
+function joinSpacedScript(args: CommandArgs, startIndex: number): { path: string; module: false; index: number } {
+  const first = args.at(startIndex)!;
   if (!first.startsWith('/') || COMPLETE_SCRIPT_PATH.test(first)) {
     return { path: first, module: false, index: startIndex };
   }
+  const parts = [first];
   let lastEnd = startIndex;
-  for (let j = startIndex + 1; j < args.length; j++) {
-    const tok = args[j];
+  for (let j = startIndex + 1; ; j++) {
+    const tok = args.at(j);
     if (
+      !tok ||
       tok.startsWith('-') ||
       tok.startsWith('/') ||
       tok.startsWith('~') ||
@@ -199,13 +271,14 @@ function joinSpacedScript(args: string[], startIndex: number): { path: string; m
     ) {
       break;
     }
+    parts.push(tok);
     if (SCRIPT_FILE_EXT.test(tok) || tok.includes('/.bin/') || tok.includes('/bin/')) {
       lastEnd = j;
       break;
     }
   }
   return {
-    path: lastEnd > startIndex ? args.slice(startIndex, lastEnd + 1).join(' ') : first,
+    path: lastEnd > startIndex ? parts.join(' ') : first,
     module: false,
     index: lastEnd,
   };
@@ -222,7 +295,8 @@ export function programNames(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): string[
   const executable = file ? baseName(file) : '';
   if (executable) names.add(stripScriptExtension(executable));
 
-  const first = args.length > 0 ? baseName(args[0]) : '';
+  const firstArg = args.at(0);
+  const first = firstArg ? baseName(firstArg) : '';
   if (first) names.add(stripScriptExtension(first));
 
   if (INTERPRETER.test(first) || INTERPRETER.test(executable)) {
@@ -233,11 +307,18 @@ export function programNames(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): string[
 }
 
 /** The script (or `-m` module) an interpreter runs, from its arguments, with its arg index. */
-export function interpreterScript(args: string[]): { path: string; module: boolean; index: number } | undefined {
-  for (let i = 1; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === '--') return args[i + 1] ? joinSpacedScript(args, i + 1) : undefined;
-    if (arg === '-m') return args[i + 1] ? { path: args[i + 1], module: true, index: i + 1 } : undefined;
+export function interpreterScript(
+  args: CommandArgs,
+  startIndex = 0,
+): { path: string; module: boolean; index: number } | undefined {
+  for (let i = startIndex + 1; ; i++) {
+    const arg = args.at(i);
+    if (arg === undefined) return undefined;
+    if (arg === '--') return args.at(i + 1) ? joinSpacedScript(args, i + 1) : undefined;
+    if (arg === '-m') {
+      const mod = args.at(i + 1);
+      return mod ? { path: mod, module: true, index: i + 1 } : undefined;
+    }
     if (arg.startsWith('-m') && arg.length > 2) return { path: arg.slice(2), module: true, index: i };
     if (OPTIONS_WITH_VALUE.has(arg)) {
       i += 1;
@@ -248,7 +329,6 @@ export function interpreterScript(args: string[]): { path: string; module: boole
     if (arg.startsWith('-')) continue;
     return joinSpacedScript(args, i);
   }
-  return undefined;
 }
 
 /**
@@ -256,20 +336,25 @@ export function interpreterScript(args: string[]): { path: string; module: boole
  * `deno run`, `bun run`, `bun x`, ...) starts, ignoring trailing arguments (such as URLs passed
  * to `npx mcp-remote https://...`). Shells (`sh`, `bash`, `zsh`) are never package launchers.
  */
-function launcherTargets(args: string[], startIndex: number): string[] {
-  const launcher = stripScriptExtension(baseName(args[startIndex] ?? ''));
+function launcherTargets(
+  args: CommandArgs,
+  startIndex: number,
+  subcommandLaunchers: Readonly<Record<string, ReadonlySet<string>>> = SUBCOMMAND_PACKAGE_LAUNCHERS,
+): string[] {
+  const launcher = stripScriptExtension(baseName(args.at(startIndex) ?? ''));
   let i = startIndex + 1;
   if (!DIRECT_PACKAGE_LAUNCHERS.has(launcher)) {
-    const allowed = SUBCOMMAND_PACKAGE_LAUNCHERS[launcher];
+    const allowed = subcommandLaunchers[launcher];
     if (!allowed) return [];
-    while (i < args.length && args[i].startsWith('-')) {
-      const flag = args[i];
+    while (true) {
+      const flag = args.at(i);
+      if (!flag || !flag.startsWith('-')) break;
       if (flag === '--') return [];
       if (LAUNCHER_VALUE_FLAGS.has(flag)) i += 2;
       else i += 1;
     }
-    const sub = args[i]?.toLowerCase();
-    if (launcher === 'uv' && sub === 'tool' && args[i + 1]?.toLowerCase() === 'run') {
+    const sub = args.at(i)?.toLowerCase();
+    if (launcher === 'uv' && sub === 'tool' && args.at(i + 1)?.toLowerCase() === 'run') {
       i += 2;
     } else if (sub && allowed.has(sub)) {
       i += 1;
@@ -281,19 +366,20 @@ function launcherTargets(args: string[], startIndex: number): string[] {
   const uvPythonShortFlag = launcher === 'uv' || launcher === 'uvx';
   const targets: string[] = [];
   const addCommand = (pos: number): void => {
-    const token = args[pos];
+    const token = args.at(pos);
     if (!token) return;
     if (INTERPRETER.test(baseName(token))) {
       targets.push(token);
-      const script = interpreterScript(args.slice(pos));
+      const script = interpreterScript(args, pos);
       if (script) targets.push(script.path);
     } else {
       targets.push(joinSpacedScript(args, pos).path);
     }
   };
 
-  for (; i < args.length; i++) {
-    const arg = args[i];
+  for (; ; i++) {
+    const arg = args.at(i);
+    if (arg === undefined) return targets;
     if (isLauncherInlineFlag(arg)) return targets;
     if (arg === '--') {
       addCommand(i + 1);
@@ -304,7 +390,8 @@ function launcherTargets(args: string[], startIndex: number): string[] {
       continue;
     }
     if (LAUNCHER_PACKAGE_FLAGS.has(arg)) {
-      if (args[i + 1]) targets.push(args[i + 1]);
+      const pkg = args.at(i + 1);
+      if (pkg) targets.push(pkg);
       i += 1;
       continue;
     }
@@ -321,12 +408,41 @@ function launcherTargets(args: string[], startIndex: number): string[] {
     addCommand(i);
     return targets;
   }
-  return targets;
 }
 
 function isPackageLauncher(name: string): boolean {
   const stripped = stripScriptExtension(name);
   return DIRECT_PACKAGE_LAUNCHERS.has(stripped) || Object.hasOwn(SUBCOMMAND_PACKAGE_LAUNCHERS, stripped);
+}
+
+function isWrapperPackageLauncher(name: string): boolean {
+  const stripped = stripScriptExtension(name);
+  return DIRECT_PACKAGE_LAUNCHERS.has(stripped) || Object.hasOwn(WRAPPER_SUBCOMMAND_LAUNCHERS, stripped);
+}
+
+/**
+ * True when the process runs a package-launcher wrapper (`npx`, `npm exec`, `pnpx`, `pnpm dlx/exec`,
+ * `yarn dlx/exec`, `bunx`, `bun x`, `uvx`, `uv run`, `uv tool run`, `pipx run`, including
+ * `node .../npm-cli.js exec` or `node .../npx ...`) with a launched target. Never matches shells
+ * (`sh`, `bash`, `zsh`) or in-process script runtimes (`deno run`, `bun run`).
+ */
+export function isPackageLauncherProcess(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): boolean {
+  const { args } = parseProcessCommand(raw);
+  const firstBase = baseName(args.at(0) ?? '');
+  if (isWrapperPackageLauncher(firstBase) && launcherTargets(args, 0, WRAPPER_SUBCOMMAND_LAUNCHERS).length > 0) {
+    return true;
+  }
+  if (INTERPRETER.test(firstBase)) {
+    const script = interpreterScript(args);
+    if (
+      script &&
+      isWrapperPackageLauncher(baseName(script.path)) &&
+      launcherTargets(args, script.index, WRAPPER_SUBCOMMAND_LAUNCHERS).length > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -339,9 +455,10 @@ export function programIdentity(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): stri
   // On macOS `file` is the full path of the executable (ps comm), spaces included; omitted when
   // `name` is a process title so title arguments never leak into host patterns.
   const parts: string[] = [];
+  const first = args.at(0);
   if (file) parts.push(file);
-  if (args[0]) parts.push(args[0]);
-  if (INTERPRETER.test(baseName(args[0] ?? '')) || (file && INTERPRETER.test(baseName(file)))) {
+  if (first) parts.push(first);
+  if (INTERPRETER.test(baseName(first ?? '')) || (file && INTERPRETER.test(baseName(file)))) {
     const script = interpreterScript(args);
     if (script) parts.push(script.path);
   }
@@ -355,7 +472,7 @@ export function programIdentity(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): stri
  */
 export function mcpIdentityParts(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): string[] {
   const { file, args } = parseProcessCommand(raw);
-  const first = args[0] ?? '';
+  const first = args.at(0) ?? '';
   const firstBase = baseName(first);
   const parts: string[] = [];
   if (file) parts.push(file);
@@ -389,7 +506,7 @@ export function mcpIdentityParts(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): str
 export function isClaudeCodeInstall(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): boolean {
   const { file, args } = parseProcessCommand(raw);
   if (file && CLAUDE_CODE_INSTALL.test(file)) return true;
-  const first = args[0] ?? '';
+  const first = args.at(0) ?? '';
   if (first && CLAUDE_CODE_INSTALL.test(first)) return true;
   const firstBase = baseName(first);
   if (INTERPRETER.test(firstBase)) {
@@ -400,6 +517,19 @@ export function isClaudeCodeInstall(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): 
 }
 
 /**
+ * Immediate arguments passed to a program itself: after `args[0]` for a native binary, or after the
+ * interpreter script when launched via `node .../claude-code/cli.js ...`. Never inspects later
+ * arguments or prompts.
+ */
+export function programLeadingArgs(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): [string?, string?] {
+  const { args } = parseProcessCommand(raw);
+  const firstBase = baseName(args.at(0) ?? '');
+  const argStart = INTERPRETER.test(firstBase) ? interpreterScript(args)?.index : 0;
+  if (argStart === undefined) return [];
+  return [args.at(argStart + 1), args.at(argStart + 2)];
+}
+
+/**
  * The resolved program/script name and its immediate subcommand, for dev-server matching.
  * Never inspects flags or arguments after the immediate subcommand.
  */
@@ -407,7 +537,7 @@ export function programCommand(
   raw: Pick<RawProcessInfo, 'name' | 'cmd'>,
 ): { file: string; program: string; subcommand?: string } | undefined {
   const { file: rawFile, args } = parseProcessCommand(raw);
-  const firstBase = baseName(args[0] ?? '');
+  const firstBase = baseName(args.at(0) ?? '');
   if (INTERPRETER.test(firstBase)) {
     const script = interpreterScript(args);
     if (!script) return undefined;
@@ -415,7 +545,7 @@ export function programCommand(
     return {
       file,
       program: script.module ? file : stripScriptExtension(file),
-      subcommand: args[script.index + 1]?.toLowerCase(),
+      subcommand: args.at(script.index + 1)?.toLowerCase(),
     };
   }
   const file = firstBase || (rawFile ? baseName(rawFile) : '');
@@ -423,6 +553,6 @@ export function programCommand(
   return {
     file,
     program: stripScriptExtension(file),
-    subcommand: args[1]?.toLowerCase(),
+    subcommand: args.at(1)?.toLowerCase(),
   };
 }

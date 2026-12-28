@@ -25,7 +25,10 @@ export {
 } from './config-file.js';
 
 export interface ConfigLimits {
-  /** Seconds without CPU activity before an orphaned process (parent gone) counts as frozen. */
+  /**
+   * Seconds after which an idle process whose parent is gone counts as frozen: from the scan that saw
+   * the parent go, else from its start.
+   */
   mcpSilenceTimeoutSec: number;
   /** Hours after which a session outside the current repository (any, without one) counts as stale. */
   staleSessionHours: number;
@@ -95,7 +98,7 @@ function isProgramName(value: unknown): value is string {
 }
 
 function validLimit(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.floor(value) : null;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : null;
 }
 
 const CONFIG_SCHEMA: ConfigFileSchema = {
@@ -107,7 +110,7 @@ const CONFIG_SCHEMA: ConfigFileSchema = {
 
 /** What each setting does. Shown by `strayps config`; the README table mirrors it. */
 export const CONFIG_KEY_INFO: Record<ConfigKey, string> = {
-  'limits.mcpSilenceTimeoutSec': 'seconds without CPU activity before an orphaned process (its parent is gone) counts as frozen',
+  'limits.mcpSilenceTimeoutSec': 'seconds after which an idle process whose parent is gone counts as frozen: from the scan that saw the parent go, else from its start',
   'limits.staleSessionHours': 'hours after which a session outside the current repository (any session when there is none) counts as stale, if it is also idle for ten minutes (no new process, under 8 s CPU time)',
   agents:
     'more program names to treat as coding agents (exact name, e.g. vibe); agents that start MCP servers are found without this',
@@ -196,6 +199,10 @@ export class ConfigManager {
   private overrides: ConfigOverrides;
   private readOnly: boolean;
   private sources: Record<ConfigKey, ConfigSource>;
+  private fileState: { repo: FileRead['state']; global: FileRead['state'] } = {
+    repo: 'missing',
+    global: 'missing',
+  };
   private lastSignature = { repo: signature(EMPTY_READ), global: signature(EMPTY_READ) };
 
   /**
@@ -301,6 +308,11 @@ export class ConfigManager {
     return this.globalPath !== null && entryThere(this.globalPath);
   }
 
+  /** Whether each settings file was missing, read as a valid object, or refused/invalid. */
+  public getFileStates(): { repo: FileRead['state']; global: FileRead['state'] } {
+    return { ...this.fileState };
+  }
+
   public isReadOnly(): boolean {
     return this.readOnly;
   }
@@ -314,6 +326,7 @@ export class ConfigManager {
     const { repo, global } = this.readLayers();
     const merged = this.merge(repo.read, global.read);
     this.config = merged.config;
+    this.fileState = { repo: repo.read.state, global: global.read.state };
     this.warnings = [...startupWarnings(repo.read), ...merged.notices];
     this.globalWarnings = startupWarnings(global.read);
     this.lastSignature = { repo: signature(repo.read), global: signature(global.read) };
@@ -345,6 +358,7 @@ export class ConfigManager {
     const before = this.getConfig();
     const merged = this.merge(repo.read, global.read);
     this.config = merged.config;
+    this.fileState = { repo: repo.read.state, global: global.read.state };
     this.warnings = [...repo.read.notices, ...merged.notices];
     this.globalWarnings = [...global.read.notices];
     this.lastSignature = { repo: signature(repo.read), global: signature(global.read) };
@@ -372,6 +386,7 @@ export class ConfigManager {
       };
     }
     writeConfigText(filePath, JSON.stringify(this.config, null, 2) + '\n');
+    this.fileState.repo = 'ok';
     for (const key of CONFIG_KEYS) this.sources[key] = 'repo';
     return filePath;
   }
@@ -402,7 +417,7 @@ export class ConfigManager {
       const overrideValue = this.overrides.limits?.[key];
       const validOverride = overrideValue === undefined ? null : validLimit(overrideValue);
       if (overrideValue !== undefined && validOverride === null) {
-        notices.push(`limits.${key} override must be a number >= 1 (got ${JSON.stringify(overrideValue)}), ignored`);
+        notices.push(`limits.${key} override must be a whole number >= 1 (got ${JSON.stringify(overrideValue)}), ignored`);
       }
       if (validOverride !== null) {
         limits[key] = validOverride;

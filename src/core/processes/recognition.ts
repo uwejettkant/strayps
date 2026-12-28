@@ -7,9 +7,11 @@ import {
   INTERPRETER,
   interpreterScript,
   isClaudeCodeInstall,
+  isPackageLauncherProcess,
   mcpIdentityParts,
   parseProcessCommand,
   programIdentity,
+  programLeadingArgs,
   programNames,
 } from './program-names.js';
 import type { ProcessTree } from './tree.js';
@@ -27,7 +29,7 @@ export const LAUNCHER_NAMES = new Set([
   // login: Terminal.app and Ghostty start the shell through it, and an MCP server run by hand in
   // such a tab made login an agent (review, 20.11.2026)
   'sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'env', 'nohup', 'timeout', 'login',
-  'npm', 'npx', 'pnpm', 'pnpx', 'yarn', 'bunx', 'corepack', 'uv', 'uvx', 'pipx',
+  'npm', 'npm-cli', 'npx', 'npx-cli', 'pnpm', 'pnpx', 'yarn', 'bunx', 'corepack', 'uv', 'uvx', 'pipx',
 ]);
 
 /**
@@ -116,7 +118,7 @@ export function isAppOrTerminal(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): bool
   const rawName = (raw.name ?? '').trim();
   const cmd = (raw.cmd ?? '').trim();
   const { file: nameFile, args } = parseProcessCommand(raw);
-  const first = args[0] ?? '';
+  const first = args.at(0) ?? '';
 
   // Claude Code's native binary lives under .../claude-code/.../claude.app/Contents/MacOS/claude:
   // that is the coding agent, never Claude Desktop (/Applications/Claude.app).
@@ -191,6 +193,10 @@ export function recognizeProcess(
     return null;
   }
 
+  if (isClaudeMcpServerMode(raw)) {
+    return { category: 'mcp' };
+  }
+
   const detectedBy = agentByName(raw, agentNames);
   if (detectedBy) {
     return { category: 'agent', detectedBy };
@@ -200,6 +206,18 @@ export function recognizeProcess(
     return { category: 'mcp' };
   }
   return null;
+}
+
+/**
+ * Narrow closed list of MCP-server modes of Claude Code itself (maintainer decision, 27.12.2026).
+ * VS Code's Claude Code extension starts `<claude> --claude-in-chrome-mcp`, and `claude mcp serve`
+ * runs Claude Code as an MCP server: neither is an interactive agent session. Checked only on the
+ * immediate leading argument position of a Claude process so prompts and later flags never match.
+ */
+function isClaudeMcpServerMode(raw: RawProcessInfo): boolean {
+  if (!isClaudeCodeInstall(raw) && !programNames(raw).includes('claude')) return false;
+  const [arg1, arg2] = programLeadingArgs(raw);
+  return arg1 === '--claude-in-chrome-mcp' || (arg1 === 'mcp' && arg2 === 'serve');
 }
 
 /** An agent recognized by its program name: a built-in name, or one from the `agents` setting. */
@@ -237,7 +255,11 @@ export function findMcpClient(
     if (IGNORED_SYSTEM_PATTERNS.some((pattern) => text.toLowerCase().includes(pattern))) {
       return undefined;
     }
-    const launcher = programNames(ancestor).some((name) => LAUNCHER_NAMES.has(name));
+    // An ancestor already recognized as an agent (e.g. `agents: ['yarn']`) is itself the client
+    if (categoryOf(cur) === 'agent') return cur;
+    const launcher =
+      programNames(ancestor).some((name) => LAUNCHER_NAMES.has(name)) ||
+      isPackageLauncherProcess(ancestor);
     if (!launcher && categoryOf(cur) !== 'mcp') return cur;
   }
   return undefined;
@@ -254,6 +276,57 @@ export function isSystemdUser(raw: Pick<RawProcessInfo, 'ppid' | 'name' | 'cmd'>
 }
 
 /**
+ * True when the parent of a process is gone: PID 1 or Linux's `systemd --user` took it over, and it
+ * is still in the process group it was started in. PPID 1 alone does not mean that: on macOS
+ * launchd is the parent of every app started from the Dock or Finder, and makes each one the leader
+ * of its own process group, as `systemd --user` does with the services it starts. In a container
+ * PID 1 is often the program itself, and what it starts stays in its group. Without a known group
+ * there is no evidence, so nothing is called orphaned; 0 is how Linux shows a group outside the PID
+ * namespace (`unshare --pid --fork`).
+ */
+export function lostItsParent(
+  { pid, ppid, pgid }: Pick<RawProcessInfo, 'pid' | 'ppid' | 'pgid'>,
+  adoptedBySubreaper: boolean,
+): boolean {
+  const isGroupKnown = pgid !== undefined && pgid !== 0;
+  return (ppid === 1 || adoptedBySubreaper) && isGroupKnown && pgid !== pid && pgid !== ppid;
+}
+
+/** The launcher above an orphan that lost its parent (see `orphanedVia`). */
+export interface OrphanedVia {
+  pid: number;
+  /** Its program name (npm, uv, sh, ...). */
+  launcher: string;
+}
+
+/**
+ * The launcher (npm exec, uvx, a shell) above `raw` that lost its parent and leaves `raw` behind
+ * with it. An agent that dies takes neither its `npm exec` wrapper along nor the server below it,
+ * and only the wrapper moves to PID 1: that server stayed STANDBY, "waiting for tool call", for good
+ * (seen on 23.12.2026). Undefined as soon as anything else lies in between, such as an agent, an app
+ * or another MCP server (a proxy): that one started it and still runs, whatever became of its own
+ * parent (safety review, 24.12.2026).
+ */
+export function orphanedVia(
+  raw: RawProcessInfo,
+  tree: ProcessTree,
+  categoryOf: (pid: number) => ProcessCategory | undefined,
+): OrphanedVia | undefined {
+  for (const cur of tree.ancestors(raw.pid)) {
+    const above = tree.get(cur);
+    // Also one the `agents` setting names like a launcher (yarn): an agent is never passed
+    if (!above || categoryOf(cur) === 'agent') return undefined;
+    const launcher =
+      programNames(above).find((name) => LAUNCHER_NAMES.has(name)) ??
+      (isPackageLauncherProcess(above) ? baseName(parseProcessCommand(above).args.at(0) ?? above.name) : undefined);
+    if (launcher === undefined) return undefined;
+    const parent = above.ppid ? tree.get(above.ppid) : undefined;
+    if (lostItsParent(above, Boolean(parent && isSystemdUser(parent)))) return { pid: cur, launcher };
+  }
+  return undefined;
+}
+
+/**
  * The application a process tree hangs off (VS Code, Claude Desktop, a terminal, ...), from the
  * nearest ancestor that is one; 'detached' for a process whose parent is PID 1, or an orphan
  * adopted by Linux `systemd --user` (its process group no longer matches its PID).
@@ -262,9 +335,7 @@ export function detectHost(raw: RawProcessInfo, tree: ProcessTree): string | und
   if (!raw.ppid) return undefined;
   if (raw.ppid === 1) return 'detached';
   const parent = tree.get(raw.ppid);
-  if (parent && isSystemdUser(parent) && raw.pgid !== undefined && raw.pgid !== raw.pid) {
-    return 'detached';
-  }
+  if (parent && isSystemdUser(parent) && lostItsParent(raw, true)) return 'detached';
   for (const cur of tree.ancestors(raw.pid)) {
     const ancestor = tree.get(cur);
     if (!ancestor) return undefined;
