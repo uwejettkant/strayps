@@ -120,10 +120,12 @@ export function isAppOrTerminal(raw: Pick<RawProcessInfo, 'name' | 'cmd'>): bool
   const { file: nameFile, args } = parseProcessCommand(raw);
   const first = args.at(0) ?? '';
 
-  // Claude Code's native binary lives under .../claude-code/.../claude.app/Contents/MacOS/claude:
-  // that is the coding agent, never Claude Desktop (/Applications/Claude.app).
-  if (nameFile && !/\/claude-code\//i.test(nameFile) && APP_BUNDLE_IN_NAME.test(nameFile)) return true;
-  if (!/\/claude-code\//i.test(first) && APP_BUNDLE_IN_CMD.test(cmd)) return true;
+  // Claude Code's native binary lives under .../claude-code/.../claude.app/Contents/MacOS/claude
+  // (or .../claude-code-*/.../claude.app/Contents/MacOS/claude in Claude Desktop): that is the
+  // coding agent, never Claude Desktop (/Applications/Claude.app).
+  const claudeInstall = isClaudeCodeInstall(raw);
+  if (nameFile && !claudeInstall && APP_BUNDLE_IN_NAME.test(nameFile)) return true;
+  if (!claudeInstall && APP_BUNDLE_IN_CMD.test(cmd)) return true;
 
   // Anchored with ^...$, so a process title like "npm exec ... /x/Cursor Helper (Renderer)" never matches.
   if (APP_HELPER_NAME.test(nameFile ? baseName(nameFile) : rawName)) return true;

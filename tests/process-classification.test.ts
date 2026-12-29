@@ -916,13 +916,50 @@ describe('editors, desktop apps and terminals, by their program file', () => {
   it('never takes Claude Code for Claude Desktop, nor another program of an app bundle for the app', () => {
     // Claude Code's native binary lives in a bundle named claude.app: it is the coding agent
     const native = '/Users/dev/Library/Application Support/Claude/claude-code/2.1.308/claude.app/Contents/MacOS/claude';
+    const desktopCopy = '/Users/dev/Library/Application Support/Claude/claude-code-fixed/a/claude.app/Contents/MacOS/claude';
     expect(app(native)).toBe(false);
     expect(app('claude', '/opt/claude-code/2.1.308/claude.app/Contents/MacOS/claude --model x')).toBe(false);
+    expect(app(desktopCopy)).toBe(false);
+    expect(app('claude', `${desktopCopy} --model x`)).toBe(false);
+    // Counter-direction: a helper binary or editor whose arguments mention claude-code still counts as an app
+    expect(
+      app(
+        '/Users/dev/Library/Application Support/Claude/claude-code-fixed/a/claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper',
+      ),
+    ).toBe(true);
+    expect(
+      app(
+        '/Applications/Visual Studio Code.app/Contents/MacOS/Code',
+        '/Applications/Visual Studio Code.app/Contents/MacOS/Code /work/claude-code/cli.js',
+      ),
+    ).toBe(true);
     // build tools, bundled Java, framework Python and browsers an agent drives are not the app
     expect(app('/Applications/Xcode.app/Contents/Developer/usr/bin/git')).toBe(false);
     expect(app('/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home/bin/java', '/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home/bin/java -jar x.jar')).toBe(false);
     expect(app('/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python')).toBe(false);
     expect(app('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')).toBe(false);
+  });
+
+  it('keeps wrapper accounting and pause targets intact under Claude Desktop claude-code-* sessions', async () => {
+    const desktopCopy = '/Users/dev/Library/Application Support/Claude/claude-code-fixed/a/claude.app/Contents/MacOS/claude';
+    const { monitor } = setup([
+      { pid: 100, ppid: 1, pgid: 100, name: desktopCopy, cmd: `${desktopCopy} --args-from-env`, cwd: REPO, rssKb: 102_400, etime: '00:10:00' },
+      // Intermediate shell launcher under the agent + MCP server: only collected as wrapper when the agent is not mistaken for an app
+      { pid: 101, ppid: 100, pgid: 100, name: 'zsh', cmd: 'zsh -c "node /x/node_modules/.bin/mcp-server-git"', cwd: REPO, rssKb: 10_240, etime: '00:10:00' },
+      { pid: 102, ppid: 101, pgid: 100, name: 'node', cmd: 'node /x/node_modules/.bin/mcp-server-git', cwd: REPO, rssKb: 20_480, etime: '00:10:00' },
+      // Sub-agent of the same binary running a child tool process: hostOnTheWay must not treat the sub-agent as an app
+      { pid: 110, ppid: 100, pgid: 100, name: desktopCopy, cmd: `${desktopCopy} --args-from-env`, cwd: REPO, rssKb: 81_920, etime: '00:08:00' },
+      { pid: 111, ppid: 110, pgid: 100, name: 'node', cmd: 'node /x/node_modules/.bin/vitest', cwd: REPO, rssKb: 30_720, etime: '00:05:00' },
+    ]);
+    const byPid = new Map((await monitor.scan(5_000_000)).map((p) => [p.pid, p]));
+    expect(byPid.get(100)).toMatchObject({ category: 'agent', cmd: 'claude-code', pauseTarget: true });
+    expect(byPid.get(102)).toMatchObject({
+      category: 'mcp',
+      agentPid: 100,
+      pauseTarget: true,
+      wrappers: [expect.objectContaining({ pid: 101 })],
+    });
+    expect(byPid.get(111)).toMatchObject({ category: 'child', agentPid: 110, pauseTarget: true });
   });
 
   it('never takes a program for an app because of a word in a path or an argument', () => {
