@@ -129,7 +129,10 @@
               0 events
             </span>
           </div>
-          <p class="text-xs text-[#8FA197]">Stale and orphaned processes, ended sessions, pauses</p>
+          <p class="relative text-xs text-[#8FA197]">
+            <span id="activity-list-about">Stale and orphaned processes, ended sessions, pauses</span>
+            <span id="activity-list-waits" class="absolute inset-0 text-amber-300" title="This list is written again as soon as nothing in it is selected" hidden>waits while text in it is selected</span>
+          </p>
         </div>
 
         <div id="activity-list" class="divide-y divide-[#16201B] max-h-[460px] lg:max-h-none lg:flex-1 lg:min-h-0 overflow-y-auto p-2 space-y-1">
@@ -146,7 +149,10 @@
             <h2 id="proc-heading" class="text-sm font-semibold text-[#F2F7F4]">
               <span class="text-[#5BE49B]">$</span> watch -n 2 ps aux | grep mcp
             </h2>
-            <p class="text-xs text-[#8FA197]">CPU/RAM heartbeat of agents and MCP servers</p>
+            <p class="relative text-xs text-[#8FA197]">
+              <span id="process-list-about">CPU/RAM heartbeat of agents and MCP servers</span>
+              <span id="process-list-waits" class="absolute inset-0 text-amber-300" title="This list is written again as soon as nothing in it is selected" hidden>waits while text in it is selected</span>
+            </p>
           </div>
         </div>
 
@@ -245,11 +251,15 @@
       document.getElementById('metric-mcp').textContent = String(mcp.length);
       document.getElementById('metric-mcp-mb').textContent = mbOf(mcp) + wrapperSuffix(uniqueWrappers(mcp));
       document.getElementById('metric-procs').textContent = String(stale.length);
+      // Old enough to be stale, but not watched for ten minutes yet: "none seen" said too much of
+      // them for the first ten minutes of strayps watch (audit, 28.12.2026)
+      const unknown = procs.filter((p) => p.staleUnknown === true).length;
+      const unknownNote = unknown > 0 ? ' · stale not known yet for ' + unknown + ' (takes 10m)' : '';
       const frozenEl = document.getElementById('metric-frozen');
       frozenEl.textContent =
         stale.length > 0
-          ? 'stale/frozen · ' + mbOf(stale) + wrapperSuffix(uniqueWrappers(stale))
-          : 'none seen · ' + mbOf(procs) + ' monitored' + wrapperSuffix(uniqueWrappers(procs));
+          ? 'stale/frozen · ' + mbOf(stale) + wrapperSuffix(uniqueWrappers(stale)) + unknownNote
+          : 'none seen' + unknownNote + ' · ' + mbOf(procs) + ' monitored' + wrapperSuffix(uniqueWrappers(procs));
       frozenEl.className = stale.length > 0 ? 'text-xs text-amber-400 font-semibold' : 'text-xs text-[#8FA197]';
       document.getElementById('metric-silence-limit').textContent =
         'frozen: orphaned for ' + cfg.limits.mcpSilenceTimeoutSec + 's and idle · stale: ' +
@@ -276,18 +286,30 @@
       return false;
     }
 
+    // A list that waits for a selection to end says so in its heading: its rows stood still without
+    // a word while the numbers above them went on (audit, 28.12.2026). The note takes the place of
+    // the line that says what the list is, which keeps its room: nothing moves under a selection,
+    // at any width. Not "paused" or "held": those are words for processes here.
+    function showWaitNote(id) {
+      const note = document.getElementById(id + '-waits');
+      const about = document.getElementById(id + '-about');
+      if (!note || !about) return;
+      const waits = deferredMarkup.has(id);
+      note.hidden = !waits;
+      about.style.visibility = waits ? 'hidden' : '';
+    }
+
     function updateList(container, markup) {
       if (renderedMarkup.get(container.id) === markup) {
         deferredMarkup.delete(container.id);
-        return;
-      }
-      if (hasSelectionInside(container)) {
+      } else if (hasSelectionInside(container)) {
         deferredMarkup.set(container.id, markup);
-        return;
+      } else {
+        deferredMarkup.delete(container.id);
+        renderedMarkup.set(container.id, markup);
+        container.innerHTML = markup;
       }
-      deferredMarkup.delete(container.id);
-      renderedMarkup.set(container.id, markup);
-      container.innerHTML = markup;
+      showWaitNote(container.id);
     }
 
     document.addEventListener('selectionchange', () => {
@@ -297,6 +319,7 @@
         deferredMarkup.delete(id);
         renderedMarkup.set(id, markup);
         container.innerHTML = markup;
+        showWaitNote(id);
       }
     });
 

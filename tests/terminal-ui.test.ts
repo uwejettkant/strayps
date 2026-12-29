@@ -317,7 +317,8 @@ describe('running commands against a session', () => {
 
     const killBridge = runCommand(h.session, parseCommand('kill 601'));
     expect(killBridge.confirm?.prompt).not.toContain('agent session');
-    expect(killBridge.confirm?.details?.[0]).toContain('PID 601  mcp');
+    // Named, not "native-binary/claude" cut somewhere in its install path
+    expect(killBridge.confirm?.details?.[0]).toContain('PID 601  mcp  claude-code  ');
 
     const killServe = runCommand(h.session, parseCommand('kill 602'));
     expect(killServe.confirm?.prompt).not.toContain('agent session');
@@ -326,6 +327,34 @@ describe('running commands against a session', () => {
     const killAgent = runCommand(h.session, parseCommand('kill 603'));
     expect(killAgent.confirm?.prompt).toContain('Its agent session ends.');
     expect(killAgent.confirm?.details?.[0]).toContain('PID 603  agent');
+  });
+
+  it('names a program whose path holds spaces by its file name in the kill confirmation', async () => {
+    // macOS reports a program by its whole path. Cut at the first space, the question named a
+    // process below "Application Support" just "Application" (audit, 28.12.2026).
+    const dir = '/Users/dev/Library/Application Support/Tools';
+    const deep = `${dir}/${'nested-directory/'.repeat(5)}bin`;
+    const hostile = '\u001b]0;pwned\u0007';
+    const h = createHarness({
+      procs: [
+        { pid: 300, name: 'claude', cmd: 'claude', cwd: OTHER, rssKb: 102_400, etime: '02:00:00' },
+        { pid: 350, ppid: 300, name: `${dir}/bin/lsp proxy`, cmd: `${dir}/bin/lsp proxy --stdio`, rssKb: 20_480, etime: '02:00:00' },
+        // The shown command line ends inside the path: the name still comes from the whole path
+        { pid: 351, ppid: 300, name: `${deep}/lsp-proxy`, cmd: `${deep}/lsp-proxy --stdio`, rssKb: 20_480, etime: '02:00:00' },
+        { pid: 352, ppid: 300, name: `${dir}/bin/tool${hostile}`, cmd: `${dir}/bin/tool${hostile} --stdio`, rssKb: 20_480, etime: '02:00:00' },
+        // Without a space in the path nothing changes: the first word of the command line
+        { pid: 353, ppid: 300, name: '/opt/tools/bin/helper', cmd: '/opt/tools/bin/helper --stdio', rssKb: 20_480, etime: '02:00:00' },
+      ],
+    });
+    await h.monitor.scan();
+
+    const lineOf = (pid: number) => runCommand(h.session, parseCommand(`kill ${pid}`)).confirm?.details?.[0] ?? '';
+    expect(lineOf(350)).toContain('PID 350  child  lsp proxy  ');
+    expect(h.monitor.getProcesses().find((p) => p.pid === 351)?.cmd).toMatch(/\.\.\.$/);
+    expect(lineOf(351)).toContain('PID 351  child  lsp-proxy  ');
+    expect(lineOf(352)).toContain('PID 352  child  tool?]0;pwned?  ');
+    expect(lineOf(352)).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    expect(lineOf(353)).toContain('PID 353  child  helper  ');
   });
 
   it('names unlisted wrappers and their memory in kill confirmations without signalling them, sanitizing hostile commands', async () => {
@@ -1391,10 +1420,110 @@ describe('strayps status', () => {
       input.write('status\n');
       await new Promise((resolve) => setImmediate(resolve));
       expect(lines).toContain(`  Processes:   4 monitored (~40.0 MB) · ${count}`);
-      expect(lines.join('\n')).not.toContain('Stale:');
+      expect(lines.join('\n')).not.toContain('strayps watch tells');
+      // For how many it cannot tell yet, and when it will: "1 stale/frozen" read as the whole
+      // answer for the first ten minutes (audit, 28.12.2026)
+      expect(lines.filter((line) => /^ +(Stale:|Known once)/.test(line))).toEqual(
+        watchedSec === 0
+          ? [
+              '  Stale:       not known yet for 3 processes older than 6 h.',
+              '               Known once strayps has watched them for 10 minutes.',
+            ]
+          : [],
+      );
       reporter.stop();
       session.dispose();
     }
+  });
+
+  it('says in the full-screen view for how many processes stale is not known yet, at any width', async () => {
+    const screenOf = async (table: RawProcessInfo[], watchedSec: number, view: Partial<FrameView> = {}) => {
+      const session = await scanned(async () => table, watchedSec);
+      const frame = renderFrame({
+        snapshot: session.getSnapshot(),
+        cols: 120,
+        rows: 34,
+        version: '9.9.9',
+        dashboardUrl: null,
+        demo: false,
+        input: '',
+        notice: null,
+        confirmPrompt: null,
+        overlay: null,
+        palette: createPalette(false),
+        now: 0,
+        ...view,
+      });
+      session.dispose();
+      for (const line of frame.lines) expect(line.length).toBeLessThanOrEqual(view.cols ?? 120);
+      return frame.lines.join('\n');
+    };
+    const sessionsOnly = oldTable.slice(0, 3);
+    const note = 'stale not known yet for 3 (takes 10m)';
+
+    // Wide, and one metric per line at 80 columns
+    for (const cols of [120, 80]) {
+      expect(await screenOf(sessionsOnly, 0, { cols })).toContain(`LEFT BEHIND none seen · ${note}`);
+      expect(await screenOf(oldTable, 0, { cols })).toContain(`LEFT BEHIND 1 stale/frozen · ~10 MB · ${note}`);
+      // Watched for ten minutes: what is stale is counted, and the note goes
+      const later = await screenOf(oldTable, STALE_QUIET_SEC, { cols });
+      expect(later).toContain('LEFT BEHIND 4 stale/frozen · ~40 MB');
+      expect(later).not.toContain('not known yet');
+    }
+    // Nothing old: "none seen" stays as it was, in two columns at 120
+    expect(await screenOf(sessionsOnly.map((p) => ({ ...p, etime: '01:00:00' })), 0)).toMatch(/LEFT BEHIND none seen {2,}PAUSED/);
+    // When LEFT BEHIND is too wide for a half-width column (e.g. stale-unknown note + frozen at 104
+    // or 120 columns), metrics stack into four rows so PAUSED is never clipped off the right edge.
+    const pausedSnapshot = (await scanned(async () => oldTable, 0));
+    const snapshotWithPaused = {
+      ...pausedSnapshot.getSnapshot(),
+      processes: pausedSnapshot.getSnapshot().processes.map((p, idx) => (idx < 2 ? { ...p, paused: true } : p)),
+    };
+    pausedSnapshot.dispose();
+    for (const cols of [104, 120]) {
+      const frame = renderFrame({
+        snapshot: snapshotWithPaused,
+        cols,
+        rows: 34,
+        version: '9.9.9',
+        dashboardUrl: null,
+        demo: false,
+        input: '',
+        notice: null,
+        confirmPrompt: null,
+        overlay: null,
+        palette: createPalette(false),
+        now: 0,
+      });
+      for (const line of frame.lines) expect(line.length).toBeLessThanOrEqual(cols);
+      const out = frame.lines.join('\n');
+      expect(out).toContain(`LEFT BEHIND 1 stale/frozen · ~10 MB · ${note}`);
+      expect(out).toContain('PAUSED     2 held — resume continues them');
+    }
+    // Wide enough for both pairs: two aligned columns with MCP and PAUSED at the same offset
+    const wideFrame = renderFrame({
+      snapshot: snapshotWithPaused,
+      cols: 160,
+      rows: 34,
+      version: '9.9.9',
+      dashboardUrl: null,
+      demo: false,
+      input: '',
+      notice: null,
+      confirmPrompt: null,
+      overlay: null,
+      palette: createPalette(false),
+      now: 0,
+    });
+    const row1 = wideFrame.lines.find((l) => l.includes('AGENTS'))!;
+    const row2 = wideFrame.lines.find((l) => l.includes('LEFT BEHIND'))!;
+    expect(row1.indexOf('MCP')).toBe(81);
+    expect(row2.indexOf('PAUSED')).toBe(81);
+    expect(row2).toContain('PAUSED     2 held — resume continues them');
+
+    // The one status line of a small terminal, and the list behind "status"
+    expect(await screenOf(sessionsOnly, 0, { cols: 58 })).toContain(` 2 agents · 1 MCP · ${note}`);
+    expect(await screenOf(oldTable, 0, { cols: 160, overlay: 'processes' })).toContain(`1 stale/frozen (~10 MB) · ${note}`);
   });
 
   it('fails when the process table cannot be read, instead of reporting a machine without agents', async () => {

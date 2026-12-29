@@ -11,6 +11,7 @@ import {
   rowText,
   sanitize,
   severityStyle,
+  staleUnknownNote,
   statusStyle,
   type Style,
   tildify,
@@ -120,6 +121,7 @@ function metricCells(view: FrameView): Seg[][] {
     seg(`${mcp.length} server${mcp.length === 1 ? '' : 's'}`, p.strong),
     seg(`  ${sumMemory(mcp)}${wrapperParen(mcpWrappers.length, sumMemory(mcpWrappers))}`, p.dim),
   ];
+  const unknownNote = staleUnknownNote(snapshot.processes);
   const leftCell: Seg[] = [
     seg(' LEFT BEHIND', p.dim),
     totals.staleCount > 0
@@ -127,7 +129,9 @@ function metricCells(view: FrameView): Seg[][] {
           ` ${totals.staleCount} stale/frozen · ${totals.stale}${wrapperParen(totals.staleWrapperCount, totals.staleWrapperTotal)}`,
           p.warn,
         )
-      : seg(' none seen', p.ok),
+      : // Not the green of "all clear" while some processes are not judged yet
+        seg(' none seen', unknownNote ? p.dim : p.ok),
+    unknownNote ? seg(` · ${unknownNote}`, p.dim) : seg(''),
   ];
   const pausedCell: Seg[] = [
     seg(' PAUSED     ', p.dim),
@@ -142,12 +146,14 @@ function compactMetrics(view: FrameView): Seg[] {
   const agents = snapshot.processes.filter((proc) => proc.category === 'agent').length;
   const mcp = snapshot.processes.filter((proc) => proc.category === 'mcp').length;
   const paused = snapshot.processes.filter((proc) => proc.paused).length;
+  const unknownNote = staleUnknownNote(snapshot.processes);
   return [
     seg(` ${agents} agents · ${mcp} MCP`),
     totals.staleCount > 0
       ? seg(` · ${totals.staleCount} stale/frozen (${totals.stale})`, p.warn)
       : seg(''),
     paused > 0 ? seg(` · ${paused} paused`, p.warn) : seg(''),
+    unknownNote ? seg(` · ${unknownNote}`, p.dim) : seg(''),
   ];
 }
 
@@ -250,11 +256,12 @@ function processOverlayRows(view: FrameView, available: number): Seg[][] {
     totals.staleWrapperCount > 0
       ? ` + ${totals.staleWrapperTotal} in ${totals.staleWrapperCount} wrapper${totals.staleWrapperCount === 1 ? '' : 's'}`
       : '';
+  const unknownNote = staleUnknownNote(view.snapshot.processes);
   const rows: Seg[][] = [
     [
       seg(' ALL PROCESSES', p.strong),
       seg(
-        `  ${totals.count} monitored · ${totals.total}${wrapperParen(totals.wrapperCount, totals.wrapperTotal)} · ${totals.staleCount} stale/frozen (${totals.stale}${staleWrapperNote})`,
+        `  ${totals.count} monitored · ${totals.total}${wrapperParen(totals.wrapperCount, totals.wrapperTotal)} · ${totals.staleCount} stale/frozen (${totals.stale}${staleWrapperNote})${unknownNote ? ` · ${unknownNote}` : ''}`,
         p.dim,
       ),
     ],
@@ -391,13 +398,21 @@ export function renderFrame(view: FrameView): Frame {
     body.push(...processRows(view, split.processes));
   } else {
     const cells = metricCells(view);
-    let metrics: Seg[][] =
-      cols >= 104
-        ? [
-            [...padCell(cells[0], Math.floor(cols / 2)), ...cells[1]],
-            [...padCell(cells[2], Math.floor(cols / 2)), ...cells[3]],
-          ]
-        : cells;
+    const half = Math.floor(cols / 2);
+    // Two columns only when every pair aligns and fits in `cols`: a wide LEFT BEHIND cell (with
+    // wrapper memory or a stale-unknown note) otherwise pushes PAUSED off the right edge.
+    const fitsTwoCols =
+      cols >= 104 &&
+      [
+        [cells[0], cells[1]],
+        [cells[2], cells[3]],
+      ].every(([left, right]) => segLength(left) + 2 <= half && half + segLength(right) <= cols);
+    let metrics: Seg[][] = fitsTwoCols
+      ? [
+          [...padCell(cells[0], half), ...cells[1]],
+          [...padCell(cells[2], half), ...cells[3]],
+        ]
+      : cells;
     // Short terminal: the lists matter more than four metric lines
     if (available - metrics.length - 4 < 8) {
       metrics = [compactMetrics(view)];

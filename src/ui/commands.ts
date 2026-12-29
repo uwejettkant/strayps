@@ -46,11 +46,24 @@ export const HELP_LINES: Array<[string, string]> = [
   ['help, ?', 'show this list'],
 ];
 
-/** A short name for a process: the npm binary it runs, or the file name of its program. */
-function shortName(proc: Pick<MonitoredProcess, 'cmd'>): string {
+/**
+ * A short name for a process: the npm binary it runs, or the file name of its program. macOS names
+ * a program by its whole path, spaces included (".../Application Support/..."): cut at the first
+ * space, the kill question called such a process "Application" (audit, 28.12.2026).
+ */
+function shortName(proc: Pick<MonitoredProcess, 'cmd'> & { name?: string }): string {
   const bin = proc.cmd.match(/\.bin\/(\S+)/);
   if (bin) return bin[1];
-  const first = proc.cmd.trim().split(/\s+/)[0] ?? '';
+  const cmd = proc.cmd.trim();
+  const program = proc.name?.trim() ?? '';
+  if (program.startsWith('/') && program.includes(' ')) {
+    // The shown command line ends after 97 characters: it may hold only the start of the path
+    const shown = cmd.endsWith('...') ? cmd.slice(0, -3) : cmd;
+    if (shown.startsWith(program) || program.startsWith(shown)) {
+      return program.split('/').pop() || 'process';
+    }
+  }
+  const first = cmd.split(/\s+/)[0] ?? '';
   return first.split('/').pop() || 'process';
 }
 

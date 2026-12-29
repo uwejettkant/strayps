@@ -2436,6 +2436,47 @@ describe('Claude Code MCP server modes', () => {
     }
   });
 
+  it('names Claude Code as an MCP server by its mode, and the copy of the Claude desktop app as claude-code', async () => {
+    // Audit of 28.12.2026: the bridge was listed by its install path, cut after 97
+    // characters ("…/resources/native-bin..."), and so was the session the Claude desktop app
+    // starts from "claude-code-fixed" ("…/Contents/MacOS/c...").
+    const VSCODE_EXT_ARM =
+      '/Users/dev/.vscode/extensions/anthropic.claude-code-2.1.353-darwin-arm64/resources/native-binary/claude';
+    const DESKTOP_CLAUDE =
+      '/Users/dev/Library/Application Support/Claude/claude-code-fixed/a/claude.app/Contents/MacOS/claude';
+    const { monitor } = setup([
+      { pid: 500, ppid: 1, pgid: 500, name: 'Code', cmd: VSCODE_BIN },
+      { pid: 501, ppid: 500, pgid: 500, name: VSCODE_HELPER, cmd: VSCODE_HELPER },
+      { pid: 611, ppid: 501, pgid: 500, name: VSCODE_EXT_ARM, cmd: `${VSCODE_EXT_ARM} --claude-in-chrome-mcp`, cwd: OTHER },
+      { pid: 612, ppid: 501, pgid: 500, name: SPACED_CLAUDE, cmd: `${SPACED_CLAUDE} mcp serve --debug`, cwd: OTHER },
+      { pid: 613, ppid: 501, pgid: 500, name: 'node', cmd: `node --no-warnings ${NODE_CLAUDE_CLI} mcp serve`, cwd: OTHER },
+      { pid: 614, ppid: 501, pgid: 500, name: DESKTOP_CLAUDE, cmd: `${DESKTOP_CLAUDE} --claude-in-chrome-mcp`, cwd: OTHER },
+      // `claude` from the PATH keeps its own command line, as before
+      { pid: 615, ppid: 501, pgid: 500, name: 'claude', cmd: 'claude mcp serve --debug', cwd: OTHER },
+      // Sessions of the desktop app's copy
+      { pid: 620, ppid: 501, pgid: 500, name: DESKTOP_CLAUDE, cmd: `${DESKTOP_CLAUDE} --args-from-env`, cwd: OTHER },
+      { pid: 621, ppid: 501, pgid: 500, name: DESKTOP_CLAUDE, cmd: `${DESKTOP_CLAUDE} --model claude-opus-5-6`, cwd: OTHER },
+      // Not Claude Code: another program below such a directory, and files named there as arguments
+      { pid: 630, ppid: 501, pgid: 500, name: '/opt/claude-code-router/bin/ccr', cmd: '/opt/claude-code-router/bin/ccr start', cwd: OTHER },
+      { pid: 631, ppid: 501, pgid: 500, name: 'less', cmd: 'less /Users/dev/claude-code-fixed/a/claude', cwd: OTHER },
+      { pid: 632, ppid: 501, pgid: 500, name: 'node', cmd: 'node /opt/app/server.js --log /Users/dev/claude-code-fixed/a/claude', cwd: OTHER },
+    ]);
+    const byPid = new Map((await monitor.scan(5_000_000)).map((p) => [p.pid, p]));
+
+    for (const pid of [611, 614]) {
+      expect(byPid.get(pid), `pid ${pid}`).toMatchObject({ category: 'mcp', cmd: 'claude-code --claude-in-chrome-mcp' });
+    }
+    for (const pid of [612, 613]) {
+      expect(byPid.get(pid), `pid ${pid}`).toMatchObject({ category: 'mcp', cmd: 'claude-code mcp serve' });
+    }
+    expect(byPid.get(615)).toMatchObject({ category: 'mcp', cmd: 'claude mcp serve --debug' });
+    expect(byPid.get(620)).toMatchObject({ category: 'agent', detectedBy: 'name', cmd: 'claude-code' });
+    expect(byPid.get(621)).toMatchObject({ category: 'agent', detectedBy: 'name', cmd: 'claude-code (claude-opus-5-6)' });
+    for (const pid of [630, 631, 632]) {
+      expect(byPid.has(pid), `pid ${pid} must not be listed`).toBe(false);
+    }
+  });
+
   it('flags an orphaned Chrome bridge or mcp serve as FROZEN, and links one started by an agent to that agent', async () => {
     const { monitor } = setup([
       { pid: 1, ppid: 0, pgid: 1, name: 'launchd', cmd: '/sbin/launchd' },

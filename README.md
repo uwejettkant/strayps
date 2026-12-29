@@ -7,7 +7,7 @@
 **See every AI coding agent and MCP server running on your machine, find the ones left behind, and end them one session at a time. Local only: no account, no telemetry.**
 
 [![npm](https://img.shields.io/npm/v/strayps?style=flat-square&color=5BE49B&labelColor=0D120F&logo=npm)](https://www.npmjs.com/package/strayps)
-![package size](https://img.shields.io/badge/package-123.7%20kB-5BE49B?style=flat-square&labelColor=0D120F)
+![package size](https://img.shields.io/badge/package-125.1%20kB-5BE49B?style=flat-square&labelColor=0D120F)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-5BE49B?style=flat-square&logo=typescript&labelColor=0D120F)](https://github.com/uwejettkant/strayps/blob/main/tsconfig.json)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20%20LTS-5BE49B?style=flat-square&logo=node.js&labelColor=0D120F)](https://github.com/uwejettkant/strayps/blob/main/package.json)
 [![Local](https://img.shields.io/badge/privacy-local%20only%20%C2%B7%20no%20account%20%C2%B7%20no%20telemetry-5BE49B?style=flat-square&labelColor=0D120F)](#security-model)
@@ -83,7 +83,7 @@ Each row shows the process, what kind it is (`agent`, `mcp` or `child`), its wor
 | `STALE` | Older than 6 hours, and in ten minutes of watching it started no new process (a working agent runs tools: a shell, `git`, tests) and used less than 8 seconds of CPU time: a session outside the current repository, which is any session when there is none (with its idle MCP servers and child processes), or an MCP server that neither an active agent nor a running app holds |
 | `FROZEN` | Its parent is gone (reparented to PID 1, or to `systemd --user` on Linux; an app that macOS launchd or Linux `systemd --user` started itself leads its own process group and does not count), or it was started through a launcher (`npm exec`, `npx`, `uvx`, a shell) whose parent is gone. It used no CPU time since the last scan, strayps has not seen it at work without its parent (in the last ten minutes it started no process and used less than 8 seconds of CPU time), and its parent has been gone for 45 seconds; if strayps did not see the parent go, the process is at least 45 seconds old. Beyond that its age does not matter. The activity log reports it once |
 
-`strayps status` scans once. That is enough to see an idle process whose parent is gone, but not what is `STALE`, which takes the ten minutes of watching: it says for how many processes older than 6 hours this is not known, and `strayps watch` tells. On Linux a single scan has only the average CPU use since a process started, so an orphan that worked earlier can show up as `ACTIVE` there; from the second scan on, `strayps watch` measures.
+`strayps status` scans once. That is enough to see an idle process whose parent is gone, but not what is `STALE`, which takes the ten minutes of watching: it says for how many processes older than 6 hours this is not known, and `strayps watch` shows the same count during its first ten minutes before telling. On Linux a single scan has only the average CPU use since a process started, so an orphan that worked earlier can show up as `ACTIVE` there; from the second scan on, `strayps watch` measures.
 
 These are observations, not verdicts: nothing is labeled safe to kill, and there is no bulk cleanup. An idle session at an editor window you will come back to tomorrow looks the same as a forgotten one, and without a current repository that includes the session you are working in. You end a process with `kill <pid>` in the terminal, after a confirmation: SIGTERM first, SIGKILL only if it has not exited 3 seconds later. Stopping strayps right after a kill does not cut that short: it waits out the rest of the 3 seconds, and ends as soon as the process is gone.
 
@@ -283,7 +283,7 @@ git clone https://github.com/uwejettkant/strayps.git
 cd strayps
 npm install
 
-npm run check     # Typecheck, 557 automated tests (Vitest), build — the gate before every commit
+npm run check     # Typecheck, 562 automated tests (Vitest), build — the gate before every commit
 npm test          # Tests only
 npm run build     # Bundle library, binary and .d.ts types via tsup
 npm run demo      # Simulated session, ends and pauses nothing real
